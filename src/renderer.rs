@@ -4,7 +4,9 @@ use thiserror::Error;
 use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
 use winit::{dpi::PhysicalSize, window::Window};
 
-use crate::{AssetId, AssetStore, Mat4, OrthographicCamera, World, sprite::SpriteRenderer};
+use crate::{
+    AssetId, AssetStore, Mat4, OrthographicCamera, TextRun, World, sprite::SpriteRenderer,
+};
 
 const TRANSFORM_SIZE: u64 = size_of::<[f32; 16]>() as u64;
 
@@ -299,23 +301,27 @@ impl Renderer {
         })
     }
 
-    /// Upload a PNG from the asset store. An already uploaded ID is reused.
+    /// Upload a PNG from the asset store. An already uploaded revision is reused.
     pub fn load_sprite_texture(
         &mut self,
         assets: &AssetStore,
         id: AssetId,
     ) -> Result<(), RenderError> {
         self.check_gpu()?;
-        if self.sprites.contains(id) {
+        let Some(revision) = assets.revision(id) else {
+            return if self.sprites.contains(id) {
+                Ok(())
+            } else {
+                Err(RenderError::MissingSpriteAsset(id))
+            };
+        };
+        if self.sprites.has_revision(id, revision) {
             return Ok(());
         }
-        let bytes = assets.get(id).ok_or(RenderError::MissingSpriteAsset(id))?;
-        self.sprites.upload(&self.device, &self.queue, id, &bytes)?;
-        if let Err(error) = self.check_gpu() {
-            self.sprites.unload(id);
-            return Err(error);
-        }
-        Ok(())
+        let bytes = assets.get(id).expect("loaded asset has bytes");
+        self.sprites
+            .upload(&self.device, &self.queue, id, revision, &bytes)?;
+        self.check_gpu()
     }
 
     /// Release a GPU texture without changing the source asset store.
@@ -333,6 +339,17 @@ impl Renderer {
         world: &World,
         camera: &OrthographicCamera,
     ) -> Result<FrameStatus, RenderError> {
+        self.render_sprites_with_text(clear, world, camera, &[])
+    }
+
+    /// Draw sprites in world space followed by text in logical window pixels.
+    pub fn render_sprites_with_text(
+        &mut self,
+        clear: [f64; 4],
+        world: &World,
+        camera: &OrthographicCamera,
+        text: &[TextRun<'_>],
+    ) -> Result<FrameStatus, RenderError> {
         self.draw_frame(|renderer, frame, size| {
             let view_projection = camera
                 .view_projection(size)
@@ -342,9 +359,19 @@ impl Renderer {
                 .as_ref()
                 .expect("surface is configured");
             renderer.sprites.configure(&renderer.device, config.format);
-            let draws = renderer
-                .sprites
-                .prepare(&renderer.device, world, view_projection)?;
+            if !text.is_empty() {
+                renderer
+                    .sprites
+                    .ensure_font(&renderer.device, &renderer.queue);
+            }
+            let draws = renderer.sprites.prepare(
+                &renderer.device,
+                world,
+                view_projection,
+                text,
+                size,
+                renderer.window.scale_factor(),
+            )?;
             renderer.present(frame, clear, |pass| {
                 if let Some(draws) = &draws {
                     draws.draw(pass);

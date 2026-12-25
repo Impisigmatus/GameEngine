@@ -2,7 +2,34 @@ use std::{collections::HashMap, io::Cursor, ops::Range};
 
 use wgpu::util::DeviceExt;
 
-use crate::{AssetId, Entity, Mat4, RenderError, Transform, Vec2, World};
+use crate::{
+    AssetId, Entity, Mat4, PhysicalSize, RenderError, TextRun, Transform, Vec2, World,
+    atlas::{AtlasLayout, Rect, pad_image},
+    text,
+};
+
+const ATLAS_EXTENT: u32 = 512;
+const FULL_UV: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
+
+struct Texture {
+    image: wgpu::Texture,
+    group: wgpu::BindGroup,
+}
+
+struct AtlasPage {
+    texture: Texture,
+    layout: AtlasLayout,
+}
+
+enum Placement {
+    Atlas { page: usize, rect: Rect },
+    Dedicated(Texture),
+}
+
+struct CachedTexture {
+    placement: Placement,
+    revision: u64,
+}
 
 /// A textured quad centered on its transform, with a size in world units.
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +45,7 @@ pub struct Sprite {
 struct SpriteVertex {
     position: [f32; 4],
     uv: [f32; 2],
+    tint: [f32; 4],
 }
 
 pub(crate) struct SpriteRenderer {
@@ -26,7 +54,9 @@ pub(crate) struct SpriteRenderer {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    textures: HashMap<AssetId, wgpu::BindGroup>,
+    textures: HashMap<AssetId, CachedTexture>,
+    pages: Vec<Option<AtlasPage>>,
+    font: Option<Texture>,
 }
 
 pub(crate) struct SpriteDraws<'a> {
@@ -86,6 +116,8 @@ impl SpriteRenderer {
             pipeline_layout,
             pipeline: None,
             textures: HashMap::new(),
+            pages: Vec::new(),
+            font: None,
         }
     }
 
@@ -93,8 +125,29 @@ impl SpriteRenderer {
         self.textures.contains_key(&id)
     }
 
+    pub(crate) fn has_revision(&self, id: AssetId, revision: u64) -> bool {
+        self.textures
+            .get(&id)
+            .is_some_and(|texture| texture.revision == revision)
+    }
+
     pub(crate) fn unload(&mut self, id: AssetId) -> bool {
-        self.textures.remove(&id).is_some()
+        let Some(texture) = self.textures.remove(&id) else {
+            return false;
+        };
+        self.release(texture.placement);
+        true
+    }
+
+    fn release(&mut self, placement: Placement) {
+        if let Placement::Atlas { page, rect } = placement {
+            let slot = &mut self.pages[page];
+            let entry = slot.as_mut().expect("live placement has a page");
+            entry.layout.release(rect);
+            if entry.layout.is_empty() {
+                *slot = None;
+            }
+        }
     }
 
     pub(crate) fn upload(
@@ -102,20 +155,111 @@ impl SpriteRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         id: AssetId,
+        revision: u64,
         bytes: &[u8],
     ) -> Result<(), RenderError> {
         let limit = device.limits().max_texture_dimension_2d;
         let decoded =
             decode_png(bytes, limit).map_err(|source| RenderError::SpriteImage { id, source })?;
         let (width, height) = decoded.dimensions();
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
+        if let Some(texture) = self.textures.get_mut(&id)
+            && let Placement::Atlas { page, rect } = texture.placement
+            && rect.width == width + 2
+            && rect.height == height + 2
+        {
+            upload_rect(
+                queue,
+                &self.pages[page].as_ref().unwrap().texture.image,
+                rect,
+                &pad_image(&decoded),
+            );
+            texture.revision = revision;
+            return Ok(());
+        }
+        let placement =
+            if width <= ATLAS_EXTENT - 2 && height <= ATLAS_EXTENT - 2 && ATLAS_EXTENT <= limit {
+                let existing = self.pages.iter_mut().enumerate().find_map(|(index, page)| {
+                    let rect = page.as_mut()?.layout.allocate(width, height)?;
+                    Some((index, rect))
+                });
+                let (page, rect) = existing.unwrap_or_else(|| {
+                    let mut layout = AtlasLayout::new(ATLAS_EXTENT);
+                    let rect = layout.allocate(width, height).expect("sprite fits page");
+                    let texture =
+                        self.create_texture(device, ATLAS_EXTENT, ATLAS_EXTENT, "sprite atlas");
+                    let page = Some(AtlasPage { texture, layout });
+                    if let Some(index) = self.pages.iter().position(Option::is_none) {
+                        self.pages[index] = page;
+                        (index, rect)
+                    } else {
+                        self.pages.push(page);
+                        (self.pages.len() - 1, rect)
+                    }
+                });
+                upload_rect(
+                    queue,
+                    &self.pages[page].as_ref().unwrap().texture.image,
+                    rect,
+                    &pad_image(&decoded),
+                );
+                Placement::Atlas { page, rect }
+            } else {
+                let texture =
+                    self.create_texture(device, width, height, "dedicated sprite texture");
+                upload_rect(
+                    queue,
+                    &texture.image,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    decoded.as_raw(),
+                );
+                Placement::Dedicated(texture)
+            };
+        if let Some(previous) = self.textures.insert(
+            id,
+            CachedTexture {
+                placement,
+                revision,
+            },
+        ) {
+            self.release(previous.placement);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_font(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.font.is_none() {
+            let texture =
+                self.create_texture(device, text::FONT_WIDTH, text::FONT_HEIGHT, "bitmap font");
+            upload_rect(
+                queue,
+                &texture.image,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: text::FONT_WIDTH,
+                    height: text::FONT_HEIGHT,
+                },
+                &text::bitmap(),
+            );
+            self.font = Some(texture);
+        }
+    }
+
+    fn create_texture(
+        &self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        label: &str,
+    ) -> Texture {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sprite texture"),
-            size,
+            label: Some(label),
+            size: extent(width, height),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -124,19 +268,9 @@ impl SpriteRenderer {
             view_formats: &[],
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
-        queue.write_texture(
-            texture.as_image_copy(),
-            decoded.as_raw(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
         let view = texture.create_view(&Default::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sprite texture bind group"),
+            label: Some(label),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -149,8 +283,10 @@ impl SpriteRenderer {
                 },
             ],
         });
-        self.textures.insert(id, group);
-        Ok(())
+        Texture {
+            image: texture,
+            group,
+        }
     }
 
     pub(crate) fn configure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -171,7 +307,7 @@ impl SpriteRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<SpriteVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -198,32 +334,73 @@ impl SpriteRenderer {
         device: &wgpu::Device,
         world: &World,
         view_projection: Mat4,
+        text: &[TextRun<'_>],
+        viewport: PhysicalSize<u32>,
+        scale_factor: f64,
     ) -> Result<Option<SpriteDraws<'_>>, RenderError> {
         let sprites = ordered_sprites(world);
-        if sprites.is_empty() {
-            return Ok(None);
-        }
-        let vertex_count = sprites
-            .len()
-            .checked_mul(6)
-            .filter(|&count| u32::try_from(count).is_ok())
-            .filter(|&count| {
-                count as u64 * size_of::<SpriteVertex>() as u64 <= device.limits().max_buffer_size
-            })
-            .ok_or(RenderError::TooManySprites)?;
-        let mut vertices = Vec::with_capacity(vertex_count);
-        let mut draws = Vec::with_capacity(sprites.len());
+        let mut vertices = Vec::new();
+        let mut draws = Vec::new();
+        let vertex_limit = (device.limits().max_buffer_size / size_of::<SpriteVertex>() as u64)
+            .min(u64::from(u32::MAX)) as usize;
         for (_, sprite, transform) in sprites {
             let texture = self
                 .textures
                 .get(&sprite.texture)
                 .ok_or(RenderError::SpriteTextureNotUploaded(sprite.texture))?;
-            let start = vertices.len() as u32;
-            vertices.extend(quad_vertices(
-                sprite.size,
-                view_projection * transform.matrix(),
-            ));
-            draws.push((texture, start..start + 6));
+            let (group, uv) = match &texture.placement {
+                Placement::Atlas { page, rect } => (
+                    &self.pages[*page].as_ref().unwrap().texture.group,
+                    rect.uv(ATLAS_EXTENT),
+                ),
+                Placement::Dedicated(texture) => (&texture.group, FULL_UV),
+            };
+            append_quad(
+                &mut vertices,
+                &mut draws,
+                vertex_limit,
+                group,
+                quad_vertices(
+                    sprite.size,
+                    view_projection * transform.matrix(),
+                    uv,
+                    [1.0; 4],
+                ),
+            )?;
+        }
+        if let Some(font) = &self.font {
+            for &run in text {
+                if !run.position.is_finite()
+                    || !run.scale.is_finite()
+                    || run.scale <= 0.0
+                    || !run.color.iter().all(|value| value.is_finite())
+                {
+                    continue;
+                }
+                let physical_dot = run.scale * scale_factor as f32;
+                let dimensions = Vec2::new(viewport.width as f32, viewport.height as f32);
+                let size = Vec2::new(5.0, 7.0) * physical_dot;
+                for (position, uv) in text::glyphs(run) {
+                    let center = position * scale_factor as f32 + size * 0.5;
+                    let translation =
+                        center / dimensions * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0);
+                    append_quad(
+                        &mut vertices,
+                        &mut draws,
+                        vertex_limit,
+                        &font.group,
+                        quad_vertices(
+                            size * 2.0 / dimensions,
+                            Mat4::from_translation(translation.extend(0.0)),
+                            uv,
+                            run.color,
+                        ),
+                    )?;
+                }
+            }
+        }
+        if vertices.is_empty() {
+            return Ok(None);
         }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("frame sprite vertices"),
@@ -236,6 +413,62 @@ impl SpriteRenderer {
             buffer,
             draws,
         }))
+    }
+}
+
+fn extent(width: u32, height: u32) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+fn upload_rect(queue: &wgpu::Queue, texture: &wgpu::Texture, rect: Rect, pixels: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: rect.x,
+                y: rect.y,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(rect.width * 4),
+            rows_per_image: Some(rect.height),
+        },
+        extent(rect.width, rect.height),
+    );
+}
+
+fn append_quad<'a>(
+    vertices: &mut Vec<SpriteVertex>,
+    draws: &mut Vec<(&'a wgpu::BindGroup, Range<u32>)>,
+    vertex_limit: usize,
+    group: &'a wgpu::BindGroup,
+    quad: [SpriteVertex; 6],
+) -> Result<(), RenderError> {
+    if vertices.len().saturating_add(quad.len()) > vertex_limit {
+        return Err(RenderError::TooManySprites);
+    }
+    let start = vertices.len() as u32;
+    vertices.extend(quad);
+    append_draw(draws, group, start..vertices.len() as u32);
+    Ok(())
+}
+
+fn append_draw<K: PartialEq>(draws: &mut Vec<(K, Range<u32>)>, key: K, range: Range<u32>) {
+    if let Some((previous, accumulated)) = draws.last_mut()
+        && *previous == key
+    {
+        accumulated.end = range.end;
+    } else {
+        draws.push((key, range));
     }
 }
 
@@ -257,12 +490,13 @@ fn ordered_sprites(world: &World) -> Vec<(Entity, &Sprite, &Transform)> {
     sprites
 }
 
-fn quad_vertices(size: Vec2, matrix: Mat4) -> [SpriteVertex; 6] {
+fn quad_vertices(size: Vec2, matrix: Mat4, uv: [[f32; 2]; 2], tint: [f32; 4]) -> [SpriteVertex; 6] {
     let half = size * 0.5;
-    let top_left = ([-half.x, half.y], [0.0, 0.0]);
-    let bottom_left = ([-half.x, -half.y], [0.0, 1.0]);
-    let top_right = ([half.x, half.y], [1.0, 0.0]);
-    let bottom_right = ([half.x, -half.y], [1.0, 1.0]);
+    let [[u0, v0], [u1, v1]] = uv;
+    let top_left = ([-half.x, half.y], [u0, v0]);
+    let bottom_left = ([-half.x, -half.y], [u0, v1]);
+    let top_right = ([half.x, half.y], [u1, v0]);
+    let bottom_right = ([half.x, -half.y], [u1, v1]);
     [
         top_left,
         bottom_left,
@@ -274,6 +508,7 @@ fn quad_vertices(size: Vec2, matrix: Mat4) -> [SpriteVertex; 6] {
     .map(|([x, y], uv)| SpriteVertex {
         position: (matrix * glam::Vec4::new(x, y, 0.0, 1.0)).to_array(),
         uv,
+        tint,
     })
 }
 
@@ -329,13 +564,28 @@ mod tests {
     }
 
     #[test]
+    fn only_consecutive_textures_batch() {
+        let mut draws = Vec::new();
+        for (index, key) in ['a', 'a', 'b', 'a'].into_iter().enumerate() {
+            let start = index as u32 * 6;
+            append_draw(&mut draws, key, start..start + 6);
+        }
+        assert_eq!(draws, [('a', 0..12), ('b', 12..18), ('a', 18..24)]);
+    }
+
+    #[test]
     fn quad_is_centered_and_maps_texture_top_to_positive_y() {
-        let quad = quad_vertices(Vec2::new(4.0, 2.0), Mat4::IDENTITY);
+        let quad = quad_vertices(Vec2::new(4.0, 2.0), Mat4::IDENTITY, FULL_UV, [1.0; 4]);
         assert_eq!(quad[0].position, [-2.0, 1.0, 0.0, 1.0]);
         assert_eq!(quad[0].uv, [0.0, 0.0]);
         assert_eq!(quad[5].position, [2.0, -1.0, 0.0, 1.0]);
         assert_eq!(quad[5].uv, [1.0, 1.0]);
-        let moved = quad_vertices(Vec2::new(4.0, 2.0), Mat4::from_translation(crate::Vec3::X));
+        let moved = quad_vertices(
+            Vec2::new(4.0, 2.0),
+            Mat4::from_translation(crate::Vec3::X),
+            FULL_UV,
+            [1.0; 4],
+        );
         assert_eq!(moved[0].position, [-1.0, 1.0, 0.0, 1.0]);
     }
 }

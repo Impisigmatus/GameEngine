@@ -1,9 +1,9 @@
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{path::Path, time::Instant};
 
 use game_engine::{
-    AssetError, AssetId, AssetStore, Context, Entity, FrameStatus, Game, InputButton, MouseButton,
-    OrthographicCamera, PhysicalSize, Quat, RenderError, Renderer, Schedule, Sprite, Transform,
-    Vec2, Vec3, Velocity, World, movement_system,
+    AssetEvent, AssetId, AssetRequestId, AssetStore, Context, Entity, FrameStatus, Game,
+    InputButton, MouseButton, OrthographicCamera, PhysicalSize, Quat, Renderer, Schedule, Sprite,
+    TextRun, Transform, Vec2, Vec3, Velocity, World, movement_system,
 };
 
 use crate::{
@@ -29,47 +29,109 @@ const CAMERA: OrthographicCamera = OrthographicCamera {
 struct Resources {
     store: AssetStore,
     window_ready: Option<AssetId>,
-    diamond: AssetId,
+    diamond_request: Option<AssetRequestId>,
+    diamond: Option<AssetId>,
+    asset_status: &'static str,
+    uploaded: bool,
 }
 
 impl Resources {
-    fn load() -> Result<Self, AssetError> {
+    fn request() -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mut store = AssetStore::new(root);
-        let diamond = store.load("diamond.png")?;
-        let window_ready = match Self::show_window_message(&mut store) {
-            Ok(id) => Some(id),
-            Err(error) => {
-                eprintln!(
-                    "{error}: {}",
-                    std::error::Error::source(&error).expect("file error has a source")
-                );
-                None
-            }
+        let diamond_request = store
+            .request_load("diamond.png")
+            .map_err(|error| {
+                eprintln!("Could not request the sprite: {error}");
+            })
+            .ok();
+        if let Err(error) = store.request_load("window-ready.txt") {
+            eprintln!("Could not request the window message: {error}");
+        }
+        let asset_status = if diamond_request.is_some() {
+            "LOADING SPRITES"
+        } else {
+            "SPRITE LOAD FAILED"
         };
-        Ok(Self {
+        Self {
             store,
-            window_ready,
-            diamond,
-        })
+            window_ready: None,
+            diamond_request,
+            diamond: None,
+            asset_status,
+            uploaded: false,
+        }
     }
 
-    fn show_window_message(store: &mut AssetStore) -> Result<AssetId, AssetError> {
-        let id = store.load("window-ready.txt")?;
-        let message = store.get(id).expect("loaded resource exists");
-        let repeated_id = store.load("window-ready.txt")?;
-        let repeated = store.get(repeated_id).expect("loaded resource exists");
-        println!("{}", String::from_utf8_lossy(&message).trim_end());
-        println!(
-            "Window message cache hit: {}",
-            id == repeated_id && Arc::ptr_eq(&message, &repeated)
-        );
-        Ok(id)
+    fn poll(&mut self, renderer: &mut Renderer) -> Option<AssetId> {
+        let mut initialized = None;
+        for event in self.store.poll_events() {
+            match event {
+                AssetEvent::Loaded { request, id } if Some(request) == self.diamond_request => {
+                    self.diamond = Some(id);
+                    if let Err(error) = self.store.watch(id) {
+                        eprintln!("Could not watch sprite: {error}");
+                    }
+                    if self.upload(renderer, id) {
+                        initialized = Some(id);
+                    }
+                }
+                AssetEvent::Loaded { id, .. } => {
+                    self.window_ready = Some(id);
+                    if let Some(message) = self.store.get(id) {
+                        println!("{}", String::from_utf8_lossy(&message).trim_end());
+                    }
+                }
+                AssetEvent::LoadFailed { request, error } => {
+                    if Some(request) == self.diamond_request {
+                        self.asset_status = "SPRITE LOAD FAILED";
+                    }
+                    eprintln!("Asset loading failed: {error}");
+                }
+                AssetEvent::Reloaded { id } => {
+                    let already_uploaded = self.uploaded;
+                    if self.upload(renderer, id) {
+                        println!("Sprite reloaded.");
+                        if !already_uploaded {
+                            initialized = Some(id);
+                        }
+                    }
+                }
+                AssetEvent::ReloadFailed { error, .. } => {
+                    eprintln!("Asset refresh failed: {error}");
+                }
+            }
+        }
+        initialized
+    }
+
+    fn upload(&mut self, renderer: &mut Renderer, id: AssetId) -> bool {
+        match renderer.load_sprite_texture(&self.store, id) {
+            Ok(()) => {
+                self.uploaded = true;
+                self.asset_status = "SPRITES READY";
+                true
+            }
+            Err(error) => {
+                eprintln!("Sprite upload failed: {error}");
+                self.asset_status = if self.uploaded {
+                    "SPRITE RELOAD FAILED"
+                } else {
+                    "SPRITE LOAD FAILED"
+                };
+                false
+            }
+        }
+    }
+
+    fn texture(&self) -> Option<AssetId> {
+        self.diamond.filter(|_| self.uploaded)
     }
 }
 
 #[derive(Default)]
 pub(crate) struct ExampleGame {
+    local_mode: bool,
     network: Option<NetworkClient>,
     multiplayer: Multiplayer,
     resources: Option<Resources>,
@@ -87,6 +149,7 @@ pub(crate) struct ExampleGame {
 impl ExampleGame {
     pub(crate) fn new(network: Option<NetworkClient>) -> Self {
         Self {
+            local_mode: network.is_none(),
             network,
             ..Self::default()
         }
@@ -109,11 +172,11 @@ impl ExampleGame {
         let now = Instant::now();
         self.multiplayer.interpolate(now, &mut self.world);
         if client.snapshots.has_changed().unwrap_or(false)
-            && let Some(resources) = &self.resources
+            && let Some(texture) = self.resources.as_ref().and_then(Resources::texture)
             && let Some(snapshot) = client.snapshots.borrow_and_update().clone()
         {
             self.multiplayer
-                .apply(snapshot, now, &mut self.world, resources.diamond);
+                .apply(snapshot, now, &mut self.world, texture);
         }
         match client.result.try_recv() {
             Ok(Err(error)) => eprintln!("Network disconnected: {error}"),
@@ -128,53 +191,47 @@ impl ExampleGame {
     }
 }
 
+impl ExampleGame {
+    fn spawn_local_player(&mut self, texture: AssetId) {
+        let backdrop = self.world.spawn();
+        let player = self.world.spawn();
+        for (id, position, layer) in [
+            (backdrop, Vec3::new(-0.3, -0.15, 0.0), 0),
+            (player, Vec3::ZERO, 1),
+        ] {
+            self.world
+                .insert(
+                    id,
+                    Transform {
+                        position,
+                        ..Default::default()
+                    },
+                )
+                .expect("new entity is alive");
+            self.world
+                .insert(
+                    id,
+                    Sprite {
+                        texture,
+                        size: Vec2::splat(1.2),
+                        layer,
+                    },
+                )
+                .expect("new entity is alive");
+        }
+        self.world
+            .insert(player, Velocity::default())
+            .expect("new entity is alive");
+        self.schedule.add_system(movement_system);
+        self.player = Some(player);
+    }
+}
+
 impl Game for ExampleGame {
     fn start(&mut self, ctx: &mut Context) {
-        let result = pollster::block_on(async {
-            let resources = Resources::load()?;
-            let mut renderer = Renderer::new(ctx.window()).await?;
-            renderer.load_sprite_texture(&resources.store, resources.diamond)?;
-            Ok::<_, RenderError>((renderer, resources))
-        });
-        match result {
-            Ok((renderer, resources)) => {
-                let texture = resources.diamond;
-                if self.network.is_none() {
-                    let backdrop = self.world.spawn();
-                    let player = self.world.spawn();
-                    for (id, position, layer) in [
-                        (backdrop, Vec3::new(-0.3, -0.15, 0.0), 0),
-                        (player, Vec3::ZERO, 1),
-                    ] {
-                        self.world
-                            .insert(
-                                id,
-                                Transform {
-                                    position,
-                                    ..Default::default()
-                                },
-                            )
-                            .expect("new entity is alive");
-                        self.world
-                            .insert(
-                                id,
-                                Sprite {
-                                    texture,
-                                    size: Vec2::splat(1.2),
-                                    layer,
-                                },
-                            )
-                            .expect("new entity is alive");
-                    }
-                    self.world
-                        .insert(player, Velocity::default())
-                        .expect("new entity is alive");
-                    self.schedule.add_system(movement_system);
-                    self.player = Some(player);
-                }
-                self.graphics = Some(renderer);
-                self.resources = Some(resources);
-            }
+        self.resources = Some(Resources::request());
+        match pollster::block_on(Renderer::new(ctx.window())) {
+            Ok(renderer) => self.graphics = Some(renderer),
             Err(error) => ctx.request_exit_with_error(error.into()),
         }
     }
@@ -228,6 +285,12 @@ impl Game for ExampleGame {
     }
 
     fn update(&mut self, ctx: &mut Context) {
+        if let (Some(resources), Some(renderer)) = (&mut self.resources, &mut self.graphics)
+            && let Some(texture) = resources.poll(renderer)
+            && self.local_mode
+        {
+            self.spawn_local_player(texture);
+        }
         self.poll_network();
         let input = ctx.input();
         if input.action(CHANGE_COLOR).pressed {
@@ -265,7 +328,18 @@ impl Game for ExampleGame {
         } else {
             [0.016, 0.030, 0.058, 1.0]
         };
-        match renderer.render_sprites(color, &self.world, &CAMERA) {
+        let status = self
+            .resources
+            .as_ref()
+            .map_or("LOADING SPRITES", |resources| resources.asset_status);
+        let caption = format!("{status}   FPS: {:.0}", ctx.fps());
+        let text = TextRun {
+            text: &caption,
+            position: Vec2::splat(12.0),
+            scale: 2.0,
+            color: [1.0; 4],
+        };
+        match renderer.render_sprites_with_text(color, &self.world, &CAMERA, &[text]) {
             Ok(FrameStatus::Presented) => {}
             Ok(FrameStatus::Skipped) => return,
             Err(error) => {
@@ -283,10 +357,12 @@ impl Game for ExampleGame {
     fn shutdown(&mut self, _ctx: &mut Context) {
         self.network = None;
         if let Some(mut resources) = self.resources.take() {
-            if let Some(renderer) = &mut self.graphics {
-                renderer.unload_sprite_texture(resources.diamond);
+            if let Some(diamond) = resources.diamond {
+                if let Some(renderer) = &mut self.graphics {
+                    renderer.unload_sprite_texture(diamond);
+                }
+                resources.store.unload(diamond);
             }
-            resources.store.unload(resources.diamond);
             if let Some(id) = resources.window_ready {
                 resources.store.unload(id);
             }
