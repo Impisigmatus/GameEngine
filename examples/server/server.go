@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	protocolVersion  = 1
+	protocolVersion  = 2
 	maxMessageSize   = 64 * 1024
 	handshakeTimeout = 5 * time.Second
 	idleTimeout      = 8 * time.Second
@@ -27,6 +27,19 @@ func serve(ctx context.Context, listener net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stopListener := context.AfterFunc(ctx, func() { listener.Close() })
 	var clients sync.WaitGroup
+	world := &world{players: make(map[uint64]*player)}
+	clients.Go(func() {
+		ticker := time.NewTicker(tickInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				world.advance(time.Now())
+			}
+		}
+	})
 	defer func() {
 		cancel()
 		stopListener()
@@ -46,14 +59,14 @@ func serve(ctx context.Context, listener net.Listener) error {
 			stopConnection := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stopConnection()
 			defer conn.Close()
-			if err := handleClient(conn); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
+			if err := handleClient(conn, world); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
 				log.Printf("Client %s disconnected: %v", conn.RemoteAddr(), err)
 			}
 		})
 	}
 }
 
-func handleClient(conn net.Conn) error {
+func handleClient(conn net.Conn, world *world) error {
 	if err := conn.SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		return err
 	}
@@ -62,13 +75,42 @@ func handleClient(conn net.Conn) error {
 		return err
 	}
 	if packet.GetHello().GetProtocolVersion() != protocolVersion {
-		return writePacket(conn, disconnectPacket("expected Hello with protocol version 1"))
+		return writePacket(conn, disconnectPacket(fmt.Sprintf("expected Hello with protocol version %d", protocolVersion)))
 	}
+	id, snapshots := world.join()
+	if id == 0 {
+		return writePacket(conn, disconnectPacket("server is full"))
+	}
+	defer world.leave(id)
 	if err := writePacket(conn, &protocol.Packet{Body: &protocol.Packet_Welcome{
-		Welcome: &protocol.Welcome{ProtocolVersion: protocolVersion},
+		Welcome: &protocol.Welcome{ProtocolVersion: protocolVersion, PlayerId: id},
 	}}); err != nil {
 		return err
 	}
+
+	responses := make(chan *protocol.Packet, 16)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		defer conn.Close()
+		for {
+			select {
+			case response, open := <-responses:
+				if !open || writePacket(conn, response) != nil {
+					return
+				}
+			case snapshot := <-snapshots:
+				if writePacket(conn, snapshot) != nil {
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(responses)
+		conn.Close()
+		<-writerDone
+	}()
 
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(idleTimeout)); err != nil {
@@ -88,13 +130,20 @@ func handleClient(conn net.Conn) error {
 			response = &protocol.Packet{Body: &protocol.Packet_EchoResponse{
 				EchoResponse: &protocol.EchoResponse{Payload: body.EchoRequest.GetPayload()},
 			}}
+		case *protocol.Packet_InputCommand:
+			if !world.input(id, body.InputCommand, time.Now()) {
+				return errors.New("invalid input direction")
+			}
+			continue
 		case *protocol.Packet_Disconnect:
 			return nil
 		default:
-			return writePacket(conn, disconnectPacket("unexpected client message"))
+			return errors.New("unexpected client message")
 		}
-		if err := writePacket(conn, response); err != nil {
-			return err
+		select {
+		case responses <- response:
+		default:
+			return errors.New("client response queue is full")
 		}
 	}
 }

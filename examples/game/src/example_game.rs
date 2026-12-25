@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Instant};
 
 use game_engine::{
     AssetError, AssetId, AssetStore, Context, Entity, FrameStatus, Game, InputButton, MouseButton,
@@ -6,7 +6,10 @@ use game_engine::{
     Vec2, Vec3, Velocity, World, movement_system,
 };
 
-use crate::network::{NetworkClient, NetworkEvent};
+use crate::{
+    multiplayer::Multiplayer,
+    network::{NetworkClient, NetworkEvent, protocol::InputCommand},
+};
 
 pub(crate) const CHANGE_COLOR: &str = "change_color";
 pub(crate) const MOVE_LEFT: &str = "move_left";
@@ -68,6 +71,7 @@ impl Resources {
 #[derive(Default)]
 pub(crate) struct ExampleGame {
     network: Option<NetworkClient>,
+    multiplayer: Multiplayer,
     resources: Option<Resources>,
     graphics: Option<Renderer>,
     world: World,
@@ -94,10 +98,22 @@ impl ExampleGame {
         };
         for event in client.events.try_iter() {
             match event {
-                NetworkEvent::Connected => println!("Connected to game server."),
+                NetworkEvent::Connected(id) => {
+                    self.multiplayer.own_id = Some(id);
+                    println!("Connected to game server as player {id}.");
+                }
                 NetworkEvent::EchoReceived => println!("Server echo received."),
                 NetworkEvent::RoundTrip(rtt) => println!("Network RTT: {rtt:?}"),
             }
+        }
+        let now = Instant::now();
+        self.multiplayer.interpolate(now, &mut self.world);
+        if client.snapshots.has_changed().unwrap_or(false)
+            && let Some(resources) = &self.resources
+            && let Some(snapshot) = client.snapshots.borrow_and_update().clone()
+        {
+            self.multiplayer
+                .apply(snapshot, now, &mut self.world, resources.diamond);
         }
         match client.result.try_recv() {
             Ok(Err(error)) => eprintln!("Network disconnected: {error}"),
@@ -108,6 +124,7 @@ impl ExampleGame {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
         }
         self.network = None;
+        self.multiplayer.clear(&mut self.world);
     }
 }
 
@@ -122,37 +139,39 @@ impl Game for ExampleGame {
         match result {
             Ok((renderer, resources)) => {
                 let texture = resources.diamond;
-                let backdrop = self.world.spawn();
-                let player = self.world.spawn();
-                for (id, position, layer) in [
-                    (backdrop, Vec3::new(-0.3, -0.15, 0.0), 0),
-                    (player, Vec3::ZERO, 1),
-                ] {
+                if self.network.is_none() {
+                    let backdrop = self.world.spawn();
+                    let player = self.world.spawn();
+                    for (id, position, layer) in [
+                        (backdrop, Vec3::new(-0.3, -0.15, 0.0), 0),
+                        (player, Vec3::ZERO, 1),
+                    ] {
+                        self.world
+                            .insert(
+                                id,
+                                Transform {
+                                    position,
+                                    ..Default::default()
+                                },
+                            )
+                            .expect("new entity is alive");
+                        self.world
+                            .insert(
+                                id,
+                                Sprite {
+                                    texture,
+                                    size: Vec2::splat(1.2),
+                                    layer,
+                                },
+                            )
+                            .expect("new entity is alive");
+                    }
                     self.world
-                        .insert(
-                            id,
-                            Transform {
-                                position,
-                                ..Default::default()
-                            },
-                        )
+                        .insert(player, Velocity::default())
                         .expect("new entity is alive");
-                    self.world
-                        .insert(
-                            id,
-                            Sprite {
-                                texture,
-                                size: Vec2::splat(1.2),
-                                layer,
-                            },
-                        )
-                        .expect("new entity is alive");
+                    self.schedule.add_system(movement_system);
+                    self.player = Some(player);
                 }
-                self.world
-                    .insert(player, Velocity::default())
-                    .expect("new entity is alive");
-                self.schedule.add_system(movement_system);
-                self.player = Some(player);
                 self.graphics = Some(renderer);
                 self.resources = Some(resources);
             }
@@ -166,19 +185,26 @@ impl Game for ExampleGame {
             println!("Fixed timestep: {:?}", ctx.delta_time());
         }
 
-        let Some(player) = self.player else {
-            return;
-        };
         let input = ctx.input();
         let timestep = ctx.delta_time();
         let delta = timestep.as_secs_f32();
         let axis = |positive, negative| {
             i8::from(input.action(positive).held) - i8::from(input.action(negative).held)
         };
-        let direction = Vec2::new(
-            f32::from(axis(MOVE_RIGHT, MOVE_LEFT)),
-            f32::from(axis(MOVE_UP, MOVE_DOWN)),
-        );
+        let horizontal = axis(MOVE_RIGHT, MOVE_LEFT);
+        let vertical = axis(MOVE_UP, MOVE_DOWN);
+        if let Some(client) = &self.network {
+            let command = InputCommand {
+                horizontal: i32::from(horizontal),
+                vertical: i32::from(vertical),
+            };
+            client.set_input(command);
+            return;
+        }
+        let Some(player) = self.player else {
+            return;
+        };
+        let direction = Vec2::new(f32::from(horizontal), f32::from(vertical));
         self.world
             .get_mut::<Velocity>(player)
             .expect("player has velocity")

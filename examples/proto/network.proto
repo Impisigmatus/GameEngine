@@ -13,13 +13,35 @@ message Packet {
     EchoRequest echo_request = 5;
     EchoResponse echo_response = 6;
     Disconnect disconnect = 7;
+    InputCommand input_command = 8;
+    WorldSnapshot world_snapshot = 9;
   }
 }
 
 message Hello { uint32 protocol_version = 1; }
-message Welcome { uint32 protocol_version = 1; }
+message Welcome {
+  uint32 protocol_version = 1;
+  uint64 player_id = 2;
+}
 message Ping { uint64 nonce = 1; }
 message Pong { uint64 nonce = 1; }
 message EchoRequest { bytes payload = 1; }
 message EchoResponse { bytes payload = 1; }
 message Disconnect { string reason = 1; }
+
+// Each axis must be -1, 0, or 1. Positions are computed on the server.
+message InputCommand {
+  sint32 horizontal = 1;
+  sint32 vertical = 2;
+}
+
+message PlayerState {
+  uint64 id = 1;
+  float x = 2;
+  float y = 3;
+}
+
+message WorldSnapshot {
+  uint64 tick = 1;
+  repeated PlayerState players = 2;
+}

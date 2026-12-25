@@ -1,4 +1,5 @@
 mod example_game;
+mod multiplayer;
 mod network;
 
 use game_engine::{Engine, InputButton, KeyCode, MouseButton};
@@ -13,17 +14,18 @@ use example_game::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let server = match args.next().as_deref() {
-        None => None,
-        Some("--server") => {
-            let address = args.next().ok_or("missing address after --server")?;
-            if args.next().is_some() {
-                return Err("usage: game [--server <ip:port>]".into());
+    let mut server = None;
+    let mut title = None;
+    const USAGE: &str = "usage: game [--server <ip:port>] [--title <title>]";
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--server" if server.is_none() => {
+                server = Some(args.next().ok_or(USAGE)?.parse()?);
             }
-            Some(address.parse()?)
+            "--title" if title.is_none() => title = Some(args.next().ok_or(USAGE)?),
+            _ => return Err(USAGE.into()),
         }
-        _ => return Err("usage: game [--server <ip:port>]".into()),
-    };
+    }
     let (client, worker) = if let Some(address) = server {
         let (client, worker) = NetworkClient::start(address)?;
         (Some(client), Some(worker))
@@ -34,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
         .init();
     let result = Engine::new()
-        .with_title("Example Game")
+        .with_title(title.unwrap_or_else(|| "Example Game".into()))
         .with_theme(Theme::Dark)
         .with_size(1280, 720)
         .with_action_binding(CHANGE_COLOR, InputButton::Key(KeyCode::Space))

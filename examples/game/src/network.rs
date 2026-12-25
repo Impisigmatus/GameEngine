@@ -8,15 +8,22 @@ use std::{
 
 use game_engine::TcpConnection;
 use prost::Message;
-use tokio::{sync::oneshot, time};
+use tokio::{
+    sync::{oneshot, watch},
+    time,
+};
 
-mod protocol {
+pub(crate) mod protocol {
     include!(concat!(env!("OUT_DIR"), "/game.network.v1.rs"));
 }
 
-use protocol::{Disconnect, EchoRequest, Hello, Packet, Ping, packet::Body};
+use protocol::{
+    Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
+};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const INPUT_INTERVAL: Duration = Duration::from_millis(50);
+const INPUT_MAX_AGE: Duration = Duration::from_millis(150);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const PONG_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,7 +31,7 @@ const DISCONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const ECHO: &[u8] = b"GameEngine network test";
 
 pub(crate) enum NetworkEvent {
-    Connected,
+    Connected(u64),
     EchoReceived,
     RoundTrip(Duration),
 }
@@ -33,6 +40,8 @@ pub(crate) struct NetworkClient {
     pub(crate) events: Receiver<NetworkEvent>,
     pub(crate) result: oneshot::Receiver<io::Result<()>>,
     stop: Option<oneshot::Sender<()>>,
+    input: watch::Sender<Option<(InputCommand, Instant)>>,
+    pub(crate) snapshots: watch::Receiver<Option<WorldSnapshot>>,
 }
 
 impl NetworkClient {
@@ -40,13 +49,17 @@ impl NetworkClient {
         let (events_tx, events) = mpsc::sync_channel(16);
         let (stop, stop_rx) = oneshot::channel();
         let (result_tx, result) = oneshot::channel();
+        let (input, input_rx) = watch::channel(None);
+        let (snapshots_tx, snapshots) = watch::channel(None);
         let worker = thread::Builder::new()
             .name("example-network".into())
             .spawn(move || {
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .and_then(|runtime| runtime.block_on(run(address, events_tx, stop_rx)));
+                    .and_then(|runtime| {
+                        runtime.block_on(run(address, events_tx, stop_rx, input_rx, snapshots_tx))
+                    });
                 let _ = result_tx.send(result);
             })?;
         Ok((
@@ -54,9 +67,15 @@ impl NetworkClient {
                 events,
                 result,
                 stop: Some(stop),
+                input,
+                snapshots,
             },
             worker,
         ))
+    }
+
+    pub(crate) fn set_input(&self, command: InputCommand) {
+        self.input.send_replace(Some((command, Instant::now())));
     }
 }
 
@@ -72,6 +91,8 @@ async fn run(
     address: SocketAddr,
     events: SyncSender<NetworkEvent>,
     mut stop: oneshot::Receiver<()>,
+    input: watch::Receiver<Option<(InputCommand, Instant)>>,
+    snapshots: watch::Sender<Option<WorldSnapshot>>,
 ) -> io::Result<()> {
     let mut connection = tokio::select! {
         biased;
@@ -87,17 +108,19 @@ async fn run(
             let _ = time::timeout(DISCONNECT_TIMEOUT, goodbye).await;
             Ok(())
         }
-        result = session(&mut connection, events, HEARTBEAT_INTERVAL, PONG_TIMEOUT) => result,
+        result = session(&mut connection, events, input, snapshots, HEARTBEAT_INTERVAL, PONG_TIMEOUT) => result,
     }
 }
 
 async fn session(
     connection: &mut TcpConnection,
     events: SyncSender<NetworkEvent>,
+    input: watch::Receiver<Option<(InputCommand, Instant)>>,
+    snapshots: watch::Sender<Option<WorldSnapshot>>,
     interval: Duration,
     pong_timeout: Duration,
 ) -> io::Result<()> {
-    time::timeout(HANDSHAKE_TIMEOUT, async {
+    let player_id = time::timeout(HANDSHAKE_TIMEOUT, async {
         send(
             connection,
             Body::Hello(Hello {
@@ -106,52 +129,83 @@ async fn session(
         )
         .await?;
         match receive(connection).await? {
-            Body::Welcome(welcome) if welcome.protocol_version == VERSION => Ok(()),
-            _ => Err(invalid("expected Welcome with protocol version 1")),
+            Body::Welcome(welcome)
+                if welcome.protocol_version == VERSION && welcome.player_id != 0 =>
+            {
+                Ok(welcome.player_id)
+            }
+            _ => Err(invalid(
+                "expected Welcome with compatible protocol and player ID",
+            )),
         }
     })
     .await??;
-    let _ = events.try_send(NetworkEvent::Connected);
+    let _ = events.try_send(NetworkEvent::Connected(player_id));
 
-    time::timeout(HANDSHAKE_TIMEOUT, async {
+    time::timeout(
+        HANDSHAKE_TIMEOUT,
         send(
             connection,
             Body::EchoRequest(EchoRequest {
                 payload: ECHO.into(),
             }),
-        )
-        .await?;
-        match receive(connection).await? {
-            Body::EchoResponse(response) if response.payload == ECHO => Ok(()),
-            _ => Err(invalid("expected matching EchoResponse")),
-        }
-    })
+        ),
+    )
     .await??;
-    let _ = events.try_send(NetworkEvent::EchoReceived);
-
+    let echo_deadline = time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut echo_pending = true;
     let mut nonce = 0_u64;
-    let mut next_ping = time::Instant::now();
+    let mut last_tick = 0;
+    let mut pending = None;
+    let mut heartbeat = time::interval(interval);
+    let mut input_timer = time::interval(INPUT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    input_timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
+        let pong_deadline = pending
+            .map(|(deadline, _)| deadline)
+            .unwrap_or(echo_deadline);
         tokio::select! {
-            _ = time::sleep_until(next_ping) => {}
-            result = receive(connection) => {
-                result?;
-                return Err(invalid("unexpected server message between heartbeats"));
+            _ = time::sleep_until(echo_deadline), if echo_pending => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "server echo timed out"));
+            }
+            _ = time::sleep_until(pong_deadline), if pending.is_some() => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "server heartbeat timed out"));
+            }
+            _ = heartbeat.tick(), if pending.is_none() => {
+                nonce = nonce.wrapping_add(1);
+                let sent = Instant::now();
+                let deadline = time::Instant::now() + pong_timeout;
+                time::timeout_at(deadline, send(connection, Body::Ping(Ping { nonce }))).await??;
+                pending = Some((deadline, sent));
+            }
+            _ = input_timer.tick(), if !echo_pending => {
+                let command = input.borrow()
+                    .filter(|(_, observed)| observed.elapsed() < INPUT_MAX_AGE)
+                    .map_or_else(InputCommand::default, |(command, _)| command);
+                let deadline = pending.map_or_else(
+                    || time::Instant::now() + pong_timeout,
+                    |(deadline, _)| deadline,
+                );
+                time::timeout_at(deadline, send(connection, Body::InputCommand(command))).await??;
+            }
+            result = receive(connection) => match result? {
+                Body::EchoResponse(response) if echo_pending && response.payload == ECHO => {
+                    echo_pending = false;
+                    let _ = events.try_send(NetworkEvent::EchoReceived);
+                }
+                Body::Pong(pong) if pong.nonce == nonce && pending.is_some() => {
+                    if let Some((_, sent)) = pending.take() {
+                        let _ = events.try_send(NetworkEvent::RoundTrip(sent.elapsed()));
+                    }
+                }
+                Body::WorldSnapshot(snapshot) if snapshot.tick > last_tick => {
+                    last_tick = snapshot.tick;
+                    snapshots.send_replace(Some(snapshot));
+                }
+                _ => return Err(invalid("unexpected server message")),
             }
         }
-        next_ping = time::Instant::now() + interval;
-        nonce = nonce.wrapping_add(1);
-        let sent = Instant::now();
-        time::timeout(pong_timeout, async {
-            send(connection, Body::Ping(Ping { nonce })).await?;
-            match receive(connection).await? {
-                Body::Pong(pong) if pong.nonce == nonce => Ok(()),
-                _ => Err(invalid("expected Pong with matching nonce")),
-            }
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "server heartbeat timed out"))??;
-        let _ = events.try_send(NetworkEvent::RoundTrip(sent.elapsed()));
     }
 }
 
@@ -224,6 +278,7 @@ mod tests {
                 &mut peer,
                 Body::Welcome(protocol::Welcome {
                     protocol_version: VERSION,
+                    player_id: 1,
                 }),
             )
             .await;
@@ -237,13 +292,19 @@ mod tests {
                 }),
             )
             .await;
-            assert!(matches!(read_body(&mut peer).await, Body::Ping(_)));
+            loop {
+                if matches!(read_body(&mut peer).await, Body::Ping(_)) {
+                    break;
+                }
+            }
         };
         let (result, ()) = time::timeout(HANDSHAKE_TIMEOUT, async {
             tokio::join!(
                 session(
                     &mut connection,
                     events,
+                    watch::channel(None).1,
+                    watch::channel(None).0,
                     HEARTBEAT_INTERVAL,
                     Duration::from_millis(50)
                 ),
@@ -287,6 +348,39 @@ mod tests {
         (server, address)
     }
 
+    async fn wait_for_snapshot(
+        client: &mut NetworkClient,
+        predicate: impl Fn(&WorldSnapshot) -> bool,
+    ) -> WorldSnapshot {
+        time::timeout(HANDSHAKE_TIMEOUT, async {
+            loop {
+                client.snapshots.changed().await.unwrap();
+                if let Some(snapshot) = client.snapshots.borrow_and_update().as_ref()
+                    && predicate(snapshot)
+                {
+                    return snapshot.clone();
+                }
+            }
+        })
+        .await
+        .expect("expected world snapshot")
+    }
+
+    fn connected_id(client: &NetworkClient) -> u64 {
+        match client.events.recv_timeout(HANDSHAKE_TIMEOUT).unwrap() {
+            NetworkEvent::Connected(id) => id,
+            _ => panic!("missing connection event"),
+        }
+    }
+
+    fn position(snapshot: &WorldSnapshot, id: u64) -> Option<(f32, f32)> {
+        snapshot
+            .players
+            .iter()
+            .find(|player| player.id == id)
+            .map(|p| (p.x, p.y))
+    }
+
     #[tokio::test]
     #[ignore = "requires a Go server binary at GAME_SERVER_BIN"]
     async fn rust_and_go_exchange_protobuf() {
@@ -308,14 +402,64 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
 
         let (mut client, worker) = NetworkClient::start(address).unwrap();
-        for expected in ["connected", "echo", "rtt"] {
+        let first = connected_id(&client);
+        for expected in ["echo", "rtt"] {
             let event = client.events.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
             match (expected, event) {
-                ("connected", NetworkEvent::Connected) | ("echo", NetworkEvent::EchoReceived) => {}
+                ("echo", NetworkEvent::EchoReceived) => {}
                 ("rtt", NetworkEvent::RoundTrip(duration)) => assert!(duration < PONG_TIMEOUT),
                 _ => panic!("missing expected {expected} event"),
             }
         }
+        let initial =
+            wait_for_snapshot(&mut client, |snapshot| position(snapshot, first).is_some()).await;
+        let (initial_x, initial_y) = position(&initial, first).unwrap();
+
+        let (mut second_client, second_worker) = NetworkClient::start(address).unwrap();
+        let second = connected_id(&second_client);
+        assert_ne!(first, second);
+        let joined = wait_for_snapshot(&mut second_client, |snapshot| {
+            position(snapshot, first).is_some() && position(snapshot, second).is_some()
+        })
+        .await;
+        assert!(joined.tick > initial.tick);
+
+        let input = client.input.clone();
+        let moved = tokio::select! {
+            snapshot = wait_for_snapshot(&mut client, |snapshot| {
+                position(snapshot, first).is_some_and(|(x, _)| x > initial_x + 0.1)
+            }) => snapshot,
+            _ = async {
+                loop {
+                    input.send_replace(Some((InputCommand { horizontal: 1, vertical: 0 }, Instant::now())));
+                    time::sleep(INPUT_INTERVAL).await;
+                }
+            } => unreachable!(),
+        };
+        let (moved_x, moved_y) = position(&moved, first).unwrap();
+        assert_eq!(moved_y, initial_y);
+        wait_for_snapshot(&mut second_client, |snapshot| {
+            snapshot.tick >= moved.tick
+                && position(snapshot, first).is_some_and(|(x, _)| x >= moved_x)
+        })
+        .await;
+
+        client.set_input(InputCommand::default());
+        let stopped =
+            wait_for_snapshot(&mut client, |snapshot| snapshot.tick >= moved.tick + 5).await;
+        let position_at_stop = position(&stopped, first);
+        let later = wait_for_snapshot(&mut second_client, |snapshot| {
+            snapshot.tick >= stopped.tick + 2
+        })
+        .await;
+        assert_eq!(position(&later, first), position_at_stop);
+
+        drop(second_client);
+        second_worker.join().unwrap();
+        wait_for_snapshot(&mut client, |snapshot| {
+            position(snapshot, first).is_some() && position(snapshot, second).is_none()
+        })
+        .await;
         server.0.kill().unwrap();
         let error = time::timeout(HANDSHAKE_TIMEOUT, &mut client.result)
             .await
