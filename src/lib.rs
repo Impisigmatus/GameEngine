@@ -1,11 +1,13 @@
 //! Window management, input, and rendering for desktop games.
 
+mod ecs;
 mod engine;
 mod input;
 mod math;
 mod renderer;
 mod timing;
 
+pub use ecs::{Entity, EntityError, Schedule, Velocity, World, movement_system};
 pub use engine::{Context, Engine, EngineError, Game};
 pub use input::{
     ButtonState, InputButton, InputState, KeyCode, LogicalPosition, MouseButton, PhysicalPosition,

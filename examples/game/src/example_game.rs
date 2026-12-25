@@ -1,6 +1,7 @@
 use game_engine::{
-    Context, FrameStatus, Game, InputButton, Mesh, MouseButton, OrthographicCamera, PhysicalSize,
-    Quat, RenderError, Renderer, Transform, Vec2, Vertex,
+    Context, Entity, FrameStatus, Game, InputButton, Mesh, MouseButton, OrthographicCamera,
+    PhysicalSize, Quat, RenderError, Renderer, Schedule, Transform, Vec2, Velocity, Vertex, World,
+    movement_system,
 };
 
 pub(crate) const CHANGE_COLOR: &str = "change_color";
@@ -36,7 +37,9 @@ const TRIANGLE_VERTICES: [Vertex; 3] = [
 #[derive(Default)]
 pub(crate) struct ExampleGame {
     graphics: Option<(Renderer, Mesh)>,
-    transform: Transform,
+    world: World,
+    schedule: Schedule,
+    triangle: Option<Entity>,
     first_frame: bool,
     alternate_color: bool,
     last_focus: Option<bool>,
@@ -52,7 +55,18 @@ impl Game for ExampleGame {
             Ok::<_, RenderError>((renderer, mesh))
         });
         match result {
-            Ok(graphics) => self.graphics = Some(graphics),
+            Ok(graphics) => {
+                let triangle = self.world.spawn();
+                self.world
+                    .insert(triangle, Transform::default())
+                    .expect("new entity is alive");
+                self.world
+                    .insert(triangle, Velocity::default())
+                    .expect("new entity is alive");
+                self.schedule.add_system(movement_system);
+                self.triangle = Some(triangle);
+                self.graphics = Some(graphics);
+            }
             Err(error) => ctx.request_exit_with_error(error.into()),
         }
     }
@@ -63,8 +77,12 @@ impl Game for ExampleGame {
             println!("Fixed timestep: {:?}", ctx.delta_time());
         }
 
+        let Some(triangle) = self.triangle else {
+            return;
+        };
         let input = ctx.input();
-        let delta = ctx.delta_time().as_secs_f32();
+        let timestep = ctx.delta_time();
+        let delta = timestep.as_secs_f32();
         let axis = |positive, negative| {
             i8::from(input.action(positive).held) - i8::from(input.action(negative).held)
         };
@@ -72,19 +90,26 @@ impl Game for ExampleGame {
             f32::from(axis(MOVE_RIGHT, MOVE_LEFT)),
             f32::from(axis(MOVE_UP, MOVE_DOWN)),
         );
-        self.transform.position += direction.normalize_or_zero().extend(0.0) * delta;
+        self.world
+            .get_mut::<Velocity>(triangle)
+            .expect("triangle has velocity")
+            .0 = direction.normalize_or_zero().extend(0.0);
+        let transform = self
+            .world
+            .get_mut::<Transform>(triangle)
+            .expect("triangle has transform");
         let rotation = f32::from(axis(ROTATE_LEFT, ROTATE_RIGHT));
         if rotation != 0.0 {
-            self.transform.rotation = (Quat::from_rotation_z(rotation * delta * 2.0)
-                * self.transform.rotation)
-                .normalize();
+            transform.rotation =
+                (Quat::from_rotation_z(rotation * delta * 2.0) * transform.rotation).normalize();
         }
         let scale = f32::from(axis(SCALE_UP, SCALE_DOWN));
         if scale != 0.0 {
-            let size = (self.transform.scale.x * (scale * delta).exp()).clamp(0.25, 4.0);
-            self.transform.scale.x = size;
-            self.transform.scale.y = size;
+            let size = (transform.scale.x * (scale * delta).exp()).clamp(0.25, 4.0);
+            transform.scale.x = size;
+            transform.scale.y = size;
         }
+        self.schedule.run(&mut self.world, timestep);
     }
 
     fn update(&mut self, ctx: &mut Context) {
@@ -127,7 +152,10 @@ impl Game for ExampleGame {
         let Some(view_projection) = CAMERA.view_projection(ctx.window().inner_size()) else {
             return;
         };
-        let model_view_projection = view_projection * self.transform.matrix();
+        let Some(transform) = self.triangle.and_then(|id| self.world.get::<Transform>(id)) else {
+            return;
+        };
+        let model_view_projection = view_projection * transform.matrix();
         match renderer.render_transformed(color, Some(mesh), model_view_projection) {
             Ok(FrameStatus::Presented) => {}
             Ok(FrameStatus::Skipped) => return,
