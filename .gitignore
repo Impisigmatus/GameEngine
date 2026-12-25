@@ -1,3 +1,5 @@
 /target/
-/.vscode/
+.vscode/
+graphify-out/
 *__debug_bin*
+AGENTS.md

@@ -1,1 +1,1 @@
-pub const GREETING: &str = "Hello, Rust!";
+pub const GREETING: &str = "Hello, GameEngine!";
