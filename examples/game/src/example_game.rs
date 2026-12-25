@@ -1,7 +1,9 @@
+use std::{path::Path, sync::Arc};
+
 use game_engine::{
-    Context, Entity, FrameStatus, Game, InputButton, Mesh, MouseButton, OrthographicCamera,
-    PhysicalSize, Quat, RenderError, Renderer, Schedule, Transform, Vec2, Velocity, Vertex, World,
-    movement_system,
+    AssetError, AssetId, AssetStore, Context, Entity, FrameStatus, Game, InputButton, Mesh,
+    MouseButton, OrthographicCamera, PhysicalSize, Quat, RenderError, Renderer, Schedule,
+    Transform, Vec2, Velocity, Vertex, World, movement_system,
 };
 
 pub(crate) const CHANGE_COLOR: &str = "change_color";
@@ -34,8 +36,34 @@ const TRIANGLE_VERTICES: [Vertex; 3] = [
     },
 ];
 
+struct Resources {
+    store: AssetStore,
+    window_ready: AssetId,
+}
+
+impl Resources {
+    fn load() -> Result<Self, AssetError> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let mut store = AssetStore::new(root);
+        let window_ready = store.load("window-ready.txt")?;
+        let message = store.get(window_ready).expect("loaded resource exists");
+        let repeated_id = store.load("window-ready.txt")?;
+        let repeated = store.get(repeated_id).expect("loaded resource exists");
+        println!("{}", String::from_utf8_lossy(&message).trim_end());
+        println!(
+            "Window message cache hit: {}",
+            window_ready == repeated_id && Arc::ptr_eq(&message, &repeated)
+        );
+        Ok(Self {
+            store,
+            window_ready,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ExampleGame {
+    resources: Option<Resources>,
     graphics: Option<(Renderer, Mesh)>,
     world: World,
     schedule: Schedule,
@@ -66,6 +94,13 @@ impl Game for ExampleGame {
                 self.schedule.add_system(movement_system);
                 self.triangle = Some(triangle);
                 self.graphics = Some(graphics);
+                match Resources::load() {
+                    Ok(resources) => self.resources = Some(resources),
+                    Err(error) => eprintln!(
+                        "{error}: {}",
+                        std::error::Error::source(&error).expect("file error has a source")
+                    ),
+                }
             }
             Err(error) => ctx.request_exit_with_error(error.into()),
         }
@@ -172,6 +207,9 @@ impl Game for ExampleGame {
     }
 
     fn shutdown(&mut self, _ctx: &mut Context) {
+        if let Some(mut resources) = self.resources.take() {
+            resources.store.unload(resources.window_ready);
+        }
         println!("Game closed.");
     }
 }
