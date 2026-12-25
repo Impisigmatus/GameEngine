@@ -5,7 +5,9 @@ mod ecs;
 mod engine;
 mod input;
 mod math;
+mod network;
 mod renderer;
+mod sprite;
 mod timing;
 
 pub use assets::{AssetError, AssetId, AssetStore};
@@ -18,3 +20,6 @@ pub use input::{
 
 pub use math::{Mat4, OrthographicCamera, Quat, Transform, Vec2, Vec3};
 pub use renderer::{FrameStatus, Mesh, RenderError, Renderer, Vertex};
+pub use sprite::Sprite;
+
+pub use network::{MAX_MESSAGE_SIZE, TcpConnection};

@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package game.network.v1;
+
+option go_package = "github.com/Impisigmatus/GameEngine/examples/server/protocol";
+
+message Packet {
+  oneof body {
+    Hello hello = 1;
+    Welcome welcome = 2;
+    Ping ping = 3;
+    Pong pong = 4;
+    EchoRequest echo_request = 5;
+    EchoResponse echo_response = 6;
+    Disconnect disconnect = 7;
+  }
+}
+
+message Hello { uint32 protocol_version = 1; }
+message Welcome { uint32 protocol_version = 1; }
+message Ping { uint64 nonce = 1; }
+message Pong { uint64 nonce = 1; }
+message EchoRequest { bytes payload = 1; }
+message EchoResponse { bytes payload = 1; }
+message Disconnect { string reason = 1; }

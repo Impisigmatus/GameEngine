@@ -1,10 +1,12 @@
 use std::{path::Path, sync::Arc};
 
 use game_engine::{
-    AssetError, AssetId, AssetStore, Context, Entity, FrameStatus, Game, InputButton, Mesh,
-    MouseButton, OrthographicCamera, PhysicalSize, Quat, RenderError, Renderer, Schedule,
-    Transform, Vec2, Velocity, Vertex, World, movement_system,
+    AssetError, AssetId, AssetStore, Context, Entity, FrameStatus, Game, InputButton, MouseButton,
+    OrthographicCamera, PhysicalSize, Quat, RenderError, Renderer, Schedule, Sprite, Transform,
+    Vec2, Vec3, Velocity, World, movement_system,
 };
+
+use crate::network::{NetworkClient, NetworkEvent};
 
 pub(crate) const CHANGE_COLOR: &str = "change_color";
 pub(crate) const MOVE_LEFT: &str = "move_left";
@@ -21,53 +23,56 @@ const CAMERA: OrthographicCamera = OrthographicCamera {
     height: 2.0,
 };
 
-const TRIANGLE_VERTICES: [Vertex; 3] = [
-    Vertex {
-        position: [0.0, 0.6],
-        color: [1.0, 0.05, 0.05],
-    },
-    Vertex {
-        position: [-0.55, -0.5],
-        color: [0.05, 1.0, 0.05],
-    },
-    Vertex {
-        position: [0.55, -0.5],
-        color: [0.05, 0.05, 1.0],
-    },
-];
-
 struct Resources {
     store: AssetStore,
-    window_ready: AssetId,
+    window_ready: Option<AssetId>,
+    diamond: AssetId,
 }
 
 impl Resources {
     fn load() -> Result<Self, AssetError> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mut store = AssetStore::new(root);
-        let window_ready = store.load("window-ready.txt")?;
-        let message = store.get(window_ready).expect("loaded resource exists");
+        let diamond = store.load("diamond.png")?;
+        let window_ready = match Self::show_window_message(&mut store) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                eprintln!(
+                    "{error}: {}",
+                    std::error::Error::source(&error).expect("file error has a source")
+                );
+                None
+            }
+        };
+        Ok(Self {
+            store,
+            window_ready,
+            diamond,
+        })
+    }
+
+    fn show_window_message(store: &mut AssetStore) -> Result<AssetId, AssetError> {
+        let id = store.load("window-ready.txt")?;
+        let message = store.get(id).expect("loaded resource exists");
         let repeated_id = store.load("window-ready.txt")?;
         let repeated = store.get(repeated_id).expect("loaded resource exists");
         println!("{}", String::from_utf8_lossy(&message).trim_end());
         println!(
             "Window message cache hit: {}",
-            window_ready == repeated_id && Arc::ptr_eq(&message, &repeated)
+            id == repeated_id && Arc::ptr_eq(&message, &repeated)
         );
-        Ok(Self {
-            store,
-            window_ready,
-        })
+        Ok(id)
     }
 }
 
 #[derive(Default)]
 pub(crate) struct ExampleGame {
+    network: Option<NetworkClient>,
     resources: Option<Resources>,
-    graphics: Option<(Renderer, Mesh)>,
+    graphics: Option<Renderer>,
     world: World,
     schedule: Schedule,
-    triangle: Option<Entity>,
+    player: Option<Entity>,
     first_frame: bool,
     alternate_color: bool,
     last_focus: Option<bool>,
@@ -75,32 +80,81 @@ pub(crate) struct ExampleGame {
     first_fixed_step: bool,
 }
 
+impl ExampleGame {
+    pub(crate) fn new(network: Option<NetworkClient>) -> Self {
+        Self {
+            network,
+            ..Self::default()
+        }
+    }
+
+    fn poll_network(&mut self) {
+        let Some(client) = &mut self.network else {
+            return;
+        };
+        for event in client.events.try_iter() {
+            match event {
+                NetworkEvent::Connected => println!("Connected to game server."),
+                NetworkEvent::EchoReceived => println!("Server echo received."),
+                NetworkEvent::RoundTrip(rtt) => println!("Network RTT: {rtt:?}"),
+            }
+        }
+        match client.result.try_recv() {
+            Ok(Err(error)) => eprintln!("Network disconnected: {error}"),
+            Ok(Ok(())) => println!("Network disconnected."),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                eprintln!("Network worker stopped unexpectedly.");
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+        }
+        self.network = None;
+    }
+}
+
 impl Game for ExampleGame {
     fn start(&mut self, ctx: &mut Context) {
         let result = pollster::block_on(async {
-            let renderer = Renderer::new(ctx.window()).await?;
-            let mesh = renderer.create_mesh(&TRIANGLE_VERTICES, &[0, 1, 2])?;
-            Ok::<_, RenderError>((renderer, mesh))
+            let resources = Resources::load()?;
+            let mut renderer = Renderer::new(ctx.window()).await?;
+            renderer.load_sprite_texture(&resources.store, resources.diamond)?;
+            Ok::<_, RenderError>((renderer, resources))
         });
         match result {
-            Ok(graphics) => {
-                let triangle = self.world.spawn();
+            Ok((renderer, resources)) => {
+                let texture = resources.diamond;
+                let backdrop = self.world.spawn();
+                let player = self.world.spawn();
+                for (id, position, layer) in [
+                    (backdrop, Vec3::new(-0.3, -0.15, 0.0), 0),
+                    (player, Vec3::ZERO, 1),
+                ] {
+                    self.world
+                        .insert(
+                            id,
+                            Transform {
+                                position,
+                                ..Default::default()
+                            },
+                        )
+                        .expect("new entity is alive");
+                    self.world
+                        .insert(
+                            id,
+                            Sprite {
+                                texture,
+                                size: Vec2::splat(1.2),
+                                layer,
+                            },
+                        )
+                        .expect("new entity is alive");
+                }
                 self.world
-                    .insert(triangle, Transform::default())
-                    .expect("new entity is alive");
-                self.world
-                    .insert(triangle, Velocity::default())
+                    .insert(player, Velocity::default())
                     .expect("new entity is alive");
                 self.schedule.add_system(movement_system);
-                self.triangle = Some(triangle);
-                self.graphics = Some(graphics);
-                match Resources::load() {
-                    Ok(resources) => self.resources = Some(resources),
-                    Err(error) => eprintln!(
-                        "{error}: {}",
-                        std::error::Error::source(&error).expect("file error has a source")
-                    ),
-                }
+                self.player = Some(player);
+                self.graphics = Some(renderer);
+                self.resources = Some(resources);
             }
             Err(error) => ctx.request_exit_with_error(error.into()),
         }
@@ -112,7 +166,7 @@ impl Game for ExampleGame {
             println!("Fixed timestep: {:?}", ctx.delta_time());
         }
 
-        let Some(triangle) = self.triangle else {
+        let Some(player) = self.player else {
             return;
         };
         let input = ctx.input();
@@ -126,13 +180,13 @@ impl Game for ExampleGame {
             f32::from(axis(MOVE_UP, MOVE_DOWN)),
         );
         self.world
-            .get_mut::<Velocity>(triangle)
-            .expect("triangle has velocity")
+            .get_mut::<Velocity>(player)
+            .expect("player has velocity")
             .0 = direction.normalize_or_zero().extend(0.0);
         let transform = self
             .world
-            .get_mut::<Transform>(triangle)
-            .expect("triangle has transform");
+            .get_mut::<Transform>(player)
+            .expect("player has transform");
         let rotation = f32::from(axis(ROTATE_LEFT, ROTATE_RIGHT));
         if rotation != 0.0 {
             transform.rotation =
@@ -148,6 +202,7 @@ impl Game for ExampleGame {
     }
 
     fn update(&mut self, ctx: &mut Context) {
+        self.poll_network();
         let input = ctx.input();
         if input.action(CHANGE_COLOR).pressed {
             self.alternate_color = !self.alternate_color;
@@ -176,7 +231,7 @@ impl Game for ExampleGame {
     }
 
     fn render(&mut self, ctx: &mut Context) {
-        let Some((renderer, mesh)) = &mut self.graphics else {
+        let Some(renderer) = &mut self.graphics else {
             return;
         };
         let color = if self.alternate_color {
@@ -184,14 +239,7 @@ impl Game for ExampleGame {
         } else {
             [0.016, 0.030, 0.058, 1.0]
         };
-        let Some(view_projection) = CAMERA.view_projection(ctx.window().inner_size()) else {
-            return;
-        };
-        let Some(transform) = self.triangle.and_then(|id| self.world.get::<Transform>(id)) else {
-            return;
-        };
-        let model_view_projection = view_projection * transform.matrix();
-        match renderer.render_transformed(color, Some(mesh), model_view_projection) {
+        match renderer.render_sprites(color, &self.world, &CAMERA) {
             Ok(FrameStatus::Presented) => {}
             Ok(FrameStatus::Skipped) => return,
             Err(error) => {
@@ -207,8 +255,15 @@ impl Game for ExampleGame {
     }
 
     fn shutdown(&mut self, _ctx: &mut Context) {
+        self.network = None;
         if let Some(mut resources) = self.resources.take() {
-            resources.store.unload(resources.window_ready);
+            if let Some(renderer) = &mut self.graphics {
+                renderer.unload_sprite_texture(resources.diamond);
+            }
+            resources.store.unload(resources.diamond);
+            if let Some(id) = resources.window_ready {
+                resources.store.unload(id);
+            }
         }
         println!("Game closed.");
     }

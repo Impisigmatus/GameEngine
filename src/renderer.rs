@@ -4,7 +4,7 @@ use thiserror::Error;
 use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
 use winit::{dpi::PhysicalSize, window::Window};
 
-use crate::Mat4;
+use crate::{AssetId, AssetStore, Mat4, OrthographicCamera, World, sprite::SpriteRenderer};
 
 const TRANSFORM_SIZE: u64 = size_of::<[f32; 16]>() as u64;
 
@@ -35,6 +35,22 @@ pub enum FrameStatus {
 /// Errors initializing the renderer, preparing geometry, or drawing a frame.
 #[derive(Debug, Error)]
 pub enum RenderError {
+    #[error(transparent)]
+    Asset(#[from] crate::AssetError),
+    #[error("sprite asset {0:?} is missing from the asset store")]
+    MissingSpriteAsset(AssetId),
+    #[error("sprite texture {0:?} has not been uploaded")]
+    SpriteTextureNotUploaded(AssetId),
+    #[error("failed to decode PNG sprite asset {id:?}: {source}")]
+    SpriteImage {
+        id: AssetId,
+        #[source]
+        source: image::ImageError,
+    },
+    #[error("sprite vertices exceed the GPU buffer limit")]
+    TooManySprites,
+    #[error("invalid orthographic camera")]
+    InvalidCamera,
     #[error("failed to create the GPU surface: {0}")]
     CreateSurface(#[from] wgpu::CreateSurfaceError),
     #[error("failed to select a compatible GPU adapter: {0}")]
@@ -86,6 +102,7 @@ impl From<CurrentSurfaceTexture> for FrameAction {
 /// Draws colored, indexed triangles into one desktop window.
 pub struct Renderer {
     window: Arc<Window>,
+    sprites: SpriteRenderer,
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     adapter: wgpu::Adapter,
@@ -176,6 +193,7 @@ impl Renderer {
         });
         let renderer = Self {
             window,
+            sprites: SpriteRenderer::new(&device),
             instance,
             surface,
             adapter,
@@ -260,6 +278,86 @@ impl Renderer {
             return Err(RenderError::ForeignMesh);
         }
 
+        self.draw_frame(|renderer, frame, _| {
+            if mesh.is_some() {
+                renderer.queue.write_buffer(
+                    &renderer.transform_buffer,
+                    0,
+                    bytemuck::bytes_of(&model_view_projection.to_cols_array()),
+                );
+            }
+            renderer.present(frame, clear, |pass| {
+                if let Some(mesh) = mesh {
+                    let (_, pipeline) = renderer.pipeline.as_ref().expect("surface is configured");
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &renderer.transform_bind_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+            })
+        })
+    }
+
+    /// Upload a PNG from the asset store. An already uploaded ID is reused.
+    pub fn load_sprite_texture(
+        &mut self,
+        assets: &AssetStore,
+        id: AssetId,
+    ) -> Result<(), RenderError> {
+        self.check_gpu()?;
+        if self.sprites.contains(id) {
+            return Ok(());
+        }
+        let bytes = assets.get(id).ok_or(RenderError::MissingSpriteAsset(id))?;
+        self.sprites.upload(&self.device, &self.queue, id, &bytes)?;
+        if let Err(error) = self.check_gpu() {
+            self.sprites.unload(id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Release a GPU texture without changing the source asset store.
+    pub fn unload_sprite_texture(&mut self, id: AssetId) -> bool {
+        self.sprites.unload(id)
+    }
+
+    /// Clear the window and draw entities with a sprite and a transform.
+    ///
+    /// Textures must be uploaded first. Lower layers draw first, with ties
+    /// resolved in ascending entity ID order.
+    pub fn render_sprites(
+        &mut self,
+        clear: [f64; 4],
+        world: &World,
+        camera: &OrthographicCamera,
+    ) -> Result<FrameStatus, RenderError> {
+        self.draw_frame(|renderer, frame, size| {
+            let view_projection = camera
+                .view_projection(size)
+                .ok_or(RenderError::InvalidCamera)?;
+            let config = renderer
+                .configuration
+                .as_ref()
+                .expect("surface is configured");
+            renderer.sprites.configure(&renderer.device, config.format);
+            let draws = renderer
+                .sprites
+                .prepare(&renderer.device, world, view_projection)?;
+            renderer.present(frame, clear, |pass| {
+                if let Some(draws) = &draws {
+                    draws.draw(pass);
+                }
+            })
+        })
+    }
+
+    fn draw_frame(
+        &mut self,
+        draw: impl FnOnce(&mut Self, wgpu::SurfaceTexture, PhysicalSize<u32>) -> Result<(), RenderError>,
+    ) -> Result<FrameStatus, RenderError> {
+        self.check_gpu()?;
         let limit = self.device.limits().max_texture_dimension_2d;
         let size = self.window.inner_size();
         if !validate_surface_size(size, limit)? {
@@ -280,8 +378,8 @@ impl Renderer {
             self.configure(size)?;
             match FrameAction::from(self.surface.get_current_texture()) {
                 FrameAction::Present(frame, recovery) => {
-                    self.present(frame, clear, mesh, model_view_projection)?;
                     self.pending_recovery = recovery;
+                    draw(self, frame, size)?;
                     return Ok(FrameStatus::Presented);
                 }
                 FrameAction::Retry(recovery) => {
@@ -372,16 +470,8 @@ impl Renderer {
         &self,
         frame: wgpu::SurfaceTexture,
         [r, g, b, a]: [f64; 4],
-        mesh: Option<&Mesh>,
-        model_view_projection: Mat4,
+        draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) -> Result<(), RenderError> {
-        if mesh.is_some() {
-            self.queue.write_buffer(
-                &self.transform_buffer,
-                0,
-                bytemuck::bytes_of(&model_view_projection.to_cols_array()),
-            );
-        }
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self
             .device
@@ -402,14 +492,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            if let Some(mesh) = mesh {
-                let (_, pipeline) = self.pipeline.as_ref().expect("surface is configured");
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &self.transform_bind_group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-            }
+            draw(&mut pass);
         }
         self.queue.submit([encoder.finish()]);
         self.check_gpu()?;

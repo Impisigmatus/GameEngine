@@ -11,7 +11,15 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo +stable build --workspace --locked
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: examples/server/go.mod
+          cache: false
+      - name: Build Go peer for the Rust integration test
+        working-directory: examples/server
+        run: go build -o "$RUNNER_TEMP/game-server" .
       - run: cargo +stable test --workspace --locked
+      - run: GAME_SERVER_BIN="$RUNNER_TEMP/game-server" cargo +stable test --locked -p game rust_and_go_exchange_protobuf -- --ignored
 
   go:
     runs-on: ubuntu-latest

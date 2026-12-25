@@ -10,7 +10,7 @@ use crate::{Transform, Vec3};
 static NEXT_ENTITY: AtomicU64 = AtomicU64::new(0);
 
 /// An identifier that is unique across worlds and never reused.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Entity(u64);
 
 /// Failure to operate on an entity that is not alive in this world.
