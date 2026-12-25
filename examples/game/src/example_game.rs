@@ -1,8 +1,10 @@
 use std::{num::NonZeroU32, rc::Rc};
 
-use game_engine::{Context, Game};
+use game_engine::{Context, Game, InputButton, MouseButton, PhysicalSize};
 use softbuffer::{SoftBufferError, Surface};
 use winit::window::Window;
+
+pub(crate) const CHANGE_COLOR: &str = "change_color";
 
 type FrameSurface = Surface<Rc<Window>, Rc<Window>>;
 
@@ -10,6 +12,9 @@ type FrameSurface = Surface<Rc<Window>, Rc<Window>>;
 pub(crate) struct ExampleGame {
     surface: Option<FrameSurface>,
     first_frame: bool,
+    alternate_color: bool,
+    last_focus: Option<bool>,
+    last_size: Option<PhysicalSize<u32>>,
     first_fixed_step: bool,
 }
 
@@ -34,9 +39,44 @@ impl Game for ExampleGame {
         }
     }
 
+    fn update(&mut self, ctx: &mut Context) {
+        let input = ctx.input();
+        if input.action(CHANGE_COLOR).pressed {
+            self.alternate_color = !self.alternate_color;
+            println!("Color changed.");
+        }
+
+        if input.button(InputButton::Mouse(MouseButton::Left)).pressed
+            && let Some(position) = input.cursor_position_logical()
+        {
+            println!(
+                "Cursor: ({:.1}, {:.1}) logical pixels",
+                position.x, position.y
+            );
+        }
+
+        let focused = input.is_focused();
+        if self.last_focus.replace(focused) != Some(focused) {
+            println!("Window focused: {focused}");
+        }
+
+        let size = input.window_size();
+        if self.last_size.replace(size) != Some(size) {
+            println!(
+                "Window size: {}×{} physical pixels",
+                size.width, size.height
+            );
+        }
+    }
+
     fn render(&mut self, ctx: &mut Context) {
+        let color = if self.alternate_color {
+            0x0052_2d55
+        } else {
+            0x0022_3044
+        };
         if let Some(surface) = &mut self.surface
-            && let Err(error) = present_frame(surface, &ctx.window())
+            && let Err(error) = present_frame(surface, &ctx.window(), color)
         {
             eprintln!("Could not present the example frame: {error}");
             ctx.request_exit();
@@ -54,7 +94,11 @@ impl Game for ExampleGame {
     }
 }
 
-fn present_frame(surface: &mut FrameSurface, window: &Window) -> Result<(), SoftBufferError> {
+fn present_frame(
+    surface: &mut FrameSurface,
+    window: &Window,
+    color: u32,
+) -> Result<(), SoftBufferError> {
     let size = window.inner_size();
     let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
     else {
@@ -63,7 +107,7 @@ fn present_frame(surface: &mut FrameSurface, window: &Window) -> Result<(), Soft
 
     surface.resize(width, height)?;
     let mut buffer = surface.buffer_mut()?;
-    buffer.fill(0x0022_3044);
+    buffer.fill(color);
     window.pre_present_notify();
     buffer.present()
 }

@@ -8,10 +8,14 @@ use winit::{
     error::{EventLoopError, OsError},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::PhysicalKey,
     window::{Theme, Window, WindowId},
 };
 
-use crate::timing::Timing;
+use crate::{
+    input::{InputButton, InputState},
+    timing::Timing,
+};
 
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
@@ -50,8 +54,9 @@ pub trait Game {
     fn shutdown(&mut self, _ctx: &mut Context) {}
 }
 
-/// Timing and lifecycle controls available to game callbacks.
+/// Input, timing and lifecycle controls available to game callbacks.
 pub struct Context {
+    input: InputState,
     window: Option<Rc<Window>>,
     fixed_timestep: Duration,
     frame_time: Duration,
@@ -60,6 +65,10 @@ pub struct Context {
 }
 
 impl Context {
+    /// Input state for the current callback.
+    pub fn input(&self) -> &InputState {
+        &self.input
+    }
     /// Window for presenting frames, available in every game callback.
     pub fn window(&self) -> Rc<Window> {
         Rc::clone(
@@ -110,6 +119,7 @@ impl Context {
 /// after an X11 unmap, so
 /// minimizing or covering the window there may leave the loop running.
 pub struct Engine {
+    bindings: Vec<(String, InputButton)>,
     title: String,
     theme: Option<Theme>,
     width: u32,
@@ -121,6 +131,7 @@ pub struct Engine {
 impl Default for Engine {
     fn default() -> Self {
         Self {
+            bindings: Vec::new(),
             title: "GameEngine".into(),
             theme: None,
             width: 1280,
@@ -168,8 +179,14 @@ impl Engine {
         self
     }
 
+    /// Bind a physical button to a named action. Multiple buttons can hold one action.
+    pub fn with_action_binding(mut self, action: impl Into<String>, button: InputButton) -> Self {
+        self.bindings.push((action.into(), button));
+        self
+    }
+
     /// Run the desktop event loop. Call this from the application's main thread.
-    pub fn run(self, game: impl Game) -> Result<(), EngineError> {
+    pub fn run(mut self, game: impl Game) -> Result<(), EngineError> {
         if self.width == 0 || self.height == 0 {
             return Err(EngineError::InvalidWindowSize);
         }
@@ -184,6 +201,7 @@ impl Engine {
         let mut app = Application {
             timing: Timing::new(self.fixed_timestep, self.max_fixed_steps),
             context: Context {
+                input: InputState::new(std::mem::take(&mut self.bindings)),
                 window: None,
                 fixed_timestep: self.fixed_timestep,
                 frame_time: Duration::ZERO,
@@ -230,6 +248,7 @@ impl<G: Game> Application<G> {
     fn update_pause(&mut self, was_paused: bool) {
         if was_paused != self.paused() {
             self.timing.reset();
+            self.context.input.discard_presses();
             self.context.frame_time = Duration::ZERO;
             self.next_frame = None;
             tracing::debug!(paused = self.paused(), "changed game loop pause state");
@@ -243,19 +262,23 @@ impl<G: Game> Application<G> {
         self.context.frame_time = elapsed;
 
         self.context.in_fixed_update = true;
+        self.context.input.set_fixed(true);
         for _ in 0..fixed_steps {
             self.game.fixed_update(&mut self.context);
+            self.context.input.finish_fixed();
             if self.context.exit_requested {
                 break;
             }
         }
         self.context.in_fixed_update = false;
+        self.context.input.set_fixed(false);
         if !self.context.exit_requested {
             self.game.update(&mut self.context);
         }
         if !self.context.exit_requested {
             self.game.render(&mut self.context);
         }
+        self.context.input.finish_frame();
     }
 }
 
@@ -263,7 +286,9 @@ impl<G: Game> ApplicationHandler for Application<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let was_paused = self.paused();
         self.suspended = false;
-        if self.context.window.is_none() {
+        if let Some(window) = &self.context.window {
+            self.context.input.set_focus(window.has_focus());
+        } else {
             let attributes = Window::default_attributes()
                 .with_title(&self.config.title)
                 .with_theme(self.config.theme)
@@ -272,6 +297,9 @@ impl<G: Game> ApplicationHandler for Application<G> {
                 Ok(window) => {
                     let size = window.inner_size();
                     self.zero_size = size.width == 0 || size.height == 0;
+                    self.context.input.set_size(size);
+                    self.context.input.set_scale_factor(window.scale_factor());
+                    self.context.input.set_focus(window.has_focus());
                     self.context.window = Some(Rc::new(window));
                     tracing::debug!("game window created");
                     self.game.start(&mut self.context);
@@ -292,6 +320,8 @@ impl<G: Game> ApplicationHandler for Application<G> {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         let was_paused = self.paused();
         self.suspended = true;
+        self.context.input.set_focus(false);
+        self.context.input.set_cursor(None);
         self.update_pause(was_paused);
     }
 
@@ -315,7 +345,34 @@ impl<G: Game> ApplicationHandler for Application<G> {
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
             WindowEvent::RedrawRequested if !was_paused => self.redraw(),
-            WindowEvent::Resized(size) => self.zero_size = size.width == 0 || size.height == 0,
+            WindowEvent::Resized(size) => {
+                self.zero_size = size.width == 0 || size.height == 0;
+                self.context.input.set_size(size);
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.context.input.set_scale_factor(scale_factor);
+            }
+            WindowEvent::Focused(focused) => self.context.input.set_focus(focused),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.context.input.set_cursor(Some(position));
+            }
+            WindowEvent::CursorLeft { .. } => self.context.input.set_cursor(None),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if !event.repeat && !self.suspended => {
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    self.context
+                        .input
+                        .set_button(InputButton::Key(key), event.state.is_pressed());
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } if !self.suspended => {
+                self.context
+                    .input
+                    .set_button(InputButton::Mouse(button), state.is_pressed());
+            }
             WindowEvent::Occluded(occluded) => self.occluded = occluded,
             _ => {}
         }
