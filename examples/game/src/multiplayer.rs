@@ -5,7 +5,7 @@ use std::{
 
 use game_engine::{AssetId, Entity, Sprite, Transform, Vec2, World};
 
-use crate::network::protocol::WorldSnapshot;
+use crate::network::{SceneGeometry, protocol::WorldSnapshot};
 
 const SERVER_TICK: Duration = Duration::from_millis(50);
 
@@ -18,6 +18,7 @@ struct Player {
 #[derive(Default)]
 pub(crate) struct Multiplayer {
     pub(crate) own_id: Option<u64>,
+    pub(crate) geometry: Option<SceneGeometry>,
     players: HashMap<u64, Player>,
     last_snapshot: Option<(u64, Instant)>,
     blend_time: Duration,
@@ -62,7 +63,11 @@ impl Multiplayer {
                         entity,
                         Sprite {
                             texture,
-                            size: Vec2::splat(if own { 0.38 } else { 0.28 }),
+                            size: Vec2::splat(
+                                self.geometry
+                                    .as_ref()
+                                    .map_or(0.28, |scene| scene.player_half_extent * 2.0),
+                            ),
                             layer: i32::from(own),
                         },
                     )
@@ -100,6 +105,7 @@ impl Multiplayer {
             world.despawn(player.entity);
         }
         self.last_snapshot = None;
+        self.geometry = None;
     }
 }
 

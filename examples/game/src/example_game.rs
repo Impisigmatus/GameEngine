@@ -164,7 +164,8 @@ impl ExampleGame {
         };
         for event in client.events.try_iter() {
             match event {
-                NetworkEvent::Connected(id) => {
+                NetworkEvent::Connected(id, geometry) => {
+                    self.multiplayer.geometry = Some(geometry);
                     self.multiplayer.own_id = Some(id);
                     println!("Connected to game server as player {id}.");
                 }
@@ -250,6 +251,13 @@ impl ExampleGame {
     }
 
     fn debug_lines(&self, ctx: &Context) -> Vec<DebugLine2d> {
+        if let Some(scene) = &self.multiplayer.geometry {
+            return scene
+                .colliders
+                .iter()
+                .flat_map(|bounds| collider_lines(bounds.min(), bounds.max(), [0.2, 1.0, 0.2]))
+                .collect();
+        }
         if !self.show_physics {
             return Vec::new();
         }
@@ -262,16 +270,7 @@ impl ExampleGame {
             else {
                 continue;
             };
-            let min = bounds.min();
-            let max = bounds.max();
-            let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
-            for (start, end) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
-                lines.push(DebugLine2d {
-                    start,
-                    end,
-                    color: [0.2, 1.0, 0.2],
-                });
-            }
+            lines.extend(collider_lines(bounds.min(), bounds.max(), [0.2, 1.0, 0.2]));
         }
         if let Some(origin) = ctx
             .input()
@@ -299,6 +298,15 @@ impl ExampleGame {
     }
 }
 
+fn collider_lines(min: Vec2, max: Vec2, color: [f32; 3]) -> [DebugLine2d; 4] {
+    let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
+    std::array::from_fn(|index| DebugLine2d {
+        start: corners[index],
+        end: corners[(index + 1) % corners.len()],
+        color,
+    })
+}
+
 impl Game for ExampleGame {
     fn start(&mut self, ctx: &mut Context) {
         self.resources = Some(Resources::request());
@@ -321,11 +329,10 @@ impl Game for ExampleGame {
             i8::from(input.action(positive).held) - i8::from(input.action(negative).held)
         };
         let horizontal = axis(MOVE_RIGHT, MOVE_LEFT);
-        let vertical = axis(MOVE_UP, MOVE_DOWN);
         if let Some(client) = &self.network {
             let command = InputCommand {
                 horizontal: i32::from(horizontal),
-                vertical: i32::from(vertical),
+                vertical: 0,
             };
             client.set_input(command);
             return;
@@ -422,7 +429,7 @@ impl Game for ExampleGame {
         let controls = if self.local_mode {
             "\nARROWS: MOVE  R: RESET  F1: COLLIDERS"
         } else {
-            ""
+            "\nLEFT AND RIGHT: MOVE"
         };
         let caption = format!("{status}   FPS: {:.0}{controls}", ctx.fps());
         let text = TextRun {

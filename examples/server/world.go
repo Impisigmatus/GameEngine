@@ -1,7 +1,6 @@
 package main
 
 import (
-	"math"
 	"sort"
 	"sync"
 	"time"
@@ -16,11 +15,12 @@ const (
 )
 
 type player struct {
-	x, y                 float64
-	horizontal, vertical int32
-	lastInput            time.Time
-	slot                 int
-	snapshots            chan *protocol.Packet
+	x, y       float64
+	horizontal int32
+	vy         float64
+	lastInput  time.Time
+	slot       int
+	snapshots  chan *protocol.Packet
 }
 
 type world struct {
@@ -41,8 +41,8 @@ func (w *world) join() (uint64, <-chan *protocol.Packet) {
 		if !used {
 			w.nextID++
 			p := &player{
-				x:    float64(slot%4)*0.45 - 0.675,
-				y:    float64(slot/4)*0.4 - 0.6,
+				x:    float64(slot%8)*0.36 - 1.26,
+				y:    0.55 + float64(slot/8)*0.2,
 				slot: slot, snapshots: make(chan *protocol.Packet, 1),
 			}
 			w.players[w.nextID] = p
@@ -66,7 +66,10 @@ func (w *world) input(id uint64, command *protocol.InputCommand, now time.Time) 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	p := w.players[id]
-	p.horizontal, p.vertical, p.lastInput = x, y, now
+	if p == nil {
+		return false
+	}
+	p.horizontal, p.lastInput = x, now
 	return true
 }
 
@@ -76,14 +79,11 @@ func (w *world) advance(now time.Time) {
 	w.tick++
 	states := make([]*protocol.PlayerState, 0, len(w.players))
 	for id, p := range w.players {
+		var horizontal int32
 		if now.Sub(p.lastInput) < inputTimeout {
-			x, y := float64(p.horizontal), float64(p.vertical)
-			if length := math.Hypot(x, y); length > 0 {
-				step := tickInterval.Seconds() / length
-				p.x = math.Max(-1.3, math.Min(1.3, p.x+x*step))
-				p.y = math.Max(-0.75, math.Min(0.75, p.y+y*step))
-			}
+			horizontal = p.horizontal
 		}
+		advancePlayer(p, sceneColliders[:], tickInterval.Seconds(), horizontal)
 		states = append(states, &protocol.PlayerState{Id: id, X: float32(p.x), Y: float32(p.y)})
 	}
 	sort.Slice(states, func(i, j int) bool { return states[i].GetId() < states[j].GetId() })

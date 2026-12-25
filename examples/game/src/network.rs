@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use game_engine::TcpConnection;
+use game_engine::{Aabb2, TcpConnection, Vec2};
 use prost::Message;
 use tokio::{
     sync::{oneshot, watch},
@@ -21,7 +21,7 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_MAX_AGE: Duration = Duration::from_millis(150);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,9 +31,43 @@ const DISCONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const ECHO: &[u8] = b"GameEngine network test";
 
 pub(crate) enum NetworkEvent {
-    Connected(u64),
+    Connected(u64, SceneGeometry),
     EchoReceived,
     RoundTrip(Duration),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct SceneGeometry {
+    pub(crate) colliders: Vec<Aabb2>,
+    pub(crate) player_half_extent: f32,
+}
+
+impl SceneGeometry {
+    fn from_welcome(welcome: &protocol::Welcome) -> io::Result<Self> {
+        let half_extent = welcome.player_half_extent;
+        if !half_extent.is_finite()
+            || half_extent <= 0.0
+            || !(half_extent * 2.0).is_finite()
+            || welcome.static_colliders.len() > 64
+        {
+            return Err(invalid("invalid server scene dimensions"));
+        }
+        let colliders = welcome
+            .static_colliders
+            .iter()
+            .map(|bounds| {
+                Aabb2::new(
+                    Vec2::new(bounds.min_x, bounds.min_y),
+                    Vec2::new(bounds.max_x, bounds.max_y),
+                )
+                .ok_or_else(|| invalid("invalid static collider"))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            colliders,
+            player_half_extent: half_extent,
+        })
+    }
 }
 
 pub(crate) struct NetworkClient {
@@ -120,7 +154,7 @@ async fn session(
     interval: Duration,
     pong_timeout: Duration,
 ) -> io::Result<()> {
-    let player_id = time::timeout(HANDSHAKE_TIMEOUT, async {
+    let (player_id, geometry) = time::timeout(HANDSHAKE_TIMEOUT, async {
         send(
             connection,
             Body::Hello(Hello {
@@ -132,7 +166,7 @@ async fn session(
             Body::Welcome(welcome)
                 if welcome.protocol_version == VERSION && welcome.player_id != 0 =>
             {
-                Ok(welcome.player_id)
+                Ok((welcome.player_id, SceneGeometry::from_welcome(&welcome)?))
             }
             _ => Err(invalid(
                 "expected Welcome with compatible protocol and player ID",
@@ -140,7 +174,7 @@ async fn session(
         }
     })
     .await??;
-    let _ = events.try_send(NetworkEvent::Connected(player_id));
+    let _ = events.try_send(NetworkEvent::Connected(player_id, geometry));
 
     time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -251,6 +285,36 @@ mod tests {
         net::{TcpListener, TcpStream},
     };
 
+    #[test]
+    fn welcome_geometry_rejects_invalid_size_bounds_and_count() {
+        let bounds = protocol::StaticCollider2d {
+            min_x: -1.0,
+            min_y: -0.5,
+            max_x: 1.0,
+            max_y: 0.0,
+        };
+        let mut welcome = protocol::Welcome {
+            protocol_version: VERSION,
+            player_id: 1,
+            player_half_extent: 0.14,
+            static_colliders: vec![bounds],
+        };
+        assert_eq!(
+            SceneGeometry::from_welcome(&welcome)
+                .unwrap()
+                .colliders
+                .len(),
+            1
+        );
+        welcome.player_half_extent = f32::NAN;
+        assert!(SceneGeometry::from_welcome(&welcome).is_err());
+        welcome.player_half_extent = 0.14;
+        welcome.static_colliders[0].max_x = -2.0;
+        assert!(SceneGeometry::from_welcome(&welcome).is_err());
+        welcome.static_colliders = vec![bounds; 65];
+        assert!(SceneGeometry::from_welcome(&welcome).is_err());
+    }
+
     async fn read_body(peer: &mut TcpStream) -> Body {
         let length = peer.read_u32().await.unwrap();
         let mut payload = vec![0; length as usize];
@@ -279,6 +343,8 @@ mod tests {
                 Body::Welcome(protocol::Welcome {
                     protocol_version: VERSION,
                     player_id: 1,
+                    player_half_extent: 0.14,
+                    static_colliders: vec![],
                 }),
             )
             .await;
@@ -366,9 +432,9 @@ mod tests {
         .expect("expected world snapshot")
     }
 
-    fn connected_id(client: &NetworkClient) -> u64 {
+    fn connected_id(client: &NetworkClient) -> (u64, SceneGeometry) {
         match client.events.recv_timeout(HANDSHAKE_TIMEOUT).unwrap() {
-            NetworkEvent::Connected(id) => id,
+            NetworkEvent::Connected(id, geometry) => (id, geometry),
             _ => panic!("missing connection event"),
         }
     }
@@ -402,7 +468,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
 
         let (mut client, worker) = NetworkClient::start(address).unwrap();
-        let first = connected_id(&client);
+        let (first, geometry) = connected_id(&client);
         for expected in ["echo", "rtt"] {
             let event = client.events.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
             match (expected, event) {
@@ -413,21 +479,28 @@ mod tests {
         }
         let initial =
             wait_for_snapshot(&mut client, |snapshot| position(snapshot, first).is_some()).await;
-        let (initial_x, initial_y) = position(&initial, first).unwrap();
+        let floor = geometry.colliders[0].max().y + geometry.player_half_extent;
+        let landed = wait_for_snapshot(&mut client, |snapshot| {
+            position(snapshot, first).is_some_and(|(_, y)| (y - floor).abs() < 1e-5)
+        })
+        .await;
+        assert!(position(&initial, first).unwrap().1 > floor);
+        let wall = geometry.colliders[2].min().x - geometry.player_half_extent;
 
         let (mut second_client, second_worker) = NetworkClient::start(address).unwrap();
-        let second = connected_id(&second_client);
+        let (second, second_geometry) = connected_id(&second_client);
+        assert_eq!(geometry, second_geometry);
         assert_ne!(first, second);
         let joined = wait_for_snapshot(&mut second_client, |snapshot| {
             position(snapshot, first).is_some() && position(snapshot, second).is_some()
         })
         .await;
-        assert!(joined.tick > initial.tick);
+        assert!(joined.tick > landed.tick);
 
         let input = client.input.clone();
         let moved = tokio::select! {
             snapshot = wait_for_snapshot(&mut client, |snapshot| {
-                position(snapshot, first).is_some_and(|(x, _)| x > initial_x + 0.1)
+                position(snapshot, first).is_some_and(|(x, _)| (x - wall).abs() < 1e-5)
             }) => snapshot,
             _ = async {
                 loop {
@@ -437,7 +510,7 @@ mod tests {
             } => unreachable!(),
         };
         let (moved_x, moved_y) = position(&moved, first).unwrap();
-        assert_eq!(moved_y, initial_y);
+        assert!((moved_y - floor).abs() < 1e-5);
         wait_for_snapshot(&mut second_client, |snapshot| {
             snapshot.tick >= moved.tick
                 && position(snapshot, first).is_some_and(|(x, _)| x >= moved_x)

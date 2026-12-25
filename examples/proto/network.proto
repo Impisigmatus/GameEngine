@@ -22,6 +22,14 @@ message Hello { uint32 protocol_version = 1; }
 message Welcome {
   uint32 protocol_version = 1;
   uint64 player_id = 2;
+  repeated StaticCollider2d static_colliders = 3;
+  float player_half_extent = 4;
+}
+message StaticCollider2d {
+  float min_x = 1;
+  float min_y = 2;
+  float max_x = 3;
+  float max_y = 4;
 }
 message Ping { uint64 nonce = 1; }
 message Pong { uint64 nonce = 1; }
