@@ -1,0 +1,446 @@
+use std::sync::{Arc, Mutex};
+
+use thiserror::Error;
+use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
+use winit::{dpi::PhysicalSize, window::Window};
+
+/// A colored vertex in clip space. Color channels are linear RGB.
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct Vertex {
+    pub position: [f32; 2],
+    pub color: [f32; 3],
+}
+
+/// GPU buffers for an indexed triangle list, tied to the renderer that created them.
+pub struct Mesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    device: wgpu::Device,
+}
+
+/// Result of attempting to draw one frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameStatus {
+    Presented,
+    Skipped,
+}
+
+/// Errors initializing the renderer, preparing geometry, or drawing a frame.
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("failed to create the GPU surface: {0}")]
+    CreateSurface(#[from] wgpu::CreateSurfaceError),
+    #[error("failed to select a compatible GPU adapter: {0}")]
+    RequestAdapter(#[from] wgpu::RequestAdapterError),
+    #[error("failed to create the GPU device: {0}")]
+    RequestDevice(#[from] wgpu::RequestDeviceError),
+    #[error("the GPU adapter and window surface have no compatible configuration")]
+    IncompatibleSurface,
+    #[error("the window surface is larger than the GPU texture limit of {0} pixels")]
+    SurfaceTooLarge(u32),
+    #[error("invalid triangle mesh: {0}")]
+    InvalidMesh(&'static str),
+    #[error("the mesh was created on a different GPU device")]
+    ForeignMesh,
+    #[error("GPU error: {0}")]
+    Gpu(String),
+    #[error("the GPU rejected the surface frame")]
+    InvalidSurfaceFrame,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SurfaceRecovery {
+    Reconfigure,
+    Recreate,
+}
+
+enum FrameAction {
+    Present(wgpu::SurfaceTexture, Option<SurfaceRecovery>),
+    Retry(SurfaceRecovery),
+    Skip,
+    Invalid,
+}
+
+impl From<CurrentSurfaceTexture> for FrameAction {
+    fn from(texture: CurrentSurfaceTexture) -> Self {
+        match texture {
+            CurrentSurfaceTexture::Success(frame) => Self::Present(frame, None),
+            CurrentSurfaceTexture::Suboptimal(frame) => {
+                Self::Present(frame, Some(SurfaceRecovery::Reconfigure))
+            }
+            CurrentSurfaceTexture::Outdated => Self::Retry(SurfaceRecovery::Reconfigure),
+            CurrentSurfaceTexture::Lost => Self::Retry(SurfaceRecovery::Recreate),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => Self::Skip,
+            CurrentSurfaceTexture::Validation => Self::Invalid,
+        }
+    }
+}
+
+/// Draws colored, indexed triangles into one desktop window.
+pub struct Renderer {
+    window: Arc<Window>,
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    gpu_error: Arc<Mutex<Option<String>>>,
+    shader: wgpu::ShaderModule,
+    configuration: Option<wgpu::SurfaceConfiguration>,
+    pending_recovery: Option<SurfaceRecovery>,
+    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+}
+
+impl Renderer {
+    /// Select a GPU and prepare rendering for the given window.
+    pub async fn new(window: Arc<Window>) -> Result<Self, RenderError> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(Arc::clone(&window)),
+            ));
+        let surface = instance.create_surface(Arc::clone(&window))?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })
+            .await?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("GameEngine device"),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
+                ..Default::default()
+            })
+            .await?;
+
+        let gpu_error = Arc::new(Mutex::new(None));
+        let uncaptured_error = Arc::clone(&gpu_error);
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            uncaptured_error
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| error.to_string());
+        }));
+        let device_error = Arc::clone(&gpu_error);
+        device.set_device_lost_callback(move |reason, message| {
+            device_error
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| format!("device lost ({reason:?}): {message}"));
+        });
+
+        tracing::debug!(adapter = ?adapter.get_info(), "created GPU device");
+        let shader = device.create_shader_module(wgpu::include_wgsl!("renderer.wgsl"));
+        let renderer = Self {
+            window,
+            instance,
+            surface,
+            adapter,
+            device,
+            queue,
+            gpu_error,
+            shader,
+            configuration: None,
+            pending_recovery: None,
+            pipeline: None,
+        };
+        renderer.check_gpu()?;
+        Ok(renderer)
+    }
+
+    /// Upload vertices and indices for an indexed triangle list.
+    pub fn create_mesh(&self, vertices: &[Vertex], indices: &[u16]) -> Result<Mesh, RenderError> {
+        self.check_gpu()?;
+        let index_count = validate_mesh(vertices.len(), indices)?;
+        let limit = self.device.limits().max_buffer_size;
+        for size in [
+            std::mem::size_of_val(vertices),
+            std::mem::size_of_val(indices),
+        ] {
+            if (size as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) > limit {
+                return Err(RenderError::InvalidMesh(
+                    "buffer exceeds the GPU size limit",
+                ));
+            }
+        }
+
+        let vertex_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh vertices"),
+                contents: bytemuck::cast_slice(vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let index_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh indices"),
+                contents: bytemuck::cast_slice(indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+        self.check_gpu()?;
+        Ok(Mesh {
+            vertex_buffer,
+            index_buffer,
+            index_count,
+            device: self.device.clone(),
+        })
+    }
+
+    /// Clear the window with linear RGBA values and optionally draw an indexed mesh.
+    ///
+    /// Call from a redraw callback. A zero-sized window or a temporarily
+    /// unavailable surface can skip the frame.
+    pub fn render(
+        &mut self,
+        clear: [f64; 4],
+        mesh: Option<&Mesh>,
+    ) -> Result<FrameStatus, RenderError> {
+        self.check_gpu()?;
+        if mesh.is_some_and(|mesh| mesh.device != self.device) {
+            return Err(RenderError::ForeignMesh);
+        }
+
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let size = self.window.inner_size();
+        if !validate_surface_size(size, limit)? {
+            self.configuration = None;
+            return Ok(FrameStatus::Skipped);
+        }
+
+        // At most one recovery per frame, even when it was queued earlier.
+        let mut recovered = false;
+        loop {
+            if let Some(recovery) = self.pending_recovery.take() {
+                if recovery == SurfaceRecovery::Recreate {
+                    self.surface = self.instance.create_surface(Arc::clone(&self.window))?;
+                }
+                self.configuration = None;
+                recovered = true;
+            }
+            self.configure(size)?;
+            match FrameAction::from(self.surface.get_current_texture()) {
+                FrameAction::Present(frame, recovery) => {
+                    self.present(frame, clear, mesh)?;
+                    self.pending_recovery = recovery;
+                    return Ok(FrameStatus::Presented);
+                }
+                FrameAction::Retry(recovery) => {
+                    self.pending_recovery = Some(recovery);
+                    if recovered {
+                        self.check_gpu()?;
+                        return Ok(FrameStatus::Skipped);
+                    }
+                }
+                FrameAction::Skip => {
+                    self.check_gpu()?;
+                    return Ok(FrameStatus::Skipped);
+                }
+                FrameAction::Invalid => {
+                    self.check_gpu()?;
+                    return Err(RenderError::InvalidSurfaceFrame);
+                }
+            }
+        }
+    }
+
+    fn check_gpu(&self) -> Result<(), RenderError> {
+        if let Some(error) = self.gpu_error.lock().unwrap().as_ref() {
+            return Err(RenderError::Gpu(error.clone()));
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self, size: PhysicalSize<u32>) -> Result<(), RenderError> {
+        if self
+            .configuration
+            .as_ref()
+            .is_some_and(|config| config.width == size.width && config.height == size.height)
+        {
+            return Ok(());
+        }
+        let caps = self.surface.get_capabilities(&self.adapter);
+        let format = surface_format(&caps.formats).ok_or(RenderError::IncompatibleSurface)?;
+        let mut config = self
+            .surface
+            .get_default_config(&self.adapter, size.width, size.height)
+            .ok_or(RenderError::IncompatibleSurface)?;
+        config.format = format;
+        config.present_mode = wgpu::PresentMode::Fifo;
+        self.surface.configure(&self.device, &config);
+        if self
+            .pipeline
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != format)
+        {
+            self.pipeline = Some((format, self.create_pipeline(format)));
+        }
+        self.check_gpu()?;
+        self.configuration = Some(config);
+        Ok(())
+    }
+
+    fn create_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        self.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("colored triangle pipeline"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("vertex_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("fragment_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+
+    fn present(
+        &self,
+        frame: wgpu::SurfaceTexture,
+        [r, g, b, a]: [f64; 4],
+        mesh: Option<&Mesh>,
+    ) -> Result<(), RenderError> {
+        let view = frame.texture.create_view(&Default::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("game frame"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("game render pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            if let Some(mesh) = mesh {
+                let (_, pipeline) = self.pipeline.as_ref().expect("surface is configured");
+                pass.set_pipeline(pipeline);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.check_gpu()?;
+        self.window.pre_present_notify();
+        self.queue.present(frame);
+        self.check_gpu()
+    }
+}
+
+fn validate_surface_size(size: PhysicalSize<u32>, limit: u32) -> Result<bool, RenderError> {
+    if size.width == 0 || size.height == 0 {
+        return Ok(false);
+    }
+    if size.width > limit || size.height > limit {
+        return Err(RenderError::SurfaceTooLarge(limit));
+    }
+    Ok(true)
+}
+
+fn surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    formats
+        .iter()
+        .copied()
+        .find(wgpu::TextureFormat::has_srgb_suffix)
+        .or_else(|| formats.first().copied())
+}
+
+fn validate_mesh(vertex_count: usize, indices: &[u16]) -> Result<u32, RenderError> {
+    if indices.is_empty() || !indices.len().is_multiple_of(3) {
+        return Err(RenderError::InvalidMesh(
+            "indices must describe complete triangles",
+        ));
+    }
+    if indices
+        .iter()
+        .any(|&index| usize::from(index) >= vertex_count)
+    {
+        return Err(RenderError::InvalidMesh(
+            "index is outside the vertex buffer",
+        ));
+    }
+    u32::try_from(indices.len()).map_err(|_| RenderError::InvalidMesh("too many indices"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meshes_require_complete_triangles_and_valid_indices() {
+        assert_eq!(validate_mesh(3, &[0, 1, 2]).unwrap(), 3);
+        assert!(validate_mesh(3, &[]).is_err());
+        assert!(validate_mesh(3, &[0, 1]).is_err());
+        assert!(validate_mesh(3, &[0, 1, 3]).is_err());
+    }
+
+    #[test]
+    fn zero_sized_surfaces_skip_frames() {
+        assert!(!validate_surface_size(PhysicalSize::new(0, 720), 4096).unwrap());
+        assert!(!validate_surface_size(PhysicalSize::new(1280, 0), 4096).unwrap());
+        assert!(validate_surface_size(PhysicalSize::new(1280, 720), 4096).unwrap());
+        assert!(matches!(
+            validate_surface_size(PhysicalSize::new(4097, 720), 4096),
+            Err(RenderError::SurfaceTooLarge(4096))
+        ));
+    }
+
+    #[test]
+    fn surface_errors_distinguish_retries_skips_and_invalid_frames() {
+        use CurrentSurfaceTexture::{Lost, Occluded, Outdated, Timeout, Validation};
+
+        assert!(matches!(
+            FrameAction::from(Outdated),
+            FrameAction::Retry(SurfaceRecovery::Reconfigure)
+        ));
+        assert!(matches!(
+            FrameAction::from(Lost),
+            FrameAction::Retry(SurfaceRecovery::Recreate)
+        ));
+        assert!(matches!(FrameAction::from(Timeout), FrameAction::Skip));
+        assert!(matches!(FrameAction::from(Occluded), FrameAction::Skip));
+        assert!(matches!(
+            FrameAction::from(Validation),
+            FrameAction::Invalid
+        ));
+    }
+
+    #[test]
+    fn surface_format_prefers_srgb_with_a_supported_fallback() {
+        use wgpu::TextureFormat::{Bgra8Unorm, Rgba8UnormSrgb};
+
+        assert_eq!(
+            surface_format(&[Bgra8Unorm, Rgba8UnormSrgb]),
+            Some(Rgba8UnormSrgb)
+        );
+        assert_eq!(surface_format(&[Bgra8Unorm]), Some(Bgra8Unorm));
+        assert_eq!(surface_format(&[]), None);
+    }
+}

@@ -8,6 +8,8 @@ members = ["examples/game"]
 resolver = "3"
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+wgpu = "31"
 thiserror = "2"
 tracing = "0.1"
 winit = "0.30"

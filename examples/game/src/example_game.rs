@@ -1,16 +1,28 @@
-use std::{num::NonZeroU32, rc::Rc};
-
-use game_engine::{Context, Game, InputButton, MouseButton, PhysicalSize};
-use softbuffer::{SoftBufferError, Surface};
-use winit::window::Window;
+use game_engine::{
+    Context, FrameStatus, Game, InputButton, Mesh, MouseButton, PhysicalSize, RenderError,
+    Renderer, Vertex,
+};
 
 pub(crate) const CHANGE_COLOR: &str = "change_color";
 
-type FrameSurface = Surface<Rc<Window>, Rc<Window>>;
+const TRIANGLE_VERTICES: [Vertex; 3] = [
+    Vertex {
+        position: [0.0, 0.6],
+        color: [1.0, 0.05, 0.05],
+    },
+    Vertex {
+        position: [-0.55, -0.5],
+        color: [0.05, 1.0, 0.05],
+    },
+    Vertex {
+        position: [0.55, -0.5],
+        color: [0.05, 0.05, 1.0],
+    },
+];
 
 #[derive(Default)]
 pub(crate) struct ExampleGame {
-    surface: Option<FrameSurface>,
+    graphics: Option<(Renderer, Mesh)>,
     first_frame: bool,
     alternate_color: bool,
     last_focus: Option<bool>,
@@ -20,15 +32,14 @@ pub(crate) struct ExampleGame {
 
 impl Game for ExampleGame {
     fn start(&mut self, ctx: &mut Context) {
-        let window = ctx.window();
-        match softbuffer::Context::new(Rc::clone(&window))
-            .and_then(|display| Surface::new(&display, window))
-        {
-            Ok(surface) => self.surface = Some(surface),
-            Err(error) => {
-                eprintln!("Could not initialize the example framebuffer: {error}");
-                ctx.request_exit();
-            }
+        let result = pollster::block_on(async {
+            let renderer = Renderer::new(ctx.window()).await?;
+            let mesh = renderer.create_mesh(&TRIANGLE_VERTICES, &[0, 1, 2])?;
+            Ok::<_, RenderError>((renderer, mesh))
+        });
+        match result {
+            Ok(graphics) => self.graphics = Some(graphics),
+            Err(error) => ctx.request_exit_with_error(error.into()),
         }
     }
 
@@ -70,17 +81,21 @@ impl Game for ExampleGame {
     }
 
     fn render(&mut self, ctx: &mut Context) {
-        let color = if self.alternate_color {
-            0x0052_2d55
-        } else {
-            0x0022_3044
-        };
-        if let Some(surface) = &mut self.surface
-            && let Err(error) = present_frame(surface, &ctx.window(), color)
-        {
-            eprintln!("Could not present the example frame: {error}");
-            ctx.request_exit();
+        let Some((renderer, mesh)) = &mut self.graphics else {
             return;
+        };
+        let color = if self.alternate_color {
+            [0.085, 0.026, 0.091, 1.0]
+        } else {
+            [0.016, 0.030, 0.058, 1.0]
+        };
+        match renderer.render(color, Some(mesh)) {
+            Ok(FrameStatus::Presented) => {}
+            Ok(FrameStatus::Skipped) => return,
+            Err(error) => {
+                ctx.request_exit_with_error(error.into());
+                return;
+            }
         }
 
         if !self.first_frame && !ctx.frame_time().is_zero() {
@@ -92,22 +107,4 @@ impl Game for ExampleGame {
     fn shutdown(&mut self, _ctx: &mut Context) {
         println!("Game closed.");
     }
-}
-
-fn present_frame(
-    surface: &mut FrameSurface,
-    window: &Window,
-    color: u32,
-) -> Result<(), SoftBufferError> {
-    let size = window.inner_size();
-    let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-    else {
-        return Ok(());
-    };
-
-    surface.resize(width, height)?;
-    let mut buffer = surface.buffer_mut()?;
-    buffer.fill(color);
-    window.pre_present_notify();
-    buffer.present()
 }

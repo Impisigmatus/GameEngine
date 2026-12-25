@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -14,6 +14,7 @@ use winit::{
 
 use crate::{
     input::{InputButton, InputState},
+    renderer::RenderError,
     timing::Timing,
 };
 
@@ -34,6 +35,8 @@ pub enum EngineError {
     CreateWindow(#[source] OsError),
     #[error("failed to run the event loop")]
     RunEventLoop(#[source] EventLoopError),
+    #[error(transparent)]
+    Render(#[from] RenderError),
 }
 
 /// Game logic driven by the engine's event loop.
@@ -47,7 +50,7 @@ pub trait Game {
     /// Called for each simulation step, up to the configured per-frame limit.
     fn fixed_update(&mut self, _ctx: &mut Context) {}
 
-    /// Called after the frame update. The Core stage has no graphics API.
+    /// Called after the frame update to draw and present a frame.
     fn render(&mut self, _ctx: &mut Context) {}
 
     /// Called once when the event loop ends after a successful start.
@@ -57,11 +60,12 @@ pub trait Game {
 /// Input, timing and lifecycle controls available to game callbacks.
 pub struct Context {
     input: InputState,
-    window: Option<Rc<Window>>,
+    window: Option<Arc<Window>>,
     fixed_timestep: Duration,
     frame_time: Duration,
     in_fixed_update: bool,
     exit_requested: bool,
+    exit_error: Option<EngineError>,
 }
 
 impl Context {
@@ -70,8 +74,8 @@ impl Context {
         &self.input
     }
     /// Window for presenting frames, available in every game callback.
-    pub fn window(&self) -> Rc<Window> {
-        Rc::clone(
+    pub fn window(&self) -> Arc<Window> {
+        Arc::clone(
             self.window
                 .as_ref()
                 .expect("game callbacks require a window"),
@@ -104,6 +108,12 @@ impl Context {
         } else {
             1.0 / self.frame_time.as_secs_f64()
         }
+    }
+
+    /// Request an exit after the current callback and return the error from the engine.
+    pub fn request_exit_with_error(&mut self, error: EngineError) {
+        self.exit_error.get_or_insert(error);
+        self.request_exit();
     }
 
     /// Request a normal exit after the current callback returns.
@@ -207,6 +217,7 @@ impl Engine {
                 frame_time: Duration::ZERO,
                 in_fixed_update: false,
                 exit_requested: false,
+                exit_error: None,
             },
             config: self,
             game,
@@ -221,7 +232,7 @@ impl Engine {
             app.game.shutdown(&mut app.context);
         }
         tracing::debug!("game loop exited");
-        if let Some(error) = app.error {
+        if let Some(error) = app.error.or(app.context.exit_error) {
             return Err(error);
         }
         result.map_err(EngineError::RunEventLoop)
@@ -300,7 +311,7 @@ impl<G: Game> ApplicationHandler for Application<G> {
                     self.context.input.set_size(size);
                     self.context.input.set_scale_factor(window.scale_factor());
                     self.context.input.set_focus(window.has_focus());
-                    self.context.window = Some(Rc::new(window));
+                    self.context.window = Some(Arc::new(window));
                     tracing::debug!("game window created");
                     self.game.start(&mut self.context);
                 }
