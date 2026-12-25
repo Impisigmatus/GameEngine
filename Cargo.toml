@@ -1,0 +1,8 @@
+[package]
+name = "game-engine"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["examples/game"]
+resolver = "3"
