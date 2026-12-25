@@ -4,7 +4,12 @@ use thiserror::Error;
 use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
 use winit::{dpi::PhysicalSize, window::Window};
 
-/// A colored vertex in clip space. Color channels are linear RGB.
+use crate::Mat4;
+
+const TRANSFORM_SIZE: u64 = size_of::<[f32; 16]>() as u64;
+
+/// A colored vertex. Position is in mesh-local coordinates and color is linear RGB.
+/// With `Renderer::render`, positions are interpreted directly in clip space.
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct Vertex {
@@ -88,6 +93,9 @@ pub struct Renderer {
     queue: wgpu::Queue,
     gpu_error: Arc<Mutex<Option<String>>>,
     shader: wgpu::ShaderModule,
+    transform_buffer: wgpu::Buffer,
+    transform_bind_group: wgpu::BindGroup,
+    pipeline_layout: wgpu::PipelineLayout,
     configuration: Option<wgpu::SurfaceConfiguration>,
     pending_recovery: Option<SurfaceRecovery>,
     pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
@@ -134,6 +142,38 @@ impl Renderer {
 
         tracing::debug!(adapter = ?adapter.get_info(), "created GPU device");
         let shader = device.create_shader_module(wgpu::include_wgsl!("renderer.wgsl"));
+        let transform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("model-view-projection uniform"),
+            size: TRANSFORM_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let transform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("transform bind group layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(TRANSFORM_SIZE),
+                },
+                count: None,
+            }],
+        });
+        let transform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("transform bind group"),
+            layout: &transform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: transform_buffer.as_entire_binding(),
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("colored triangle pipeline layout"),
+            bind_group_layouts: &[Some(&transform_layout)],
+            immediate_size: 0,
+        });
         let renderer = Self {
             window,
             instance,
@@ -143,6 +183,9 @@ impl Renderer {
             queue,
             gpu_error,
             shader,
+            transform_buffer,
+            transform_bind_group,
+            pipeline_layout,
             configuration: None,
             pending_recovery: None,
             pipeline: None,
@@ -199,6 +242,19 @@ impl Renderer {
         clear: [f64; 4],
         mesh: Option<&Mesh>,
     ) -> Result<FrameStatus, RenderError> {
+        self.render_transformed(clear, mesh, Mat4::IDENTITY)
+    }
+
+    /// Clear the window and optionally draw a mesh transformed by a column-major
+    /// model-view-projection matrix (`projection * view * model`).
+    ///
+    /// Mesh vertices start on the local Z = 0 plane. Call from a redraw callback.
+    pub fn render_transformed(
+        &mut self,
+        clear: [f64; 4],
+        mesh: Option<&Mesh>,
+        model_view_projection: Mat4,
+    ) -> Result<FrameStatus, RenderError> {
         self.check_gpu()?;
         if mesh.is_some_and(|mesh| mesh.device != self.device) {
             return Err(RenderError::ForeignMesh);
@@ -224,7 +280,7 @@ impl Renderer {
             self.configure(size)?;
             match FrameAction::from(self.surface.get_current_texture()) {
                 FrameAction::Present(frame, recovery) => {
-                    self.present(frame, clear, mesh)?;
+                    self.present(frame, clear, mesh, model_view_projection)?;
                     self.pending_recovery = recovery;
                     return Ok(FrameStatus::Presented);
                 }
@@ -287,7 +343,7 @@ impl Renderer {
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("colored triangle pipeline"),
-                layout: None,
+                layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &self.shader,
                     entry_point: Some("vertex_main"),
@@ -317,7 +373,15 @@ impl Renderer {
         frame: wgpu::SurfaceTexture,
         [r, g, b, a]: [f64; 4],
         mesh: Option<&Mesh>,
+        model_view_projection: Mat4,
     ) -> Result<(), RenderError> {
+        if mesh.is_some() {
+            self.queue.write_buffer(
+                &self.transform_buffer,
+                0,
+                bytemuck::bytes_of(&model_view_projection.to_cols_array()),
+            );
+        }
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self
             .device
@@ -341,6 +405,7 @@ impl Renderer {
             if let Some(mesh) = mesh {
                 let (_, pipeline) = self.pipeline.as_ref().expect("surface is configured");
                 pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.transform_bind_group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);

@@ -9,6 +9,7 @@ resolver = "3"
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
 wgpu = "31"
 thiserror = "2"
 tracing = "0.1"

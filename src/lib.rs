@@ -2,6 +2,7 @@
 
 mod engine;
 mod input;
+mod math;
 mod renderer;
 mod timing;
 
@@ -11,4 +12,5 @@ pub use input::{
     PhysicalSize,
 };
 
+pub use math::{Mat4, OrthographicCamera, Quat, Transform, Vec2, Vec3};
 pub use renderer::{FrameStatus, Mesh, RenderError, Renderer, Vertex};
