@@ -5,7 +5,7 @@ use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
 use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::{
-    AssetId, AssetStore, Mat4, OrthographicCamera, TextRun, World, sprite::SpriteRenderer,
+    AssetId, AssetStore, Mat4, OrthographicCamera, TextRun, Vec2, World, sprite::SpriteRenderer,
 };
 
 const TRANSFORM_SIZE: u64 = size_of::<[f32; 16]>() as u64;
@@ -16,6 +16,14 @@ const TRANSFORM_SIZE: u64 = size_of::<[f32; 16]>() as u64;
 #[repr(C)]
 pub struct Vertex {
     pub position: [f32; 2],
+    pub color: [f32; 3],
+}
+
+/// A world-space line used to visualize collision geometry or rays.
+#[derive(Clone, Copy, Debug)]
+pub struct DebugLine2d {
+    pub start: Vec2,
+    pub end: Vec2,
     pub color: [f32; 3],
 }
 
@@ -51,6 +59,8 @@ pub enum RenderError {
     },
     #[error("sprite vertices exceed the GPU buffer limit")]
     TooManySprites,
+    #[error("debug line vertices exceed the GPU buffer limit")]
+    TooManyDebugLines,
     #[error("invalid orthographic camera")]
     InvalidCamera,
     #[error("failed to create the GPU surface: {0}")]
@@ -118,6 +128,7 @@ pub struct Renderer {
     configuration: Option<wgpu::SurfaceConfiguration>,
     pending_recovery: Option<SurfaceRecovery>,
     pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    line_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
 }
 
 impl Renderer {
@@ -209,6 +220,7 @@ impl Renderer {
             configuration: None,
             pending_recovery: None,
             pipeline: None,
+            line_pipeline: None,
         };
         renderer.check_gpu()?;
         Ok(renderer)
@@ -350,6 +362,18 @@ impl Renderer {
         camera: &OrthographicCamera,
         text: &[TextRun<'_>],
     ) -> Result<FrameStatus, RenderError> {
+        self.render_sprites_with_debug(clear, world, camera, &[], text)
+    }
+
+    /// Draw sprites, world-space debug lines, and screen-space text in that order.
+    pub fn render_sprites_with_debug(
+        &mut self,
+        clear: [f64; 4],
+        world: &World,
+        camera: &OrthographicCamera,
+        lines: &[DebugLine2d],
+        text: &[TextRun<'_>],
+    ) -> Result<FrameStatus, RenderError> {
         self.draw_frame(|renderer, frame, size| {
             let view_projection = camera
                 .view_projection(size)
@@ -358,7 +382,13 @@ impl Renderer {
                 .configuration
                 .as_ref()
                 .expect("surface is configured");
-            renderer.sprites.configure(&renderer.device, config.format);
+            let format = config.format;
+            renderer.sprites.configure(&renderer.device, format);
+            let debug = if lines.is_empty() {
+                None
+            } else {
+                Some(renderer.prepare_debug_lines(lines, format, view_projection)?)
+            };
             if !text.is_empty() {
                 renderer
                     .sprites
@@ -368,16 +398,87 @@ impl Renderer {
                 &renderer.device,
                 world,
                 view_projection,
-                text,
+                if debug.is_some() { &[] } else { text },
                 size,
                 renderer.window.scale_factor(),
             )?;
+            let overlay = if debug.is_some() && !text.is_empty() {
+                renderer.sprites.prepare(
+                    &renderer.device,
+                    &World::new(),
+                    view_projection,
+                    text,
+                    size,
+                    renderer.window.scale_factor(),
+                )?
+            } else {
+                None
+            };
             renderer.present(frame, clear, |pass| {
                 if let Some(draws) = &draws {
                     draws.draw(pass);
                 }
+                if let Some((buffer, count)) = &debug {
+                    let (_, pipeline) = renderer.line_pipeline.as_ref().expect("lines configured");
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &renderer.transform_bind_group, &[]);
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..*count, 0..1);
+                }
+                if let Some(overlay) = &overlay {
+                    overlay.draw(pass);
+                }
             })
         })
+    }
+
+    fn prepare_debug_lines(
+        &mut self,
+        lines: &[DebugLine2d],
+        format: wgpu::TextureFormat,
+        view_projection: Mat4,
+    ) -> Result<(wgpu::Buffer, u32), RenderError> {
+        let count = lines
+            .len()
+            .checked_mul(2)
+            .and_then(|count| u32::try_from(count).ok())
+            .filter(|&count| {
+                u64::from(count) * size_of::<Vertex>() as u64
+                    <= self.device.limits().max_buffer_size
+            })
+            .ok_or(RenderError::TooManyDebugLines)?;
+        if self
+            .line_pipeline
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != format)
+        {
+            self.line_pipeline = Some((
+                format,
+                self.create_pipeline(format, wgpu::PrimitiveTopology::LineList),
+            ));
+        }
+        let vertices: Vec<_> = lines
+            .iter()
+            .flat_map(|line| {
+                [line.start, line.end].map(|point| Vertex {
+                    position: point.to_array(),
+                    color: line.color,
+                })
+            })
+            .collect();
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("debug line vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        self.queue.write_buffer(
+            &self.transform_buffer,
+            0,
+            bytemuck::cast_slice(&view_projection.to_cols_array()),
+        );
+        Ok((buffer, count))
     }
 
     fn draw_frame(
@@ -457,17 +558,24 @@ impl Renderer {
             .as_ref()
             .is_none_or(|(previous, _)| *previous != format)
         {
-            self.pipeline = Some((format, self.create_pipeline(format)));
+            self.pipeline = Some((
+                format,
+                self.create_pipeline(format, wgpu::PrimitiveTopology::TriangleList),
+            ));
         }
         self.check_gpu()?;
         self.configuration = Some(config);
         Ok(())
     }
 
-    fn create_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    fn create_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+        topology: wgpu::PrimitiveTopology,
+    ) -> wgpu::RenderPipeline {
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("colored triangle pipeline"),
+                label: Some("colored geometry pipeline"),
                 layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &self.shader,
@@ -485,7 +593,10 @@ impl Renderer {
                     compilation_options: Default::default(),
                     targets: &[Some(format.into())],
                 }),
-                primitive: Default::default(),
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    ..Default::default()
+                },
                 depth_stencil: None,
                 multisample: Default::default(),
                 multiview_mask: None,

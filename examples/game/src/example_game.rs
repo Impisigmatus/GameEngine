@@ -1,9 +1,9 @@
 use std::{path::Path, time::Instant};
 
 use game_engine::{
-    AssetEvent, AssetId, AssetRequestId, AssetStore, Context, Entity, FrameStatus, Game,
-    InputButton, MouseButton, OrthographicCamera, PhysicalSize, Quat, Renderer, Schedule, Sprite,
-    TextRun, Transform, Vec2, Vec3, Velocity, World, movement_system,
+    AssetEvent, AssetId, AssetRequestId, AssetStore, Collider2d, Context, DebugLine2d, Entity,
+    FrameStatus, Game, InputButton, KeyCode, MouseButton, OrthographicCamera, PhysicalSize,
+    Physics2d, Quat, Renderer, RigidBody2d, Sprite, TextRun, Transform, Vec2, Vec3, World,
 };
 
 use crate::{
@@ -20,6 +20,8 @@ pub(crate) const ROTATE_LEFT: &str = "rotate_left";
 pub(crate) const ROTATE_RIGHT: &str = "rotate_right";
 pub(crate) const SCALE_DOWN: &str = "scale_down";
 pub(crate) const SCALE_UP: &str = "scale_up";
+
+const PLAYER_START: Vec3 = Vec3::new(-0.55, 0.65, 0.0);
 
 const CAMERA: OrthographicCamera = OrthographicCamera {
     position: Vec2::ZERO,
@@ -137,7 +139,8 @@ pub(crate) struct ExampleGame {
     resources: Option<Resources>,
     graphics: Option<Renderer>,
     world: World,
-    schedule: Schedule,
+    physics: Physics2d,
+    show_physics: bool,
     player: Option<Entity>,
     first_frame: bool,
     alternate_color: bool,
@@ -193,15 +196,33 @@ impl ExampleGame {
 
 impl ExampleGame {
     fn spawn_local_player(&mut self, texture: AssetId) {
-        let backdrop = self.world.spawn();
         let player = self.world.spawn();
-        for (id, position, layer) in [
-            (backdrop, Vec3::new(-0.3, -0.15, 0.0), 0),
-            (player, Vec3::ZERO, 1),
+        for (entity, position, size, body, layer) in [
+            (
+                self.world.spawn(),
+                Vec3::new(0.0, -0.8, 0.0),
+                Vec2::new(3.0, 0.22),
+                RigidBody2d::static_body(),
+                0,
+            ),
+            (
+                self.world.spawn(),
+                Vec3::new(0.55, -0.49, 0.0),
+                Vec2::new(0.25, 0.4),
+                RigidBody2d::static_body(),
+                0,
+            ),
+            (
+                player,
+                PLAYER_START,
+                Vec2::splat(0.24),
+                RigidBody2d::dynamic(),
+                1,
+            ),
         ] {
             self.world
                 .insert(
-                    id,
+                    entity,
                     Transform {
                         position,
                         ..Default::default()
@@ -210,20 +231,71 @@ impl ExampleGame {
                 .expect("new entity is alive");
             self.world
                 .insert(
-                    id,
+                    entity,
                     Sprite {
                         texture,
-                        size: Vec2::splat(1.2),
+                        size,
                         layer,
                     },
                 )
                 .expect("new entity is alive");
+            self.world
+                .insert(entity, Collider2d::new(size * 0.5).expect("positive size"))
+                .expect("new entity is alive");
+            self.world
+                .insert(entity, body)
+                .expect("new entity is alive");
         }
-        self.world
-            .insert(player, Velocity::default())
-            .expect("new entity is alive");
-        self.schedule.add_system(movement_system);
         self.player = Some(player);
+    }
+
+    fn debug_lines(&self, ctx: &Context) -> Vec<DebugLine2d> {
+        if !self.show_physics {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        for (entity, collider) in self.world.query::<Collider2d>() {
+            let Some(bounds) = self
+                .world
+                .get::<Transform>(entity)
+                .and_then(|transform| collider.bounds(transform))
+            else {
+                continue;
+            };
+            let min = bounds.min();
+            let max = bounds.max();
+            let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
+            for (start, end) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
+                lines.push(DebugLine2d {
+                    start,
+                    end,
+                    color: [0.2, 1.0, 0.2],
+                });
+            }
+        }
+        if let Some(origin) = ctx
+            .input()
+            .cursor_position_physical()
+            .and_then(|cursor| CAMERA.screen_to_world(cursor, ctx.window().inner_size()))
+        {
+            let hit = self.physics.raycast(&self.world, origin, Vec2::NEG_Y, 2.0);
+            let end = hit.map_or(origin - Vec2::Y * 2.0, |hit| hit.point);
+            let color = [1.0, 0.75, 0.1];
+            lines.push(DebugLine2d {
+                start: origin,
+                end,
+                color,
+            });
+            if hit.is_some() {
+                let half_width = Vec2::X * 0.035;
+                lines.push(DebugLine2d {
+                    start: end - half_width,
+                    end: end + half_width,
+                    color,
+                });
+            }
+        }
+        lines
     }
 }
 
@@ -261,15 +333,26 @@ impl Game for ExampleGame {
         let Some(player) = self.player else {
             return;
         };
-        let direction = Vec2::new(f32::from(horizontal), f32::from(vertical));
-        self.world
-            .get_mut::<Velocity>(player)
-            .expect("player has velocity")
-            .0 = direction.normalize_or_zero().extend(0.0);
+        let reset = input.button(InputButton::Key(KeyCode::KeyR)).pressed;
+        let body = self
+            .world
+            .get_mut::<RigidBody2d>(player)
+            .expect("player has a body");
+        if reset {
+            body.velocity = Vec2::ZERO;
+        }
+        body.velocity.x = f32::from(horizontal);
+
         let transform = self
             .world
             .get_mut::<Transform>(player)
             .expect("player has transform");
+        if reset {
+            *transform = Transform {
+                position: PLAYER_START,
+                ..Default::default()
+            };
+        }
         let rotation = f32::from(axis(ROTATE_LEFT, ROTATE_RIGHT));
         if rotation != 0.0 {
             transform.rotation =
@@ -281,7 +364,7 @@ impl Game for ExampleGame {
             transform.scale.x = size;
             transform.scale.y = size;
         }
-        self.schedule.run(&mut self.world, timestep);
+        self.physics.step(&mut self.world, timestep);
     }
 
     fn update(&mut self, ctx: &mut Context) {
@@ -293,6 +376,9 @@ impl Game for ExampleGame {
         }
         self.poll_network();
         let input = ctx.input();
+        if self.local_mode && input.button(InputButton::Key(KeyCode::F1)).pressed {
+            self.show_physics = !self.show_physics;
+        }
         if input.action(CHANGE_COLOR).pressed {
             self.alternate_color = !self.alternate_color;
             println!("Color changed.");
@@ -320,6 +406,7 @@ impl Game for ExampleGame {
     }
 
     fn render(&mut self, ctx: &mut Context) {
+        let lines = self.debug_lines(ctx);
         let Some(renderer) = &mut self.graphics else {
             return;
         };
@@ -332,14 +419,19 @@ impl Game for ExampleGame {
             .resources
             .as_ref()
             .map_or("LOADING SPRITES", |resources| resources.asset_status);
-        let caption = format!("{status}   FPS: {:.0}", ctx.fps());
+        let controls = if self.local_mode {
+            "\nARROWS: MOVE  R: RESET  F1: COLLIDERS"
+        } else {
+            ""
+        };
+        let caption = format!("{status}   FPS: {:.0}{controls}", ctx.fps());
         let text = TextRun {
             text: &caption,
             position: Vec2::splat(12.0),
             scale: 2.0,
             color: [1.0; 4],
         };
-        match renderer.render_sprites_with_text(color, &self.world, &CAMERA, &[text]) {
+        match renderer.render_sprites_with_debug(color, &self.world, &CAMERA, &lines, &[text]) {
             Ok(FrameStatus::Presented) => {}
             Ok(FrameStatus::Skipped) => return,
             Err(error) => {
