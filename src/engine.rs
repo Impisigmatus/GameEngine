@@ -1,0 +1,347 @@
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+use winit::{
+    application::ApplicationHandler,
+    dpi::LogicalSize,
+    error::{EventLoopError, OsError},
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    window::{Theme, Window, WindowId},
+};
+
+use crate::timing::Timing;
+
+const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+/// Errors returned when starting or running the engine.
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("window width and height must be greater than zero")]
+    InvalidWindowSize,
+    #[error("fixed timestep must be greater than zero")]
+    InvalidFixedTimestep,
+    #[error("maximum fixed steps per frame must be greater than zero")]
+    InvalidMaxFixedSteps,
+    #[error("failed to create the event loop")]
+    CreateEventLoop(#[source] EventLoopError),
+    #[error("failed to create the window")]
+    CreateWindow(#[source] OsError),
+    #[error("failed to run the event loop")]
+    RunEventLoop(#[source] EventLoopError),
+}
+
+/// Game logic driven by the engine's event loop.
+pub trait Game {
+    /// Called once after the window is created.
+    fn start(&mut self, _ctx: &mut Context) {}
+
+    /// Called once per frame after any fixed updates.
+    fn update(&mut self, _ctx: &mut Context) {}
+
+    /// Called for each simulation step, up to the configured per-frame limit.
+    fn fixed_update(&mut self, _ctx: &mut Context) {}
+
+    /// Called after the frame update. The Core stage has no graphics API.
+    fn render(&mut self, _ctx: &mut Context) {}
+
+    /// Called once when the event loop ends after a successful start.
+    fn shutdown(&mut self, _ctx: &mut Context) {}
+}
+
+/// Timing and lifecycle controls available to game callbacks.
+pub struct Context {
+    window: Option<Rc<Window>>,
+    fixed_timestep: Duration,
+    frame_time: Duration,
+    in_fixed_update: bool,
+    exit_requested: bool,
+}
+
+impl Context {
+    /// Window for presenting frames, available in every game callback.
+    pub fn window(&self) -> Rc<Window> {
+        Rc::clone(
+            self.window
+                .as_ref()
+                .expect("game callbacks require a window"),
+        )
+    }
+
+    /// Duration of the current simulation step or variable frame.
+    pub fn delta_time(&self) -> Duration {
+        if self.in_fixed_update {
+            self.fixed_timestep
+        } else {
+            self.frame_time
+        }
+    }
+
+    /// Configured duration of a simulation step.
+    pub fn fixed_timestep(&self) -> Duration {
+        self.fixed_timestep
+    }
+
+    /// Time between the last two frames, zero on the first frame after a pause.
+    pub fn frame_time(&self) -> Duration {
+        self.frame_time
+    }
+
+    /// Instantaneous frames per second, or zero before two frames have elapsed.
+    pub fn fps(&self) -> f64 {
+        if self.frame_time.is_zero() {
+            0.0
+        } else {
+            1.0 / self.frame_time.as_secs_f64()
+        }
+    }
+
+    /// Request a normal exit after the current callback returns.
+    pub fn request_exit(&mut self) {
+        self.exit_requested = true;
+    }
+}
+
+/// Configures and runs a single-window desktop game.
+///
+/// The loop pauses on suspension, a zero-sized window, or platform-reported
+/// occlusion. Winit does not report occlusion on Wayland or Windows, or
+/// after an X11 unmap, so
+/// minimizing or covering the window there may leave the loop running.
+pub struct Engine {
+    title: String,
+    theme: Option<Theme>,
+    width: u32,
+    height: u32,
+    fixed_timestep: Duration,
+    max_fixed_steps: u32,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            title: "GameEngine".into(),
+            theme: None,
+            width: 1280,
+            height: 720,
+            fixed_timestep: FRAME_INTERVAL,
+            max_fixed_steps: 5,
+        }
+    }
+}
+
+impl Engine {
+    /// Build an engine with the default window and timing settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the window title.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// Prefer a specific theme for window decorations.
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = Some(theme);
+        self
+    }
+
+    /// Set the initial window dimensions in logical pixels.
+    pub fn with_size(mut self, width: u32, height: u32) -> Self {
+        self.width = width;
+        self.height = height;
+        self
+    }
+
+    /// Set the duration of a simulation step.
+    pub fn with_fixed_timestep(mut self, timestep: Duration) -> Self {
+        self.fixed_timestep = timestep;
+        self
+    }
+
+    /// Set the maximum number of simulation steps per frame.
+    pub fn with_max_fixed_steps(mut self, max_steps: u32) -> Self {
+        self.max_fixed_steps = max_steps;
+        self
+    }
+
+    /// Run the desktop event loop. Call this from the application's main thread.
+    pub fn run(self, game: impl Game) -> Result<(), EngineError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(EngineError::InvalidWindowSize);
+        }
+        if self.fixed_timestep.is_zero() {
+            return Err(EngineError::InvalidFixedTimestep);
+        }
+        if self.max_fixed_steps == 0 {
+            return Err(EngineError::InvalidMaxFixedSteps);
+        }
+
+        let event_loop = EventLoop::new().map_err(EngineError::CreateEventLoop)?;
+        let mut app = Application {
+            timing: Timing::new(self.fixed_timestep, self.max_fixed_steps),
+            context: Context {
+                window: None,
+                fixed_timestep: self.fixed_timestep,
+                frame_time: Duration::ZERO,
+                in_fixed_update: false,
+                exit_requested: false,
+            },
+            config: self,
+            game,
+            suspended: true,
+            occluded: false,
+            zero_size: false,
+            next_frame: None,
+            error: None,
+        };
+        let result = event_loop.run_app(&mut app);
+        if app.context.window.is_some() {
+            app.game.shutdown(&mut app.context);
+        }
+        tracing::debug!("game loop exited");
+        if let Some(error) = app.error {
+            return Err(error);
+        }
+        result.map_err(EngineError::RunEventLoop)
+    }
+}
+
+struct Application<G> {
+    config: Engine,
+    game: G,
+    context: Context,
+    timing: Timing,
+    suspended: bool,
+    occluded: bool,
+    zero_size: bool,
+    next_frame: Option<Instant>,
+    error: Option<EngineError>,
+}
+
+impl<G: Game> Application<G> {
+    fn paused(&self) -> bool {
+        self.suspended || self.occluded || self.zero_size
+    }
+
+    fn update_pause(&mut self, was_paused: bool) {
+        if was_paused != self.paused() {
+            self.timing.reset();
+            self.context.frame_time = Duration::ZERO;
+            self.next_frame = None;
+            tracing::debug!(paused = self.paused(), "changed game loop pause state");
+        }
+    }
+
+    fn redraw(&mut self) {
+        let now = Instant::now();
+        let (elapsed, fixed_steps) = self.timing.advance(now);
+        self.next_frame = Some(now + FRAME_INTERVAL);
+        self.context.frame_time = elapsed;
+
+        self.context.in_fixed_update = true;
+        for _ in 0..fixed_steps {
+            self.game.fixed_update(&mut self.context);
+            if self.context.exit_requested {
+                break;
+            }
+        }
+        self.context.in_fixed_update = false;
+        if !self.context.exit_requested {
+            self.game.update(&mut self.context);
+        }
+        if !self.context.exit_requested {
+            self.game.render(&mut self.context);
+        }
+    }
+}
+
+impl<G: Game> ApplicationHandler for Application<G> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let was_paused = self.paused();
+        self.suspended = false;
+        if self.context.window.is_none() {
+            let attributes = Window::default_attributes()
+                .with_title(&self.config.title)
+                .with_theme(self.config.theme)
+                .with_inner_size(LogicalSize::new(self.config.width, self.config.height));
+            match event_loop.create_window(attributes) {
+                Ok(window) => {
+                    let size = window.inner_size();
+                    self.zero_size = size.width == 0 || size.height == 0;
+                    self.context.window = Some(Rc::new(window));
+                    tracing::debug!("game window created");
+                    self.game.start(&mut self.context);
+                }
+                Err(error) => {
+                    self.error = Some(EngineError::CreateWindow(error));
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+        self.update_pause(was_paused);
+        if self.context.exit_requested {
+            event_loop.exit();
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        let was_paused = self.paused();
+        self.suspended = true;
+        self.update_pause(was_paused);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if !self
+            .context
+            .window
+            .as_ref()
+            .is_some_and(|window| window.id() == window_id)
+            || event_loop.exiting()
+        {
+            return;
+        }
+
+        let was_paused = self.paused();
+        match event {
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::RedrawRequested if !was_paused => self.redraw(),
+            WindowEvent::Resized(size) => self.zero_size = size.width == 0 || size.height == 0,
+            WindowEvent::Occluded(occluded) => self.occluded = occluded,
+            _ => {}
+        }
+        self.update_pause(was_paused);
+        if self.context.exit_requested {
+            event_loop.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if event_loop.exiting() {
+            return;
+        }
+        if let Some(window) = &self.context.window
+            && !self.paused()
+        {
+            let now = Instant::now();
+            let next_frame = self.next_frame.unwrap_or(now);
+            if next_frame <= now {
+                window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}

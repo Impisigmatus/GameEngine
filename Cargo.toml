@@ -6,3 +6,8 @@ edition = "2024"
 [workspace]
 members = ["examples/game"]
 resolver = "3"
+
+[dependencies]
+thiserror = "2"
+tracing = "0.1"
+winit = "0.30"
