@@ -50,6 +50,10 @@ impl Multiplayer {
         }
     }
 
+    pub(crate) fn own_entity(&self) -> Option<Entity> {
+        self.players.get(&self.own_id?).map(|player| player.entity)
+    }
+
     pub(crate) fn player_count(&self) -> usize {
         self.players.len()
     }

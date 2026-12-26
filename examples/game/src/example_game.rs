@@ -1,10 +1,10 @@
 use std::{path::Path, time::Instant};
 
 use game_engine::{
-    AssetEvent, AssetId, AssetRequestId, AssetStore, Collider2d, Context, DebugLine2d, Entity,
-    FrameStatus, Game, InputButton, KeyCode, MouseButton, OrthographicCamera, PhysicalSize,
-    Physics2d, Quat, Renderer, RigidBody2d, SceneInstance, SpriteFrame, TileSet, TilemapDraw,
-    Transform, Vec2, World,
+    Aabb2, AssetEvent, AssetId, AssetRequestId, AssetStore, Camera2d, Collider2d, Context,
+    DebugLine2d, Entity, FrameStatus, Game, InputButton, KeyCode, MouseButton, PhysicalSize,
+    Physics2d, Quat, Renderer, RigidBody2d, SceneInstance, Sprite, SpriteFrame, TileSet,
+    TilemapDraw, Transform, Vec2, World, WorldTransform,
 };
 
 use crate::{
@@ -24,11 +24,6 @@ pub(crate) const ROTATE_LEFT: &str = "rotate_left";
 pub(crate) const ROTATE_RIGHT: &str = "rotate_right";
 pub(crate) const SCALE_DOWN: &str = "scale_down";
 pub(crate) const SCALE_UP: &str = "scale_up";
-
-const CAMERA: OrthographicCamera = OrthographicCamera {
-    position: Vec2::ZERO,
-    height: 2.0,
-};
 
 struct Resources {
     store: AssetStore,
@@ -197,6 +192,9 @@ pub(crate) struct ExampleGame {
     physics: Physics2d,
     show_physics: bool,
     player: Option<Entity>,
+    camera: Camera2d,
+    camera_target: Option<Entity>,
+    local_bounds: Option<Aabb2>,
     scene: SceneInstance,
     scene_index: Option<usize>,
     player_spawn: Transform,
@@ -263,6 +261,7 @@ impl ExampleGame {
         };
         match LocalScene::load(&mut resources.store, texture, index) {
             Ok(level) => {
+                self.local_bounds = local_camera_bounds(&level.world);
                 self.world = level.world;
                 self.player = Some(level.player);
                 self.player_spawn = level.spawn;
@@ -301,11 +300,11 @@ impl ExampleGame {
             };
             lines.extend(collider_lines(bounds.min(), bounds.max(), [0.2, 1.0, 0.2]));
         }
-        if let Some(origin) = ctx
-            .input()
-            .cursor_position_physical()
-            .and_then(|cursor| CAMERA.screen_to_world(cursor, ctx.window().inner_size()))
-        {
+        if let Some(origin) = ctx.input().cursor_position_physical().and_then(|cursor| {
+            self.camera
+                .projection()
+                .screen_to_world(cursor, ctx.window().inner_size())
+        }) {
             let hit = self.physics.raycast(&self.world, origin, Vec2::NEG_Y, 2.0);
             let end = hit.map_or(origin - Vec2::Y * 2.0, |hit| hit.point);
             let color = [1.0, 0.75, 0.1];
@@ -325,6 +324,30 @@ impl ExampleGame {
         }
         lines
     }
+}
+
+fn local_camera_bounds(world: &World) -> Option<Aabb2> {
+    let (min, max) = world
+        .query::<Sprite>()
+        .filter_map(|(entity, sprite)| {
+            let matrix = world.get::<WorldTransform>(entity)?.0;
+            let half = sprite.size * 0.5;
+            let corners = [
+                -half,
+                Vec2::new(half.x, -half.y),
+                half,
+                Vec2::new(-half.x, half.y),
+            ];
+            let mut corners = corners
+                .into_iter()
+                .map(|point| matrix.transform_point3(point.extend(0.0)).truncate());
+            let first = corners.next()?;
+            Some(corners.fold((first, first), |(min, max), point| {
+                (min.min(point), max.max(point))
+            }))
+        })
+        .reduce(|(min, max), (next_min, next_max)| (min.min(next_min), max.max(next_max)))?;
+    Aabb2::new(min, max)
 }
 
 fn collider_lines(min: Vec2, max: Vec2, color: [f32; 3]) -> [DebugLine2d; 4] {
@@ -388,6 +411,7 @@ impl Game for ExampleGame {
             .get_mut::<RigidBody2d>(player)
             .expect("player has a body");
         if reset {
+            self.camera.reset();
             body.velocity = Vec2::ZERO;
         }
         body.velocity.x = f32::from(horizontal);
@@ -461,10 +485,42 @@ impl Game for ExampleGame {
             }
         }
 
+        if !menu.blocks_gameplay {
+            if input.button(InputButton::Key(KeyCode::KeyC)).pressed {
+                self.camera.zoom(0.8);
+            }
+            if input.button(InputButton::Key(KeyCode::KeyV)).pressed {
+                self.camera.zoom(1.25);
+            }
+        }
+        let target = self.player.or_else(|| self.multiplayer.own_entity());
+        if self.camera_target != target {
+            self.camera.reset();
+            self.camera_target = target;
+        }
+        let bounds = self
+            .multiplayer
+            .geometry
+            .as_ref()
+            .and_then(|scene| scene.tilemap.bounds())
+            .or(self.local_bounds);
+        let position = target
+            .and_then(|entity| self.world.get::<Transform>(entity))
+            .map_or(Vec2::ZERO, |transform| transform.position.truncate());
+        self.camera.update(
+            position,
+            bounds,
+            ctx.window().inner_size(),
+            ctx.frame_time(),
+        );
+
         if !menu.blocks_gameplay
             && input.button(InputButton::Mouse(MouseButton::Left)).pressed
             && let Some(position) = input.cursor_position_physical()
-            && let Some(world) = CAMERA.screen_to_world(position, ctx.window().inner_size())
+            && let Some(world) = self
+                .camera
+                .projection()
+                .screen_to_world(position, ctx.window().inner_size())
         {
             println!("Cursor: ({:.2}, {:.2}) world units", world.x, world.y);
         }
@@ -534,7 +590,7 @@ impl Game for ExampleGame {
             "LEFT RIGHT: MOVE  UP: JUMP  GOLD: EXIT"
         };
         let caption = format!(
-            "{mode}   FPS: {:.0}\n{status}   ESC: MENU\n{controls}",
+            "{mode}   FPS: {:.0}\n{status}   ESC: MENU   C/V: ZOOM\n{controls}",
             ctx.fps()
         );
         let ui = self.ui.frame(ctx.input(), &caption);
@@ -555,7 +611,7 @@ impl Game for ExampleGame {
         match renderer.render_tilemap_with_ui(
             color,
             (&self.world, tilemap),
-            &CAMERA,
+            self.camera.projection(),
             &lines,
             &ui,
             self.ui.response(),

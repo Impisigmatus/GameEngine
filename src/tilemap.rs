@@ -94,6 +94,16 @@ impl Tilemap {
         usize::from(self.tile_count) <= tileset.0.len()
     }
 
+    /// Bounds of the entire map, including empty cells.
+    pub fn bounds(&self) -> Option<crate::Aabb2> {
+        let end =
+            self.origin + self.tile_size * Vec2::new(self.columns as f32, -(self.rows as f32));
+        crate::Aabb2::new(
+            Vec2::new(self.origin.x, end.y),
+            Vec2::new(end.x, self.origin.y),
+        )
+    }
+
     pub fn tile_size(&self) -> Vec2 {
         self.tile_size
     }
