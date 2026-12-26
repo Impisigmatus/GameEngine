@@ -1,3 +1,4 @@
+mod audio_demo;
 mod example_game;
 mod multiplayer;
 mod network;
@@ -16,13 +17,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut server = None;
     let mut title = None;
-    const USAGE: &str = "usage: game [--server <ip:port>] [--title <title>]";
+    let mut audio_enabled = true;
+    const USAGE: &str = "usage: game [--server <ip:port>] [--title <title>] [--no-audio]";
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--server" if server.is_none() => {
                 server = Some(args.next().ok_or(USAGE)?.parse()?);
             }
             "--title" if title.is_none() => title = Some(args.next().ok_or(USAGE)?),
+            "--no-audio" => audio_enabled = false,
             _ => return Err(USAGE.into()),
         }
     }
@@ -49,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_action_binding(ROTATE_RIGHT, InputButton::Key(KeyCode::KeyE))
         .with_action_binding(SCALE_DOWN, InputButton::Key(KeyCode::KeyZ))
         .with_action_binding(SCALE_UP, InputButton::Key(KeyCode::KeyX))
-        .run(ExampleGame::new(client));
+        .run(ExampleGame::new(client, audio_enabled));
     if let Some(worker) = worker {
         worker.join().map_err(|_| "network worker panicked")?;
     }

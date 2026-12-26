@@ -2,6 +2,7 @@
 
 mod assets;
 mod atlas;
+mod audio;
 mod ecs;
 mod engine;
 mod input;
@@ -14,6 +15,7 @@ mod text;
 mod timing;
 
 pub use assets::{AssetError, AssetEvent, AssetId, AssetRequestId, AssetStore};
+pub use audio::{AudioChannel, AudioClip, AudioError, AudioMixer, PlaybackSettings, SoundId};
 pub use ecs::{Entity, EntityError, Schedule, Velocity, World, movement_system};
 pub use engine::{Context, Engine, EngineError, Game};
 pub use input::{

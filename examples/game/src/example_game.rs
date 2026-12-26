@@ -7,6 +7,7 @@ use game_engine::{
 };
 
 use crate::{
+    audio_demo::AudioDemo,
     multiplayer::Multiplayer,
     network::{NetworkClient, NetworkEvent, protocol::InputCommand},
 };
@@ -38,7 +39,7 @@ struct Resources {
 }
 
 impl Resources {
-    fn request() -> Self {
+    fn request(audio: Option<&mut AudioDemo>) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mut store = AssetStore::new(root);
         let diamond_request = store
@@ -49,6 +50,9 @@ impl Resources {
             .ok();
         if let Err(error) = store.request_load("window-ready.txt") {
             eprintln!("Could not request the window message: {error}");
+        }
+        if let Some(audio) = audio {
+            audio.request(&mut store);
         }
         let asset_status = if diamond_request.is_some() {
             "LOADING SPRITES"
@@ -65,7 +69,11 @@ impl Resources {
         }
     }
 
-    fn poll(&mut self, renderer: &mut Renderer) -> Option<AssetId> {
+    fn poll(
+        &mut self,
+        renderer: &mut Renderer,
+        mut audio: Option<&mut AudioDemo>,
+    ) -> Option<AssetId> {
         let mut initialized = None;
         for event in self.store.poll_events() {
             match event {
@@ -78,7 +86,13 @@ impl Resources {
                         initialized = Some(id);
                     }
                 }
-                AssetEvent::Loaded { id, .. } => {
+                AssetEvent::Loaded { request, id } => {
+                    if audio
+                        .as_mut()
+                        .is_some_and(|demo| demo.loaded(&mut self.store, request, id))
+                    {
+                        continue;
+                    }
                     self.window_ready = Some(id);
                     if let Some(message) = self.store.get(id) {
                         println!("{}", String::from_utf8_lossy(&message).trim_end());
@@ -138,6 +152,8 @@ pub(crate) struct ExampleGame {
     multiplayer: Multiplayer,
     resources: Option<Resources>,
     graphics: Option<Renderer>,
+    audio_enabled: bool,
+    audio: Option<AudioDemo>,
     world: World,
     physics: Physics2d,
     show_physics: bool,
@@ -150,9 +166,10 @@ pub(crate) struct ExampleGame {
 }
 
 impl ExampleGame {
-    pub(crate) fn new(network: Option<NetworkClient>) -> Self {
+    pub(crate) fn new(network: Option<NetworkClient>, audio_enabled: bool) -> Self {
         Self {
             local_mode: network.is_none(),
+            audio_enabled,
             network,
             ..Self::default()
         }
@@ -309,7 +326,13 @@ fn collider_lines(min: Vec2, max: Vec2, color: [f32; 3]) -> [DebugLine2d; 4] {
 
 impl Game for ExampleGame {
     fn start(&mut self, ctx: &mut Context) {
-        self.resources = Some(Resources::request());
+        if self.audio_enabled {
+            match AudioDemo::new() {
+                Ok(audio) => self.audio = Some(audio),
+                Err(error) => eprintln!("Audio unavailable: {error:#}"),
+            }
+        }
+        self.resources = Some(Resources::request(self.audio.as_mut()));
         match pollster::block_on(Renderer::new(ctx.window())) {
             Ok(renderer) => self.graphics = Some(renderer),
             Err(error) => ctx.request_exit_with_error(error.into()),
@@ -376,7 +399,7 @@ impl Game for ExampleGame {
 
     fn update(&mut self, ctx: &mut Context) {
         if let (Some(resources), Some(renderer)) = (&mut self.resources, &mut self.graphics)
-            && let Some(texture) = resources.poll(renderer)
+            && let Some(texture) = resources.poll(renderer, self.audio.as_mut())
             && self.local_mode
         {
             self.spawn_local_player(texture);
@@ -389,6 +412,9 @@ impl Game for ExampleGame {
         if input.action(CHANGE_COLOR).pressed {
             self.alternate_color = !self.alternate_color;
             println!("Color changed.");
+            if let Some(audio) = &mut self.audio {
+                audio.play_effect();
+            }
         }
 
         if input.button(InputButton::Mouse(MouseButton::Left)).pressed
@@ -396,6 +422,19 @@ impl Game for ExampleGame {
             && let Some(world) = CAMERA.screen_to_world(position, ctx.window().inner_size())
         {
             println!("Cursor: ({:.2}, {:.2}) world units", world.x, world.y);
+        }
+
+        if let Some(audio) = &mut self.audio {
+            if input.button(InputButton::Key(KeyCode::KeyM)).pressed {
+                audio.toggle_mute();
+            }
+            if input.button(InputButton::Key(KeyCode::Equal)).pressed {
+                audio.change_volume(true);
+            }
+            if input.button(InputButton::Key(KeyCode::Minus)).pressed {
+                audio.change_volume(false);
+            }
+            audio.update();
         }
 
         let focused = input.is_focused();
@@ -455,6 +494,9 @@ impl Game for ExampleGame {
 
     fn shutdown(&mut self, _ctx: &mut Context) {
         self.network = None;
+        if let Some(audio) = self.audio.take() {
+            audio.stop();
+        }
         if let Some(mut resources) = self.resources.take() {
             if let Some(diamond) = resources.diamond {
                 if let Some(renderer) = &mut self.graphics {
