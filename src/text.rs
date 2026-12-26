@@ -5,6 +5,11 @@ const CELL_WIDTH: u32 = 7;
 const CELL_HEIGHT: u32 = 9;
 pub(crate) const FONT_WIDTH: u32 = 64;
 pub(crate) const FONT_HEIGHT: u32 = 64;
+const WHITE_TEXEL: [f32; 2] = [
+    1.0 - 0.5 / FONT_WIDTH as f32,
+    1.0 - 0.5 / FONT_HEIGHT as f32,
+];
+pub(crate) const WHITE_UV: [[f32; 2]; 2] = [WHITE_TEXEL; 2];
 
 /// Monospaced screen text in logical pixels. ASCII lowercase uses uppercase
 /// glyphs, unsupported characters use `?`, and a newline starts another row.
@@ -85,6 +90,8 @@ pub(crate) fn bitmap() -> Vec<u8> {
             }
         }
     }
+    let len = bytes.len();
+    bytes[len - 4..].fill(255);
     bytes
 }
 

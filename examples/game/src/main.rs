@@ -2,6 +2,7 @@ mod audio_demo;
 mod example_game;
 mod multiplayer;
 mod network;
+mod ui_demo;
 
 use game_engine::{Engine, InputButton, KeyCode, MouseButton};
 use winit::window::Theme;

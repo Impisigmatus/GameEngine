@@ -3,13 +3,29 @@ use std::{collections::HashMap, io::Cursor, ops::Range};
 use wgpu::util::DeviceExt;
 
 use crate::{
-    AssetId, Entity, Mat4, PhysicalSize, RenderError, TextRun, Transform, Vec2, World,
+    AssetId, Entity, Mat4, PhysicalSize, RenderError, TextRun, Transform, UiFrame, UiItem, UiPanel,
+    UiRect, UiResponse, Vec2, World,
     atlas::{AtlasLayout, Rect, pad_image},
-    text,
+    logical_viewport, text,
 };
 
 const ATLAS_EXTENT: u32 = 512;
 const FULL_UV: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
+
+#[derive(Clone, Copy)]
+pub(crate) enum Overlay<'a> {
+    Text(&'a [TextRun<'a>]),
+    Ui(&'a UiFrame<'a>, UiResponse),
+}
+
+impl Overlay<'_> {
+    pub(crate) fn is_empty(self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Ui(frame, _) => frame.items.is_empty(),
+        }
+    }
+}
 
 struct Texture {
     image: wgpu::Texture,
@@ -334,7 +350,7 @@ impl SpriteRenderer {
         device: &wgpu::Device,
         world: &World,
         view_projection: Mat4,
-        text: &[TextRun<'_>],
+        overlay: Overlay<'_>,
         viewport: PhysicalSize<u32>,
         scale_factor: f64,
     ) -> Result<Option<SpriteDraws<'_>>, RenderError> {
@@ -368,34 +384,60 @@ impl SpriteRenderer {
                 ),
             )?;
         }
-        if let Some(font) = &self.font {
-            for &run in text {
-                if !run.position.is_finite()
-                    || !run.scale.is_finite()
-                    || run.scale <= 0.0
-                    || !run.color.iter().all(|value| value.is_finite())
-                {
-                    continue;
+        let dimensions = logical_viewport(viewport, scale_factor);
+        if let Some(font) = &self.font
+            && dimensions.cmpgt(Vec2::ZERO).all()
+        {
+            let mut append = |rect: UiRect, uv, color: [f32; 4]| {
+                if !rect.is_visible() || !color.iter().all(|value| value.is_finite()) {
+                    return Ok(());
                 }
-                let physical_dot = run.scale * scale_factor as f32;
-                let dimensions = Vec2::new(viewport.width as f32, viewport.height as f32);
-                let size = Vec2::new(5.0, 7.0) * physical_dot;
-                for (position, uv) in text::glyphs(run) {
-                    let center = position * scale_factor as f32 + size * 0.5;
-                    let translation =
-                        center / dimensions * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0);
-                    append_quad(
-                        &mut vertices,
-                        &mut draws,
-                        vertex_limit,
-                        &font.group,
-                        quad_vertices(
-                            size * 2.0 / dimensions,
-                            Mat4::from_translation(translation.extend(0.0)),
-                            uv,
-                            run.color,
-                        ),
-                    )?;
+                let center = rect.position + rect.size * 0.5;
+                let translation = center / dimensions * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0);
+                let size = rect.size / dimensions * 2.0;
+                if !translation.is_finite() || !size.is_finite() {
+                    return Ok(());
+                }
+                append_quad(
+                    &mut vertices,
+                    &mut draws,
+                    vertex_limit,
+                    &font.group,
+                    quad_vertices(
+                        size,
+                        Mat4::from_translation(translation.extend(0.0)),
+                        uv,
+                        color,
+                    ),
+                )
+            };
+
+            match overlay {
+                Overlay::Text(text) => {
+                    for &run in text {
+                        append_text(run, &mut append)?;
+                    }
+                }
+                Overlay::Ui(frame, response) => {
+                    for item in &frame.items {
+                        match *item {
+                            UiItem::Panel(UiPanel { rect, color }) => {
+                                append(rect, text::WHITE_UV, color)?;
+                            }
+                            UiItem::Text(run) => append_text(run, &mut append)?,
+                            UiItem::Button(button) => {
+                                let color = if response.pressed == Some(button.id) {
+                                    button.pressed
+                                } else if response.hovered == Some(button.id) {
+                                    button.hovered
+                                } else {
+                                    button.normal
+                                };
+                                append(button.rect, text::WHITE_UV, color)?;
+                                append_text(button.label, &mut append)?;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -414,6 +456,20 @@ impl SpriteRenderer {
             draws,
         }))
     }
+}
+
+fn append_text(
+    run: TextRun<'_>,
+    append: &mut impl FnMut(UiRect, [[f32; 2]; 2], [f32; 4]) -> Result<(), RenderError>,
+) -> Result<(), RenderError> {
+    if !run.position.is_finite() || !run.scale.is_finite() || run.scale <= 0.0 {
+        return Ok(());
+    }
+    let size = Vec2::new(5.0, 7.0) * run.scale;
+    for (position, uv) in text::glyphs(run) {
+        append(UiRect { position, size }, uv, run.color)?;
+    }
+    Ok(())
 }
 
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {

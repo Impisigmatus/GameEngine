@@ -5,7 +5,8 @@ use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
 use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::{
-    AssetId, AssetStore, Mat4, OrthographicCamera, TextRun, Vec2, World, sprite::SpriteRenderer,
+    AssetId, AssetStore, Mat4, OrthographicCamera, TextRun, UiFrame, UiResponse, Vec2, World,
+    sprite::{Overlay, SpriteRenderer},
 };
 
 const TRANSFORM_SIZE: u64 = size_of::<[f32; 16]>() as u64;
@@ -374,6 +375,30 @@ impl Renderer {
         lines: &[DebugLine2d],
         text: &[TextRun<'_>],
     ) -> Result<FrameStatus, RenderError> {
+        self.draw_scene(clear, world, camera, lines, Overlay::Text(text))
+    }
+
+    /// Draw sprites and debug lines followed by UI in logical pixels.
+    pub fn render_sprites_with_ui(
+        &mut self,
+        clear: [f64; 4],
+        world: &World,
+        camera: &OrthographicCamera,
+        lines: &[DebugLine2d],
+        ui: &UiFrame<'_>,
+        response: UiResponse,
+    ) -> Result<FrameStatus, RenderError> {
+        self.draw_scene(clear, world, camera, lines, Overlay::Ui(ui, response))
+    }
+
+    fn draw_scene(
+        &mut self,
+        clear: [f64; 4],
+        world: &World,
+        camera: &OrthographicCamera,
+        lines: &[DebugLine2d],
+        overlay: Overlay<'_>,
+    ) -> Result<FrameStatus, RenderError> {
         self.draw_frame(|renderer, frame, size| {
             let view_projection = camera
                 .view_projection(size)
@@ -389,7 +414,7 @@ impl Renderer {
             } else {
                 Some(renderer.prepare_debug_lines(lines, format, view_projection)?)
             };
-            if !text.is_empty() {
+            if !overlay.is_empty() {
                 renderer
                     .sprites
                     .ensure_font(&renderer.device, &renderer.queue);
@@ -398,16 +423,20 @@ impl Renderer {
                 &renderer.device,
                 world,
                 view_projection,
-                if debug.is_some() { &[] } else { text },
+                if debug.is_some() {
+                    Overlay::Text(&[])
+                } else {
+                    overlay
+                },
                 size,
                 renderer.window.scale_factor(),
             )?;
-            let overlay = if debug.is_some() && !text.is_empty() {
+            let overlay = if debug.is_some() && !overlay.is_empty() {
                 renderer.sprites.prepare(
                     &renderer.device,
                     &World::new(),
                     view_projection,
-                    text,
+                    overlay,
                     size,
                     renderer.window.scale_factor(),
                 )?

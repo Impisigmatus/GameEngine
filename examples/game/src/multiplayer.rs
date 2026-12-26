@@ -25,6 +25,10 @@ pub(crate) struct Multiplayer {
 }
 
 impl Multiplayer {
+    pub(crate) fn player_count(&self) -> usize {
+        self.players.len()
+    }
+
     pub(crate) fn apply(
         &mut self,
         snapshot: WorldSnapshot,

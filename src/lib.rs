@@ -13,6 +13,7 @@ mod renderer;
 mod sprite;
 mod text;
 mod timing;
+mod ui;
 
 pub use assets::{AssetError, AssetEvent, AssetId, AssetRequestId, AssetStore};
 pub use audio::{AudioChannel, AudioClip, AudioError, AudioMixer, PlaybackSettings, SoundId};
@@ -30,3 +31,8 @@ pub use sprite::Sprite;
 pub use text::TextRun;
 
 pub use network::{MAX_MESSAGE_SIZE, TcpConnection};
+
+pub use ui::{
+    UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel, UiRect, UiResponse, UiState,
+    logical_viewport,
+};

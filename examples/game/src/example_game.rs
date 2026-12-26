@@ -3,13 +3,14 @@ use std::{path::Path, time::Instant};
 use game_engine::{
     AssetEvent, AssetId, AssetRequestId, AssetStore, Collider2d, Context, DebugLine2d, Entity,
     FrameStatus, Game, InputButton, KeyCode, MouseButton, OrthographicCamera, PhysicalSize,
-    Physics2d, Quat, Renderer, RigidBody2d, Sprite, TextRun, Transform, Vec2, Vec3, World,
+    Physics2d, Quat, Renderer, RigidBody2d, Sprite, Transform, Vec2, Vec3, World,
 };
 
 use crate::{
     audio_demo::AudioDemo,
     multiplayer::Multiplayer,
     network::{NetworkClient, NetworkEvent, protocol::InputCommand},
+    ui_demo::DemoUi,
 };
 
 pub(crate) const CHANGE_COLOR: &str = "change_color";
@@ -154,6 +155,7 @@ pub(crate) struct ExampleGame {
     graphics: Option<Renderer>,
     audio_enabled: bool,
     audio: Option<AudioDemo>,
+    ui: DemoUi,
     world: World,
     physics: Physics2d,
     show_physics: bool,
@@ -351,13 +353,22 @@ impl Game for ExampleGame {
         let axis = |positive, negative| {
             i8::from(input.action(positive).held) - i8::from(input.action(negative).held)
         };
-        let horizontal = axis(MOVE_RIGHT, MOVE_LEFT);
+        let menu_blocks =
+            self.ui.menu_open || input.button(InputButton::Key(KeyCode::Escape)).pressed;
+        let horizontal = if menu_blocks {
+            0
+        } else {
+            axis(MOVE_RIGHT, MOVE_LEFT)
+        };
         if let Some(client) = &self.network {
             let command = InputCommand {
                 horizontal: i32::from(horizontal),
                 vertical: 0,
             };
             client.set_input(command);
+            return;
+        }
+        if menu_blocks {
             return;
         }
         let Some(player) = self.player else {
@@ -406,10 +417,24 @@ impl Game for ExampleGame {
         }
         self.poll_network();
         let input = ctx.input();
-        if self.local_mode && input.button(InputButton::Key(KeyCode::F1)).pressed {
+        let menu = self.ui.update(input);
+        if menu.blocks_gameplay
+            && let Some(client) = &self.network
+        {
+            client.set_input(InputCommand::default());
+        }
+        if menu.quit {
+            ctx.request_exit();
+            return;
+        }
+
+        if !menu.blocks_gameplay
+            && self.local_mode
+            && input.button(InputButton::Key(KeyCode::F1)).pressed
+        {
             self.show_physics = !self.show_physics;
         }
-        if input.action(CHANGE_COLOR).pressed {
+        if !menu.blocks_gameplay && input.action(CHANGE_COLOR).pressed {
             self.alternate_color = !self.alternate_color;
             println!("Color changed.");
             if let Some(audio) = &mut self.audio {
@@ -417,7 +442,8 @@ impl Game for ExampleGame {
             }
         }
 
-        if input.button(InputButton::Mouse(MouseButton::Left)).pressed
+        if !menu.blocks_gameplay
+            && input.button(InputButton::Mouse(MouseButton::Left)).pressed
             && let Some(position) = input.cursor_position_physical()
             && let Some(world) = CAMERA.screen_to_world(position, ctx.window().inner_size())
         {
@@ -465,19 +491,33 @@ impl Game for ExampleGame {
             .resources
             .as_ref()
             .map_or("LOADING SPRITES", |resources| resources.asset_status);
-        let controls = if self.local_mode {
-            "\nARROWS: MOVE  R: RESET  F1: COLLIDERS"
+        let mode = if self.local_mode {
+            "LOCAL".to_owned()
+        } else if self.multiplayer.own_id.is_some() {
+            format!("ONLINE / {} PLAYERS", self.multiplayer.player_count())
+        } else if self.network.is_some() {
+            "CONNECTING".to_owned()
         } else {
-            "\nLEFT AND RIGHT: MOVE"
+            "DISCONNECTED".to_owned()
         };
-        let caption = format!("{status}   FPS: {:.0}{controls}", ctx.fps());
-        let text = TextRun {
-            text: &caption,
-            position: Vec2::splat(12.0),
-            scale: 2.0,
-            color: [1.0; 4],
+        let controls = if self.local_mode {
+            "ARROWS: MOVE  R: RESET  F1: COLLIDERS"
+        } else {
+            "LEFT AND RIGHT: MOVE"
         };
-        match renderer.render_sprites_with_debug(color, &self.world, &CAMERA, &lines, &[text]) {
+        let caption = format!(
+            "{mode}   FPS: {:.0}\n{status}   ESC: MENU\n{controls}",
+            ctx.fps()
+        );
+        let ui = self.ui.frame(ctx.input(), &caption);
+        match renderer.render_sprites_with_ui(
+            color,
+            &self.world,
+            &CAMERA,
+            &lines,
+            &ui,
+            self.ui.response(),
+        ) {
             Ok(FrameStatus::Presented) => {}
             Ok(FrameStatus::Skipped) => return,
             Err(error) => {

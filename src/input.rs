@@ -67,9 +67,12 @@ pub struct InputState {
     buttons: HashMap<InputButton, Transitions>,
     actions: HashMap<String, Action>,
     cursor: Option<PhysicalPosition<f64>>,
+    left_press: Option<LogicalPosition<f64>>,
+    left_release: Option<LogicalPosition<f64>>,
     size: PhysicalSize<u32>,
     scale_factor: f64,
     focused: bool,
+    lost_focus: bool,
     fixed: bool,
 }
 
@@ -84,9 +87,12 @@ impl InputState {
             buttons: HashMap::new(),
             actions,
             cursor: None,
+            left_press: None,
+            left_release: None,
             size: PhysicalSize::new(0, 0),
             scale_factor: 1.0,
             focused: false,
+            lost_focus: false,
             fixed: false,
         }
     }
@@ -134,6 +140,16 @@ impl InputState {
         self.focused
     }
 
+    pub(crate) fn left_pointer_edges(
+        &self,
+    ) -> (Option<LogicalPosition<f64>>, Option<LogicalPosition<f64>>) {
+        (self.left_press, self.left_release)
+    }
+
+    pub(crate) fn lost_focus_this_frame(&self) -> bool {
+        self.lost_focus
+    }
+
     pub(crate) fn set_cursor(&mut self, position: Option<PhysicalPosition<f64>>) {
         self.cursor = position;
     }
@@ -148,6 +164,7 @@ impl InputState {
 
     pub(crate) fn set_focus(&mut self, focused: bool) {
         if !focused {
+            self.lost_focus |= self.focused;
             self.reset_buttons();
         }
         self.focused = focused;
@@ -161,6 +178,14 @@ impl InputState {
         };
         if !changed {
             return;
+        }
+        if button == InputButton::Mouse(MouseButton::Left) {
+            let position = self.cursor_position_logical();
+            if down {
+                self.left_press = position;
+            } else {
+                self.left_release = position;
+            }
         }
         self.buttons.entry(button).or_default().record(down);
         for action in self
@@ -193,6 +218,9 @@ impl InputState {
     }
 
     pub(crate) fn finish_frame(&mut self) {
+        self.lost_focus = false;
+        self.left_press = None;
+        self.left_release = None;
         for transitions in self.transitions() {
             transitions.frame = (false, false);
         }
