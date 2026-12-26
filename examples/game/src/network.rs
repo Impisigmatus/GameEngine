@@ -21,7 +21,7 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 pub(crate) const TILE_COUNT: u8 = 4;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_MAX_AGE: Duration = Duration::from_millis(150);
@@ -44,6 +44,9 @@ pub(crate) struct SceneGeometry {
     pub(crate) colliders: Vec<Aabb2>,
     pub(crate) player_half_extent: f32,
     pub(crate) tilemap: game_engine::Tilemap,
+    pub(crate) crouched_half_height: f32,
+    pub(crate) slopes: Vec<(Vec2, Vec2)>,
+    pub(crate) zones: Vec<Aabb2>,
 }
 
 impl SceneGeometry {
@@ -57,14 +60,10 @@ impl SceneGeometry {
         {
             return Err(invalid("invalid server scene dimensions"));
         }
-        let bounds = |b: &protocol::StaticCollider2d| {
-            Aabb2::new(Vec2::new(b.min_x, b.min_y), Vec2::new(b.max_x, b.max_y))
-                .ok_or_else(|| invalid("invalid scene bounds"))
-        };
         let colliders = scene
             .static_colliders
             .iter()
-            .map(bounds)
+            .map(decode_bounds)
             .collect::<io::Result<_>>()?;
         let map = scene
             .tilemap
@@ -94,13 +93,63 @@ impl SceneGeometry {
             layers,
         )
         .map_err(io::Error::other)?;
+        let crouched_half_height = scene.crouched_half_height;
+        if !crouched_half_height.is_finite()
+            || !(0.0..half_extent).contains(&crouched_half_height)
+            || crouched_half_height == 0.0
+            || scene.slopes.len() > 16
+            || scene.zones.len() > 16
+        {
+            return Err(invalid("invalid advanced physics scene dimensions"));
+        }
+        let slopes = scene
+            .slopes
+            .iter()
+            .map(|slope| {
+                let start = Vec2::new(slope.left_x, slope.left_y);
+                let end = Vec2::new(slope.right_x, slope.right_y);
+                if start.is_finite() && end.is_finite() && start.x < end.x {
+                    Ok((start, end))
+                } else {
+                    Err(invalid("invalid slope"))
+                }
+            })
+            .collect::<io::Result<_>>()?;
+        let mut zone_ids = std::collections::HashSet::new();
+        let zones = scene
+            .zones
+            .iter()
+            .map(|zone| {
+                if zone.id == 0 || !zone_ids.insert(zone.id) {
+                    return Err(invalid("invalid zone ID"));
+                }
+                decode_bounds(
+                    zone.bounds
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing zone bounds"))?,
+                )
+            })
+            .collect::<io::Result<_>>()?;
         Ok(Self {
             id: scene.id,
             tilemap,
-            exit: bounds(scene.exit.as_ref().ok_or_else(|| invalid("missing exit"))?)?,
+            exit: decode_bounds(scene.exit.as_ref().ok_or_else(|| invalid("missing exit"))?)?,
             colliders,
             player_half_extent: half_extent,
+            crouched_half_height,
+            slopes,
+            zones,
         })
+    }
+}
+
+pub(crate) fn decode_bounds(bounds: &protocol::StaticCollider2d) -> io::Result<Aabb2> {
+    let min = Vec2::new(bounds.min_x, bounds.min_y);
+    let max = Vec2::new(bounds.max_x, bounds.max_y);
+    if min.cmplt(max).all() {
+        Aabb2::new(min, max).ok_or_else(|| invalid("invalid scene bounds"))
+    } else {
+        Err(invalid("invalid scene bounds"))
     }
 }
 
@@ -290,7 +339,7 @@ async fn session(
                     }
                     transition = snapshot.transition;
                     last_tick = snapshot.tick;
-                    snapshots.send_replace(Some(snapshot));
+                    snapshots.send_replace(Some(*snapshot));
                 }
                 _ => return Err(invalid("unexpected server message")),
             }
@@ -352,8 +401,10 @@ mod tests {
             id: 1,
             exit: Some(bounds),
             player_half_extent: 0.14,
+            crouched_half_height: 0.075,
             static_colliders: vec![bounds],
             tilemap: Some(test_tilemap()),
+            ..Default::default()
         };
         assert_eq!(
             SceneGeometry::from_scene(&scene).unwrap().colliders.len(),
@@ -585,6 +636,34 @@ mod tests {
         assert!(joined.tick > landed.tick);
         assert_eq!(joined.scene, initial.scene);
 
+        let standing_y = position(&landed, first).unwrap().1;
+        let lowered_y = standing_y - geometry.player_half_extent + geometry.crouched_half_height;
+        let crouched = drive_until(
+            &mut client,
+            InputCommand {
+                crouch: true,
+                ..Default::default()
+            },
+            |snapshot| snapshot.players.iter().any(|p| p.id == first && p.crouched),
+        )
+        .await;
+        assert!((position(&crouched, first).unwrap().1 - lowered_y).abs() < 1e-5);
+        let other_crouched = wait_for_snapshot(&mut second_client, |snapshot| {
+            snapshot.tick >= crouched.tick
+                && snapshot.players.iter().any(|p| p.id == first && p.crouched)
+        })
+        .await;
+        assert_eq!(position(&other_crouched, first), position(&crouched, first));
+        assert_eq!(initial.platforms.len(), 1);
+        assert_ne!(crouched.platforms, initial.platforms);
+        drive_until(&mut client, InputCommand::default(), |snapshot| {
+            snapshot
+                .players
+                .iter()
+                .any(|p| p.id == first && !p.crouched && (p.y - standing_y).abs() < 1e-5)
+        })
+        .await;
+
         drive_until(
             &mut client,
             InputCommand {
@@ -641,8 +720,9 @@ mod tests {
                 horizontal,
                 transition: visit,
                 jump_sequence: 0,
+                crouch: false,
             };
-            let takeoff = side - horizontal as f32 * 0.25;
+            let takeoff = side - horizontal as f32 * 0.19;
             drive_until(&mut client, command, |snapshot| {
                 position(snapshot, first).is_some_and(|(x, y)| {
                     (x - takeoff) * horizontal as f32 >= 0.0 && (y - floor).abs() < 1e-5

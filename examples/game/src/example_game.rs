@@ -284,6 +284,21 @@ impl ExampleGame {
                     scene.exit.max(),
                     [1.0, 0.7, 0.04],
                 ))
+                .chain(scene.slopes.iter().map(|&(from, to)| DebugLine2d {
+                    start: from,
+                    end: to,
+                    color: [0.24, 0.82, 1.0],
+                }))
+                .chain(scene.zones.iter().flat_map(|bounds| {
+                    collider_lines(bounds.min(), bounds.max(), [0.9, 0.32, 0.95])
+                }))
+                .chain(
+                    self.multiplayer
+                        .platform_bounds(Instant::now())
+                        .flat_map(|bounds| {
+                            collider_lines(bounds.min(), bounds.max(), [0.24, 0.82, 1.0])
+                        }),
+                )
                 .collect();
         }
         if !self.show_physics {
@@ -395,7 +410,10 @@ impl Game for ExampleGame {
         };
         if let Some(client) = &self.network {
             let jump = !menu_blocks && input.action(MOVE_UP).pressed;
-            let command = self.multiplayer.command(i32::from(horizontal), jump);
+            let crouch = !menu_blocks && input.action(MOVE_DOWN).held;
+            let command = self
+                .multiplayer
+                .command(i32::from(horizontal), jump, crouch);
             client.set_input(command);
             return;
         }
@@ -455,7 +473,7 @@ impl Game for ExampleGame {
         if menu.blocks_gameplay
             && let Some(client) = &self.network
         {
-            client.set_input(self.multiplayer.command(0, false));
+            client.set_input(self.multiplayer.command(0, false, false));
         }
         if menu.quit {
             ctx.request_exit();
@@ -572,12 +590,19 @@ impl Game for ExampleGame {
                 .to_owned()
         } else if self.multiplayer.own_id.is_some() {
             format!(
-                "ONLINE / {} PLAYERS / LEVEL {}",
+                "ONLINE / {} PLAYERS / LEVEL {}{}",
                 self.multiplayer.player_count(),
                 self.multiplayer
                     .geometry
                     .as_ref()
-                    .map_or(0, |scene| scene.id)
+                    .map_or(0, |scene| scene.id),
+                self.multiplayer.zone_status.map_or("", |entered| {
+                    if entered {
+                        " / IN ZONE"
+                    } else {
+                        " / LEFT ZONE"
+                    }
+                })
             )
         } else if self.network.is_some() {
             "CONNECTING".to_owned()
@@ -587,7 +612,7 @@ impl Game for ExampleGame {
         let controls = if self.local_mode {
             "ARROWS: MOVE  R: RESET  F1: COLLIDERS  TAB: LEVEL"
         } else {
-            "LEFT RIGHT: MOVE  UP: JUMP  GOLD: EXIT"
+            "LEFT RIGHT: MOVE  UP: JUMP  DOWN: CROUCH"
         };
         let caption = format!(
             "{mode}   FPS: {:.0}\n{status}   ESC: MENU   C/V: ZOOM\n{controls}",

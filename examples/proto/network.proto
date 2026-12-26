@@ -42,6 +42,7 @@ message InputCommand {
   reserved 2;
   uint64 transition = 3;
   uint64 jump_sequence = 4;
+  bool crouch = 5;
 }
 
 // Movement state is sampled on the same server tick as position.
@@ -58,6 +59,7 @@ message PlayerState {
   float x = 2;
   float y = 3;
   PlayerMotion motion = 4;
+  bool crouched = 5;
 }
 
 message TileLayer {
@@ -75,12 +77,40 @@ message Tilemap {
   repeated TileLayer layers = 6;
 }
 
+message Slope {
+  float left_x = 1;
+  float left_y = 2;
+  float right_x = 3;
+  float right_y = 4;
+}
+
+message Zone {
+  uint32 id = 1;
+  StaticCollider2d bounds = 2;
+}
+
+message Platform {
+  uint32 id = 1;
+  StaticCollider2d bounds = 2;
+}
+
+message ZoneEvent {
+  uint64 sequence = 1;
+  uint64 player_id = 2;
+  uint32 zone_id = 3;
+  bool entered = 4;
+  uint64 transition = 5;
+}
+
 message Scene {
   uint32 id = 1;
   repeated StaticCollider2d static_colliders = 2;
   float player_half_extent = 3;
   StaticCollider2d exit = 4;
   Tilemap tilemap = 5;
+  repeated Slope slopes = 6;
+  repeated Zone zones = 7;
+  float crouched_half_height = 8;
 }
 
 message WorldSnapshot {
@@ -88,4 +118,6 @@ message WorldSnapshot {
   repeated PlayerState players = 2;
   uint64 transition = 3;
   Scene scene = 4;
+  repeated Platform platforms = 5;
+  repeated ZoneEvent zone_events = 6;
 }

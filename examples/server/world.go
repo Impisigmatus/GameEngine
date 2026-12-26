@@ -17,7 +17,10 @@ const (
 type player struct {
 	x, y                  float64
 	horizontal            int32
-	vy                    float64
+	vx, vy                float64
+	crouched, wantsCrouch bool
+	onSlope, onPlatform   bool
+	inZone                bool
 	grounded, jumpPending bool
 	walking               bool
 	jumpSequence          uint64
@@ -27,11 +30,14 @@ type player struct {
 }
 
 type world struct {
-	mu         sync.Mutex
-	players    map[uint64]*player
-	nextID     uint64
-	tick       uint64
-	transition uint64
+	mu           sync.Mutex
+	players      map[uint64]*player
+	nextID       uint64
+	tick         uint64
+	transition   uint64
+	sceneTick    uint64
+	zoneSequence uint64
+	zoneEvents   []*protocol.ZoneEvent
 }
 
 func (w *world) join() (uint64, <-chan *protocol.Packet) {
@@ -42,16 +48,24 @@ func (w *world) join() (uint64, <-chan *protocol.Packet) {
 		occupied[p.slot] = true
 	}
 	for slot, used := range occupied {
-		if !used {
-			w.nextID++
-			x, y := w.currentLevel().spawn(slot)
-			p := &player{
-				x: x, y: y,
-				slot: slot, snapshots: make(chan *protocol.Packet, 1),
-			}
-			w.players[w.nextID] = p
-			return w.nextID, p.snapshots
+		if used {
+			continue
 		}
+		x, y := w.currentLevel().spawn(slot)
+		p := &player{x: x, y: y, slot: slot, snapshots: make(chan *protocol.Packet, 1)}
+		blocked := false
+		for _, other := range w.players {
+			if p.bounds().overlaps(other.bounds()) {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			continue
+		}
+		w.nextID++
+		w.players[w.nextID] = p
+		return w.nextID, p.snapshots
 	}
 	return 0, nil
 }
@@ -59,6 +73,9 @@ func (w *world) join() (uint64, <-chan *protocol.Packet) {
 func (w *world) leave(id uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if p := w.players[id]; p != nil && p.inZone {
+		w.recordZone(id, false)
+	}
 	delete(w.players, id)
 }
 
@@ -80,7 +97,7 @@ func (w *world) input(id uint64, command *protocol.InputCommand, now time.Time) 
 		p.jumpSequence = sequence
 		p.jumpPending = true
 	}
-	p.horizontal, p.lastInput = x, now
+	p.horizontal, p.wantsCrouch, p.lastInput = x, command.GetCrouch(), now
 	return true
 }
 
@@ -88,12 +105,19 @@ func (w *world) currentLevel() level {
 	return levels[w.transition%uint64(len(levels))]
 }
 
-func (w *world) switchLevel(next level) bool {
+func (w *world) switchLevel(next level, ids []uint64) bool {
 	if !next.valid() {
 		return false
 	}
+	for _, id := range ids {
+		if w.players[id].inZone {
+			w.recordZone(id, false)
+		}
+	}
 	w.transition++
-	for _, p := range w.players {
+	w.sceneTick = 0
+	for _, id := range ids {
+		p := w.players[id]
 		x, y := next.spawn(p.slot)
 		*p = player{x: x, y: y, slot: p.slot, snapshots: p.snapshots}
 	}
@@ -105,38 +129,69 @@ func (w *world) advance(now time.Time) {
 	defer w.mu.Unlock()
 	w.tick++
 	scene := w.currentLevel()
-	reachedExit := false
-	for _, p := range w.players {
+	previousPlatform := scene.platform(w.sceneTick)
+	w.sceneTick++
+	platform := scene.platform(w.sceneTick)
+	ids := make([]uint64, 0, len(w.players))
+	for id := range w.players {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	for _, id := range ids {
+		p := w.players[id]
 		var horizontal int32
+		var crouch bool
 		if now.Sub(p.lastInput) < inputTimeout {
-			horizontal = p.horizontal
+			horizontal, crouch = p.horizontal, p.wantsCrouch
 		} else {
 			p.jumpPending = false
 		}
-		advancePlayer(p, scene.colliders, tickInterval.Seconds(), horizontal)
-		if p.grounded && p.y == scene.exit.minY+playerHalfExtent &&
+		obstacles := append(make([]aabb2, 0, len(scene.colliders)+len(ids)), scene.colliders...)
+		for _, other := range ids {
+			if other != id {
+				obstacles = append(obstacles, w.players[other].bounds())
+			}
+		}
+		// Standing through the underside of a one-way platform is forbidden too.
+		p.setCrouch(crouch, append(obstacles, platform))
+		advancePlayer(p, obstacles, tickInterval.Seconds(), horizontal, scene, platform, previousPlatform)
+	}
+
+	reachedExit := false
+	for _, id := range ids {
+		p := w.players[id]
+		inside := p.bounds().overlaps(scene.zone)
+		if inside != p.inZone {
+			p.inZone = inside
+			w.recordZone(id, inside)
+		}
+		if p.grounded && p.y == scene.exit.minY+p.halfHeight() &&
 			p.x >= scene.exit.minX && p.x <= scene.exit.maxX {
 			reachedExit = true
 		}
 	}
 	if reachedExit {
 		next := levels[(w.transition+1)%uint64(len(levels))]
-		if w.switchLevel(next) {
+		if w.switchLevel(next, ids) {
 			scene = next
+			platform = scene.platform(0)
 		}
 	}
 
 	states := make([]*protocol.PlayerState, 0, len(w.players))
-	for id, p := range w.players {
+	for _, id := range ids {
+		p := w.players[id]
 		states = append(states, &protocol.PlayerState{
-			Id: id, X: float32(p.x), Y: float32(p.y), Motion: p.motion(),
+			Id: id, X: float32(p.x), Y: float32(p.y), Motion: p.motion(), Crouched: p.crouched,
 		})
 	}
-	sort.Slice(states, func(i, j int) bool { return states[i].GetId() < states[j].GetId() })
 	packet := &protocol.Packet{Body: &protocol.Packet_WorldSnapshot{
 		WorldSnapshot: &protocol.WorldSnapshot{
 			Tick: w.tick, Players: states, Transition: w.transition,
-			Scene: scene.geometry(uint32(w.transition%uint64(len(levels))) + 1),
+			Scene:      scene.geometry(uint32(w.transition%uint64(len(levels))) + 1),
+			Platforms:  []*protocol.Platform{{Id: 1, Bounds: platform.bounds()}},
+			ZoneEvents: append([]*protocol.ZoneEvent(nil), w.zoneEvents...),
 		},
 	}}
 	for _, p := range w.players {
@@ -147,6 +202,19 @@ func (w *world) advance(now time.Time) {
 		}
 		p.snapshots <- packet
 	}
+}
+
+// Snapshots can be coalesced by the network worker, so retain recent events.
+func (w *world) recordZone(id uint64, entered bool) {
+	const eventHistory = 64
+	w.zoneSequence++
+	if len(w.zoneEvents) == eventHistory {
+		copy(w.zoneEvents, w.zoneEvents[1:])
+		w.zoneEvents = w.zoneEvents[:eventHistory-1]
+	}
+	w.zoneEvents = append(w.zoneEvents, &protocol.ZoneEvent{
+		Sequence: w.zoneSequence, PlayerId: id, ZoneId: 1, Entered: entered, Transition: w.transition,
+	})
 }
 
 func (p *player) motion() protocol.PlayerMotion {

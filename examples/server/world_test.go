@@ -25,8 +25,8 @@ func TestWorldAppliesHorizontalMovementAndExpiresInput(t *testing.T) {
 	}
 	w.advance(now.Add(inputTimeout))
 	stopped := (<-snapshots).GetWorldSnapshot().GetPlayers()[0]
-	if stopped.GetX() != state.GetX() || stopped.GetY() >= state.GetY() {
-		t.Fatal("expired input should stop horizontal movement without stopping gravity")
+	if float64(stopped.GetX()-state.GetX()) >= distance || stopped.GetY() >= state.GetY() {
+		t.Fatal("expired input should decelerate without stopping gravity")
 	}
 	if w.input(id, &protocol.InputCommand{Horizontal: 2}, now) {
 		t.Fatal("out-of-range input accepted")
@@ -57,14 +57,14 @@ func TestPlayerStopsAtFloorWallAndThinPlatform(t *testing.T) {
 	wall := levels[0].colliders[2]
 	p := player{x: 1.25, y: 0.55}
 	for range 40 {
-		advancePlayer(&p, levels[0].colliders, tickInterval.Seconds(), 1)
+		advancePlayer(&p, levels[0].colliders, tickInterval.Seconds(), 1, level{}, aabb2{}, aabb2{})
 	}
 	if p.x != wall.minX-playerHalfExtent || p.y != floor.maxY+playerHalfExtent || p.vy != 0 {
 		t.Fatalf("player did not settle at wall and floor: %+v", p)
 	}
 	thin := aabb2{-0.3, -0.35, 0.3, -0.349}
 	p = player{y: 0.4, vy: -100}
-	advancePlayer(&p, []aabb2{thin}, tickInterval.Seconds(), 0)
+	advancePlayer(&p, []aabb2{thin}, tickInterval.Seconds(), 0, level{}, aabb2{}, aabb2{})
 	if p.y != thin.maxY+playerHalfExtent || p.vy != 0 {
 		t.Fatalf("player tunneled through thin platform: %+v", p)
 	}
@@ -122,7 +122,7 @@ func TestJumpSequenceAndCeiling(t *testing.T) {
 	}
 	ceiling := aabb2{-1, 0.2, 1, 0.25}
 	airborne := player{vy: jumpSpeed}
-	advancePlayer(&airborne, []aabb2{ceiling}, tickInterval.Seconds(), 0)
+	advancePlayer(&airborne, []aabb2{ceiling}, tickInterval.Seconds(), 0, level{}, aabb2{}, aabb2{})
 	if airborne.y != ceiling.minY-playerHalfExtent || airborne.vy != 0 || airborne.grounded {
 		t.Fatalf("ceiling should stop ascent without grounding: %+v", airborne)
 	}
@@ -158,7 +158,7 @@ func TestGroupTransitionAndStaleCommands(t *testing.T) {
 		}
 	}
 	before := *w.players[first]
-	if w.switchLevel(level{}) || w.transition != 2 || *w.players[first] != before {
+	if w.switchLevel(level{}, []uint64{first, second}) || w.transition != 2 || *w.players[first] != before {
 		t.Fatal("invalid scene must preserve current world")
 	}
 }
@@ -188,5 +188,144 @@ func TestTilemapSolidsMatchMergedColliders(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestCrouchKeepsFeetAndRequiresHeadroom(t *testing.T) {
+	floor, ceiling := aabb2{-1, -0.5, 1, 0}, aabb2{-1, 0.19, 1, 0.4}
+	p := player{y: playerHalfExtent}
+	p.setCrouch(true, []aabb2{floor})
+	if !p.crouched || math.Abs(p.bounds().minY) > contactTolerance {
+		t.Fatalf("crouch changed foot position: %+v", p)
+	}
+	p.setCrouch(false, []aabb2{floor, ceiling})
+	if !p.crouched || math.Abs(p.bounds().minY) > contactTolerance {
+		t.Fatalf("stood inside a ceiling: %+v", p)
+	}
+	p.setCrouch(false, []aabb2{floor})
+	if p.crouched || math.Abs(p.bounds().minY) > contactTolerance {
+		t.Fatalf("could not stand with headroom: %+v", p)
+	}
+}
+
+func TestSlopeLandingAndTravelInBothDirections(t *testing.T) {
+	scene := level{slope: slope2{0, 0, 1, 0.5}}
+	p := player{x: 0.5, y: 1, vy: -4}
+	dt := tickInterval.Seconds()
+	for range 10 {
+		advancePlayer(&p, nil, dt, 0, scene, aabb2{}, aabb2{})
+	}
+	if !p.onSlope || !p.grounded || math.Abs(p.bounds().minY-0.25) > contactTolerance {
+		t.Fatalf("did not land on slope: %+v", p)
+	}
+	advancePlayer(&p, nil, dt, 1, scene, aabb2{}, aabb2{})
+	if !p.onSlope || p.x <= 0.5 || p.bounds().minY <= 0.25 {
+		t.Fatalf("did not ascend: %+v", p)
+	}
+	oldY := p.y
+	p.vx = 0
+	advancePlayer(&p, nil, dt, -1, scene, aabb2{}, aabb2{})
+	if !p.onSlope || p.y >= oldY {
+		t.Fatalf("did not descend: %+v", p)
+	}
+}
+
+func TestPlatformCarriesAndJumpDetaches(t *testing.T) {
+	previous := aabb2{-0.3, -0.1, 0.3, 0}
+	next := aabb2{-0.2, -0.1, 0.4, 0}
+	p := player{y: playerHalfExtent, grounded: true, onPlatform: true}
+	dt := tickInterval.Seconds()
+	advancePlayer(&p, nil, dt, 0, level{}, next, previous)
+	if !p.onPlatform || math.Abs(p.x-0.1) > contactTolerance || !p.grounded {
+		t.Fatalf("was not carried: %+v", p)
+	}
+	p.jumpPending = true
+	advancePlayer(&p, nil, dt, 0, level{}, next, next)
+	if p.onPlatform || p.grounded || p.y <= playerHalfExtent {
+		t.Fatalf("did not detach on jump: %+v", p)
+	}
+	// A platform must stop carrying the rider when a solid face blocks them.
+	wall := aabb2{0.16, -0.1, 0.3, 0.5}
+	p = player{y: playerHalfExtent, grounded: true, onPlatform: true}
+	advancePlayer(&p, []aabb2{wall}, dt, 0, level{}, next, previous)
+	if p.bounds().overlaps(wall) || math.Abs(p.x-(wall.minX-playerHalfExtent)) > contactTolerance {
+		t.Fatalf("platform pushed the rider through the wall: %+v", p)
+	}
+}
+
+func TestPlayersStopAtContactAndGroundFrictionSlowsMotion(t *testing.T) {
+	w := world{players: make(map[uint64]*player)}
+	first, _ := w.join()
+	second, _ := w.join()
+	p, q := w.players[first], w.players[second]
+	p.x, q.x = -0.4, -0.05
+	p.y, q.y = -0.75+playerHalfExtent, -0.75+playerHalfExtent
+	p.grounded, q.grounded = true, true
+	now := time.Now()
+	for range 8 {
+		w.input(first, &protocol.InputCommand{Horizontal: 1}, now)
+		w.input(second, &protocol.InputCommand{Horizontal: -1}, now)
+		w.advance(now)
+		if p.bounds().overlaps(q.bounds()) {
+			t.Fatal("players passed through each other")
+		}
+	}
+	if math.Abs(q.x-p.x-2*playerHalfExtent) > contactTolerance {
+		t.Fatal("players did not reach contact")
+	}
+	p.vx = 1.15
+	advancePlayer(p, levels[0].colliders, 0.01, 0, level{}, aabb2{}, aabb2{})
+	if p.vx <= 0 || p.vx >= 1.15 {
+		t.Fatal("ground friction did not slow the player")
+	}
+}
+
+func TestZoneReportsOnlyEdges(t *testing.T) {
+	w := world{players: make(map[uint64]*player)}
+	id, snapshots := w.join()
+	p := w.players[id]
+	scene := w.currentLevel()
+	// Place a rider at the end of the route, then jump back out of the zone.
+	w.sceneTick = 38
+	platform := scene.platform(38)
+	p.x, p.y = (platform.minX+platform.maxX)/2, platform.maxY+playerHalfExtent
+	p.grounded, p.onPlatform = true, true
+	now := time.Now()
+	for range 2 {
+		w.advance(now)
+	}
+	events := (<-snapshots).GetWorldSnapshot().GetZoneEvents()
+	if len(events) != 1 || !events[0].Entered || events[0].PlayerId != id {
+		t.Fatalf("expected one enter edge: %v", events)
+	}
+	p.x = 0
+	w.advance(now)
+	events = (<-snapshots).GetWorldSnapshot().GetZoneEvents()
+	if len(events) != 2 || events[1].Entered || events[1].Sequence <= events[0].Sequence {
+		t.Fatalf("expected one later exit edge: %v", events)
+	}
+}
+
+func TestZoneEdgesSurviveGroupTransition(t *testing.T) {
+	w := world{players: make(map[uint64]*player)}
+	rider, snapshots := w.join()
+	traveller, _ := w.join()
+	scene := w.currentLevel()
+	w.sceneTick = 38
+	platform := scene.platform(38)
+	p := w.players[rider]
+	p.x, p.y = (platform.minX+platform.maxX)/2, platform.maxY+playerHalfExtent
+	p.grounded, p.onPlatform = true, true
+
+	q := w.players[traveller]
+	q.x, q.y = (scene.exit.minX+scene.exit.maxX)/2, scene.exit.minY+playerHalfExtent
+	q.grounded = true
+	w.advance(time.Now())
+	current := (<-snapshots).GetWorldSnapshot()
+	events := current.GetZoneEvents()
+	if current.Transition != 1 || len(events) != 2 || !events[0].Entered || events[1].Entered ||
+		events[0].PlayerId != rider || events[1].PlayerId != rider ||
+		events[0].Transition != 0 || events[1].Transition != 0 {
+		t.Fatalf("old-scene enter and exit should survive the transition, got %v", current)
 	}
 }
