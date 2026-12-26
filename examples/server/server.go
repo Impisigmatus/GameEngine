@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	protocolVersion  = 4
+	protocolVersion  = 5
 	maxMessageSize   = 64 * 1024
 	handshakeTimeout = 5 * time.Second
 	idleTimeout      = 8 * time.Second

@@ -19,6 +19,7 @@ type player struct {
 	horizontal            int32
 	vy                    float64
 	grounded, jumpPending bool
+	walking               bool
 	jumpSequence          uint64
 	lastInput             time.Time
 	slot                  int
@@ -127,7 +128,9 @@ func (w *world) advance(now time.Time) {
 
 	states := make([]*protocol.PlayerState, 0, len(w.players))
 	for id, p := range w.players {
-		states = append(states, &protocol.PlayerState{Id: id, X: float32(p.x), Y: float32(p.y)})
+		states = append(states, &protocol.PlayerState{
+			Id: id, X: float32(p.x), Y: float32(p.y), Motion: p.motion(),
+		})
 	}
 	sort.Slice(states, func(i, j int) bool { return states[i].GetId() < states[j].GetId() })
 	packet := &protocol.Packet{Body: &protocol.Packet_WorldSnapshot{
@@ -143,5 +146,18 @@ func (w *world) advance(now time.Time) {
 		default:
 		}
 		p.snapshots <- packet
+	}
+}
+
+func (p *player) motion() protocol.PlayerMotion {
+	switch {
+	case !p.grounded && p.vy > 0:
+		return protocol.PlayerMotion_PLAYER_MOTION_JUMP
+	case !p.grounded:
+		return protocol.PlayerMotion_PLAYER_MOTION_FALL
+	case p.walking:
+		return protocol.PlayerMotion_PLAYER_MOTION_WALK
+	default:
+		return protocol.PlayerMotion_PLAYER_MOTION_IDLE
 	}
 }

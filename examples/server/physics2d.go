@@ -113,7 +113,9 @@ func advancePlayer(p *player, obstacles []aabb2, dt float64, horizontal int32) {
 		p.vy = jumpSpeed
 	}
 	p.jumpPending = false
-	p.x, _ = sweep(p.x, p.y, float64(horizontal)*dt, obstacles, false)
+	nextX, _ := sweep(p.x, p.y, float64(horizontal)*dt, obstacles, false)
+	p.walking = nextX != p.x
+	p.x = nextX
 	p.vy += gravity * dt
 	var blocked bool
 	p.y, blocked = sweep(p.y, p.x, p.vy*dt, obstacles, true)

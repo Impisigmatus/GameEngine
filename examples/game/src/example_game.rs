@@ -32,18 +32,23 @@ const CAMERA: OrthographicCamera = OrthographicCamera {
 struct Resources {
     store: AssetStore,
     window_ready: Option<AssetId>,
-    diamond_request: Option<AssetRequestId>,
-    diamond: Option<AssetId>,
+    sprite_request: Option<AssetRequestId>,
+    sprite: Option<AssetId>,
     asset_status: &'static str,
     uploaded: bool,
 }
 
 impl Resources {
-    fn request(audio: Option<&mut AudioDemo>) -> Self {
+    fn request(audio: Option<&mut AudioDemo>, local_mode: bool) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mut store = AssetStore::new(root);
-        let diamond_request = store
-            .request_load("diamond.png")
+        let sprite_file = if local_mode {
+            "diamond.png"
+        } else {
+            "player-animation.png"
+        };
+        let sprite_request = store
+            .request_load(sprite_file)
             .map_err(|error| {
                 eprintln!("Could not request the sprite: {error}");
             })
@@ -54,7 +59,7 @@ impl Resources {
         if let Some(audio) = audio {
             audio.request(&mut store);
         }
-        let asset_status = if diamond_request.is_some() {
+        let asset_status = if sprite_request.is_some() {
             "LOADING SPRITES"
         } else {
             "SPRITE LOAD FAILED"
@@ -62,8 +67,8 @@ impl Resources {
         Self {
             store,
             window_ready: None,
-            diamond_request,
-            diamond: None,
+            sprite_request,
+            sprite: None,
             asset_status,
             uploaded: false,
         }
@@ -77,8 +82,8 @@ impl Resources {
         let mut initialized = None;
         for event in self.store.poll_events() {
             match event {
-                AssetEvent::Loaded { request, id } if Some(request) == self.diamond_request => {
-                    self.diamond = Some(id);
+                AssetEvent::Loaded { request, id } if Some(request) == self.sprite_request => {
+                    self.sprite = Some(id);
                     if let Err(error) = self.store.watch(id) {
                         eprintln!("Could not watch sprite: {error}");
                     }
@@ -99,7 +104,7 @@ impl Resources {
                     }
                 }
                 AssetEvent::LoadFailed { request, error } => {
-                    if Some(request) == self.diamond_request {
+                    if Some(request) == self.sprite_request {
                         self.asset_status = "SPRITE LOAD FAILED";
                     }
                     eprintln!("Asset loading failed: {error}");
@@ -141,7 +146,7 @@ impl Resources {
     }
 
     fn texture(&self) -> Option<AssetId> {
-        self.diamond.filter(|_| self.uploaded)
+        self.sprite.filter(|_| self.uploaded)
     }
 }
 
@@ -306,7 +311,7 @@ impl Game for ExampleGame {
                 Err(error) => eprintln!("Audio unavailable: {error:#}"),
             }
         }
-        self.resources = Some(Resources::request(self.audio.as_mut()));
+        self.resources = Some(Resources::request(self.audio.as_mut(), self.local_mode));
         match pollster::block_on(Renderer::new(ctx.window())) {
             Ok(renderer) => self.graphics = Some(renderer),
             Err(error) => ctx.request_exit_with_error(error.into()),
@@ -385,6 +390,8 @@ impl Game for ExampleGame {
         {
             self.load_local_scene(0);
         }
+        self.multiplayer
+            .advance_animations(ctx.delta_time(), &mut self.world);
         self.poll_network();
         let input = ctx.input();
         let menu = self.ui.update(input);
@@ -526,11 +533,11 @@ impl Game for ExampleGame {
             audio.stop();
         }
         if let Some(mut resources) = self.resources.take() {
-            if let Some(diamond) = resources.diamond {
+            if let Some(sprite) = resources.sprite {
                 if let Some(renderer) = &mut self.graphics {
-                    renderer.unload_sprite_texture(diamond);
+                    renderer.unload_sprite_texture(sprite);
                 }
-                resources.store.unload(diamond);
+                resources.store.unload(sprite);
             }
             if let Some(id) = resources.window_ready {
                 resources.store.unload(id);
@@ -569,8 +576,8 @@ mod scene_tests {
             resources: Some(Resources {
                 store,
                 window_ready: None,
-                diamond_request: None,
-                diamond: Some(texture),
+                sprite_request: None,
+                sprite: Some(texture),
                 asset_status: "SPRITES READY",
                 uploaded: true,
             }),

@@ -1,10 +1,10 @@
-use std::{collections::HashMap, io::Cursor, ops::Range};
+use std::{cell::Cell, collections::HashMap, io::Cursor, ops::Range};
 
 use wgpu::util::DeviceExt;
 
 use crate::{
-    AssetId, Entity, Mat4, PhysicalSize, RenderError, TextRun, Transform, UiFrame, UiItem, UiPanel,
-    UiRect, UiResponse, Vec2, World,
+    Animator, AssetId, Entity, Mat4, PhysicalSize, RenderError, TextRun, Transform, UiFrame,
+    UiItem, UiPanel, UiRect, UiResponse, Vec2, World,
     atlas::{AtlasLayout, Rect, pad_image},
     logical_viewport, text,
 };
@@ -45,6 +45,7 @@ enum Placement {
 struct CachedTexture {
     placement: Placement,
     revision: u64,
+    warned_invalid_frame: Cell<bool>,
 }
 
 /// A textured quad centered on its transform, with a size in world units.
@@ -190,6 +191,7 @@ impl SpriteRenderer {
                 &pad_image(&decoded),
             );
             texture.revision = revision;
+            texture.warned_invalid_frame.set(false);
             return Ok(());
         }
         let placement =
@@ -240,6 +242,7 @@ impl SpriteRenderer {
             CachedTexture {
                 placement,
                 revision,
+                warned_invalid_frame: Cell::new(false),
             },
         ) {
             self.release(previous.placement);
@@ -364,13 +367,31 @@ impl SpriteRenderer {
                 .textures
                 .get(&sprite.texture)
                 .ok_or(RenderError::SpriteTextureNotUploaded(sprite.texture))?;
-            let (group, uv) = match &texture.placement {
+            let (group, uv, width, height) = match &texture.placement {
                 Placement::Atlas { page, rect } => (
                     &self.pages[*page].as_ref().unwrap().texture.group,
                     rect.uv(ATLAS_EXTENT),
+                    rect.width - 2,
+                    rect.height - 2,
                 ),
-                Placement::Dedicated(texture) => (&texture.group, FULL_UV),
+                Placement::Dedicated(texture) => (
+                    &texture.group,
+                    FULL_UV,
+                    texture.image.width(),
+                    texture.image.height(),
+                ),
             };
+            let uv = world.get::<Animator>(entity).map_or(uv, |animator| {
+                animator.frame().normalized_bounds(width, height).map_or_else(
+                    || {
+                        if !texture.warned_invalid_frame.replace(true) {
+                            tracing::warn!(asset = ?sprite.texture, "animation frame outside texture; drawing the complete image");
+                        }
+                        uv
+                    },
+                    |frame| frame_uv(uv, frame),
+                )
+            });
             append_quad(
                 &mut vertices,
                 &mut draws,
@@ -549,6 +570,15 @@ fn ordered_sprites(world: &World) -> Vec<(Entity, &Sprite, &Transform)> {
     sprites
 }
 
+fn frame_uv(texture: [[f32; 2]; 2], frame: [[f32; 2]; 2]) -> [[f32; 2]; 2] {
+    frame.map(|[u, v]| {
+        [
+            texture[0][0] + (texture[1][0] - texture[0][0]) * u,
+            texture[0][1] + (texture[1][1] - texture[0][1]) * v,
+        ]
+    })
+}
+
 fn quad_vertices(size: Vec2, matrix: Mat4, uv: [[f32; 2]; 2], tint: [f32; 4]) -> [SpriteVertex; 6] {
     let half = size * 0.5;
     let [[u0, v0], [u1, v1]] = uv;
@@ -630,6 +660,31 @@ mod tests {
             append_draw(&mut draws, key, start..start + 6);
         }
         assert_eq!(draws, [('a', 0..12), ('b', 12..18), ('a', 18..24)]);
+    }
+
+    #[test]
+    fn animation_frame_maps_inside_atlas_and_standalone_textures() {
+        let source = crate::SpriteFrame {
+            x: 8,
+            y: 4,
+            width: 8,
+            height: 4,
+        };
+        let frame = source.normalized_bounds(32, 16).unwrap();
+        assert_eq!(frame_uv(FULL_UV, frame), [[0.25, 0.25], [0.5, 0.5]]);
+        assert_eq!(
+            frame_uv([[0.125, 0.25], [0.375, 0.375]], frame),
+            [[0.1875, 0.28125], [0.25, 0.3125]]
+        );
+        assert!(source.normalized_bounds(15, 16).is_none());
+        assert!(
+            crate::SpriteFrame {
+                x: u32::MAX,
+                ..source
+            }
+            .normalized_bounds(32, 16)
+            .is_none()
+        );
     }
 
     #[test]

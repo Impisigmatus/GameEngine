@@ -1,5 +1,6 @@
 //! Window management, input, and rendering for desktop games.
 
+mod animation;
 mod assets;
 mod atlas;
 mod audio;
@@ -16,6 +17,7 @@ mod text;
 mod timing;
 mod ui;
 
+pub use animation::{AnimationClip, AnimationError, AnimationPlayback, Animator, SpriteFrame};
 pub use assets::{AssetError, AssetEvent, AssetId, AssetRequestId, AssetStore};
 pub use audio::{AudioChannel, AudioClip, AudioError, AudioMixer, PlaybackSettings, SoundId};
 pub use ecs::{Entity, EntityError, Schedule, Velocity, World, movement_system};

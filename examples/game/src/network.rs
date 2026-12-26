@@ -21,7 +21,7 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_MAX_AGE: Duration = Duration::from_millis(150);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -459,6 +459,14 @@ mod tests {
         }
     }
 
+    fn player_motion(snapshot: &WorldSnapshot, id: u64) -> Option<protocol::PlayerMotion> {
+        snapshot
+            .players
+            .iter()
+            .find(|player| player.id == id)
+            .and_then(|player| protocol::PlayerMotion::try_from(player.motion).ok())
+    }
+
     fn position(snapshot: &WorldSnapshot, id: u64) -> Option<(f32, f32)> {
         snapshot
             .players
@@ -506,6 +514,14 @@ mod tests {
         })
         .await;
         assert!(position(&initial, first).unwrap().1 > floor);
+        assert_eq!(
+            player_motion(&initial, first),
+            Some(protocol::PlayerMotion::Fall)
+        );
+        assert_eq!(
+            player_motion(&landed, first),
+            Some(protocol::PlayerMotion::Idle)
+        );
         let wall = geometry.colliders[1].max().x + geometry.player_half_extent;
 
         let (mut second_client, second_worker) = NetworkClient::start(address).unwrap();
@@ -517,6 +533,20 @@ mod tests {
         .await;
         assert!(joined.tick > landed.tick);
         assert_eq!(joined.scene, initial.scene);
+
+        drive_until(
+            &mut client,
+            InputCommand {
+                horizontal: -1,
+                ..Default::default()
+            },
+            |snapshot| player_motion(snapshot, first) == Some(protocol::PlayerMotion::Walk),
+        )
+        .await;
+        wait_for_snapshot(&mut second_client, |snapshot| {
+            player_motion(snapshot, first) == Some(protocol::PlayerMotion::Walk)
+        })
+        .await;
 
         let moved = drive_until(
             &mut client,
@@ -572,8 +602,14 @@ mod tests {
             command.jump_sequence = 1;
             drive_until(&mut client, command, |snapshot| {
                 snapshot.transition == visit
+                    && player_motion(snapshot, first) == Some(protocol::PlayerMotion::Jump)
                     && position(snapshot, first)
                         .is_some_and(|(_, y)| y > platform.max().y + scene.player_half_extent)
+            })
+            .await;
+            wait_for_snapshot(&mut second_client, |snapshot| {
+                snapshot.transition == visit
+                    && player_motion(snapshot, first) == Some(protocol::PlayerMotion::Jump)
             })
             .await;
             command.horizontal = horizontal;

@@ -1,11 +1,18 @@
 use std::{
     collections::HashMap,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
-use game_engine::{AssetId, Entity, Sprite, Transform, Vec2, World};
+use game_engine::{
+    AnimationClip, AnimationPlayback, Animator, AssetId, Entity, Sprite, SpriteFrame, Transform,
+    Vec2, World,
+};
 
-use crate::network::{SceneGeometry, protocol::WorldSnapshot};
+use crate::network::{
+    SceneGeometry,
+    protocol::{PlayerMotion, WorldSnapshot},
+};
 
 const SERVER_TICK: Duration = Duration::from_millis(50);
 
@@ -13,6 +20,7 @@ struct Player {
     entity: Entity,
     from: Vec2,
     target: Vec2,
+    motion: PlayerMotion,
 }
 
 #[derive(Default)]
@@ -92,6 +100,10 @@ impl Multiplayer {
 
         for state in snapshot.players {
             let target = Vec2::new(state.x, state.y);
+            let motion = match PlayerMotion::try_from(state.motion) {
+                Ok(PlayerMotion::Unspecified) | Err(_) => PlayerMotion::Idle,
+                Ok(motion) => motion,
+            };
             let player = self.players.entry(state.id).or_insert_with(|| {
                 let entity = world.spawn();
                 let own = self.own_id == Some(state.id);
@@ -118,10 +130,14 @@ impl Multiplayer {
                         },
                     )
                     .expect("new entity is alive");
+                world
+                    .insert(entity, Animator::new(clip(motion)))
+                    .expect("new entity is alive");
                 Player {
                     entity,
                     from: target,
                     target,
+                    motion,
                 }
             });
             player.from = world
@@ -130,6 +146,21 @@ impl Multiplayer {
                 .position
                 .truncate();
             player.target = target;
+            if player.motion != motion {
+                player.motion = motion;
+                *world
+                    .get_mut::<Animator>(player.entity)
+                    .expect("player has an animation") = Animator::new(clip(motion));
+            }
+        }
+    }
+
+    pub(crate) fn advance_animations(&self, elapsed: Duration, world: &mut World) {
+        for player in self.players.values() {
+            world
+                .get_mut::<Animator>(player.entity)
+                .expect("player has an animation")
+                .advance(elapsed);
         }
     }
 
@@ -155,6 +186,43 @@ impl Multiplayer {
     }
 }
 
+fn clip(motion: PlayerMotion) -> AnimationClip {
+    static CLIPS: OnceLock<[AnimationClip; 4]> = OnceLock::new();
+    let clips = CLIPS.get_or_init(|| {
+        let settings = [
+            (AnimationPlayback::Loop, [450, 450]),
+            (AnimationPlayback::Loop, [100, 100]),
+            (AnimationPlayback::Once, [90, 160]),
+            (AnimationPlayback::Once, [100, 180]),
+        ];
+        std::array::from_fn(|row| {
+            let (playback, durations) = settings[row];
+            AnimationClip::new(
+                playback,
+                durations.into_iter().enumerate().map(|(column, millis)| {
+                    (
+                        SpriteFrame {
+                            x: 32 * column as u32,
+                            y: 32 * row as u32,
+                            width: 32,
+                            height: 32,
+                        },
+                        Duration::from_millis(millis),
+                    )
+                }),
+            )
+            .expect("built-in clips have valid frame durations")
+        })
+    });
+    clips[match motion {
+        PlayerMotion::Unspecified | PlayerMotion::Idle => 0,
+        PlayerMotion::Walk => 1,
+        PlayerMotion::Jump => 2,
+        PlayerMotion::Fall => 3,
+    }]
+    .clone()
+}
+
 fn blend_fraction(elapsed: Duration, interval: Duration) -> f32 {
     (elapsed.as_secs_f32() / interval.as_secs_f32()).clamp(0.0, 1.0)
 }
@@ -162,6 +230,58 @@ fn blend_fraction(elapsed: Duration, interval: Duration) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_keep_the_active_frame_and_transitions_restart_animation() {
+        use crate::network::protocol::{PlayerState, Scene, StaticCollider2d};
+        use game_engine::AssetStore;
+
+        let mut store =
+            AssetStore::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"));
+        let texture = store.load("player-animation.png").unwrap();
+        let now = Instant::now();
+        let bounds = StaticCollider2d {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 1.0,
+            max_y: 1.0,
+        };
+        let snapshot = |tick, transition, motion: PlayerMotion| WorldSnapshot {
+            tick,
+            transition,
+            scene: Some(Scene {
+                id: 1,
+                static_colliders: vec![bounds],
+                player_half_extent: 0.14,
+                exit: Some(bounds),
+            }),
+            players: vec![PlayerState {
+                id: 1,
+                x: 0.0,
+                y: 0.0,
+                motion: motion.into(),
+            }],
+        };
+        let mut multiplayer = Multiplayer::default();
+        let mut world = World::new();
+        multiplayer.apply(snapshot(1, 0, PlayerMotion::Walk), now, &mut world, texture);
+        let player = multiplayer.players[&1].entity;
+        multiplayer.advance_animations(Duration::from_millis(100), &mut world);
+        assert_eq!(world.get::<Animator>(player).unwrap().frame().x, 32);
+
+        multiplayer.apply(snapshot(2, 0, PlayerMotion::Walk), now, &mut world, texture);
+        assert_eq!(world.get::<Animator>(player).unwrap().frame().x, 32);
+        multiplayer.apply(snapshot(3, 0, PlayerMotion::Jump), now, &mut world, texture);
+        assert_eq!(world.get::<Animator>(player).unwrap().frame().y, 64);
+
+        multiplayer.apply(snapshot(4, 1, PlayerMotion::Fall), now, &mut world, texture);
+        assert!(!world.contains(player));
+        let player = multiplayer.players[&1].entity;
+        let frame = world.get::<Animator>(player).unwrap().frame();
+        assert_eq!((frame.x, frame.y), (0, 96));
+        multiplayer.clear(&mut world);
+        assert!(world.get::<Animator>(player).is_none());
+    }
 
     #[test]
     fn halfway_between_snapshots_and_no_extrapolation() {

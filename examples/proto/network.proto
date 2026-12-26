@@ -44,10 +44,20 @@ message InputCommand {
   uint64 jump_sequence = 4;
 }
 
+// Movement state is sampled on the same server tick as position.
+enum PlayerMotion {
+  PLAYER_MOTION_UNSPECIFIED = 0;
+  PLAYER_MOTION_IDLE = 1;
+  PLAYER_MOTION_WALK = 2;
+  PLAYER_MOTION_JUMP = 3;
+  PLAYER_MOTION_FALL = 4;
+}
+
 message PlayerState {
   uint64 id = 1;
   float x = 2;
   float y = 3;
+  PlayerMotion motion = 4;
 }
 
 message Scene {
