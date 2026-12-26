@@ -9,7 +9,7 @@ use std::{
 use game_engine::{Aabb2, TcpConnection, Vec2};
 use prost::Message;
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{mpsc as async_mpsc, oneshot, watch},
     time,
 };
 
@@ -21,7 +21,7 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 pub(crate) const TILE_COUNT: u8 = 4;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_MAX_AGE: Duration = Duration::from_millis(150);
@@ -35,7 +35,8 @@ pub(crate) enum NetworkEvent {
     Connected(u64),
     EchoReceived,
     RoundTrip(Duration),
-    Zone(protocol::ZoneEvent),
+    Zone(u64, protocol::ZoneEvent),
+    LobbyError(u64, String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -182,12 +183,31 @@ pub(crate) fn test_tilemap() -> protocol::Tilemap {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LobbyView {
+    pub(crate) membership: u64,
+    pub(crate) state: protocol::LobbyState,
+}
+
+#[derive(Clone)]
+pub(crate) struct RoomSnapshot {
+    pub(crate) membership: u64,
+    pub(crate) state: WorldSnapshot,
+}
+
+struct LobbyChannels {
+    commands: async_mpsc::Receiver<(u64, protocol::LobbyCommand)>,
+    view: watch::Sender<Option<LobbyView>>,
+}
+
 pub(crate) struct NetworkClient {
     pub(crate) events: Receiver<NetworkEvent>,
     pub(crate) result: oneshot::Receiver<io::Result<()>>,
     stop: Option<oneshot::Sender<()>>,
-    input: watch::Sender<Option<(InputCommand, Instant)>>,
-    pub(crate) snapshots: watch::Receiver<Option<WorldSnapshot>>,
+    input: watch::Sender<Option<(u64, InputCommand, Instant)>>,
+    pub(crate) snapshots: watch::Receiver<Option<RoomSnapshot>>,
+    pub(crate) lobby: watch::Receiver<Option<LobbyView>>,
+    lobby_commands: async_mpsc::Sender<(u64, protocol::LobbyCommand)>,
 }
 
 impl NetworkClient {
@@ -197,6 +217,12 @@ impl NetworkClient {
         let (result_tx, result) = oneshot::channel();
         let (input, input_rx) = watch::channel(None);
         let (snapshots_tx, snapshots) = watch::channel(None);
+        let (lobby_view, lobby) = watch::channel(None);
+        let (lobby_commands, commands) = async_mpsc::channel(16);
+        let lobby_channels = LobbyChannels {
+            commands,
+            view: lobby_view,
+        };
         let worker = thread::Builder::new()
             .name("example-network".into())
             .spawn(move || {
@@ -204,7 +230,14 @@ impl NetworkClient {
                     .enable_all()
                     .build()
                     .and_then(|runtime| {
-                        runtime.block_on(run(address, events_tx, stop_rx, input_rx, snapshots_tx))
+                        runtime.block_on(run(
+                            address,
+                            events_tx,
+                            stop_rx,
+                            input_rx,
+                            snapshots_tx,
+                            lobby_channels,
+                        ))
                     });
                 let _ = result_tx.send(result);
             })?;
@@ -215,13 +248,20 @@ impl NetworkClient {
                 stop: Some(stop),
                 input,
                 snapshots,
+                lobby,
+                lobby_commands,
             },
             worker,
         ))
     }
 
-    pub(crate) fn set_input(&self, command: InputCommand) {
-        self.input.send_replace(Some((command, Instant::now())));
+    pub(crate) fn lobby_command(&self, membership: u64, command: protocol::LobbyCommand) -> bool {
+        self.lobby_commands.try_send((membership, command)).is_ok()
+    }
+
+    pub(crate) fn set_input(&self, membership: u64, command: InputCommand) {
+        self.input
+            .send_replace(Some((membership, command, Instant::now())));
     }
 }
 
@@ -237,8 +277,9 @@ async fn run(
     address: SocketAddr,
     events: SyncSender<NetworkEvent>,
     mut stop: oneshot::Receiver<()>,
-    input: watch::Receiver<Option<(InputCommand, Instant)>>,
-    snapshots: watch::Sender<Option<WorldSnapshot>>,
+    input: watch::Receiver<Option<(u64, InputCommand, Instant)>>,
+    snapshots: watch::Sender<Option<RoomSnapshot>>,
+    lobby: LobbyChannels,
 ) -> io::Result<()> {
     let mut connection = tokio::select! {
         biased;
@@ -254,15 +295,16 @@ async fn run(
             let _ = time::timeout(DISCONNECT_TIMEOUT, goodbye).await;
             Ok(())
         }
-        result = session(&mut connection, events, input, snapshots, HEARTBEAT_INTERVAL, PONG_TIMEOUT) => result,
+        result = session(&mut connection, events, input, snapshots, lobby, HEARTBEAT_INTERVAL, PONG_TIMEOUT) => result,
     }
 }
 
 async fn session(
     connection: &mut TcpConnection,
     events: SyncSender<NetworkEvent>,
-    input: watch::Receiver<Option<(InputCommand, Instant)>>,
-    snapshots: watch::Sender<Option<WorldSnapshot>>,
+    input: watch::Receiver<Option<(u64, InputCommand, Instant)>>,
+    snapshots: watch::Sender<Option<RoomSnapshot>>,
+    mut lobby: LobbyChannels,
     interval: Duration,
     pong_timeout: Duration,
 ) -> io::Result<()> {
@@ -303,6 +345,8 @@ async fn session(
     let mut nonce = 0_u64;
     let mut assembler = SnapshotAssembler::default();
     let mut transition = 0;
+    let mut membership = 0;
+    let mut playing = false;
     let mut pending = None;
     let mut heartbeat = time::interval(interval);
     let mut input_timer = time::interval(INPUT_INTERVAL);
@@ -326,41 +370,62 @@ async fn session(
                 time::timeout_at(deadline, send(connection, Body::Ping(Ping { nonce }))).await??;
                 pending = Some((deadline, sent));
             }
-            _ = input_timer.tick(), if !echo_pending => {
+            Some((epoch, command)) = lobby.commands.recv() => {
+                if epoch == membership {
+                    time::timeout(pong_timeout, send_tagged(connection, epoch, Body::LobbyCommand(command))).await??;
+                }
+            }
+            _ = input_timer.tick(), if playing && !echo_pending => {
                 let command = input.borrow()
-                    .filter(|(cmd, observed)| cmd.transition == transition && observed.elapsed() < INPUT_MAX_AGE)
-                    .map_or(InputCommand { transition, ..Default::default() }, |(command, _)| command);
+                    .filter(|(epoch, cmd, observed)| *epoch == membership && cmd.transition == transition && observed.elapsed() < INPUT_MAX_AGE)
+                    .map_or(InputCommand { transition, ..Default::default() }, |(_, command, _)| command);
                 let deadline = pending.map_or_else(
                     || time::Instant::now() + pong_timeout,
                     |(deadline, _)| deadline,
                 );
-                time::timeout_at(deadline, send(connection, Body::InputCommand(command))).await??;
+                time::timeout_at(deadline, send_tagged(connection, membership, Body::InputCommand(command))).await??;
             }
-            result = receive(connection) => match result? {
-                Body::EchoResponse(response) if echo_pending && response.payload == ECHO => {
+            result = receive_tagged(connection) => match result? {
+                (_, Body::EchoResponse(response)) if echo_pending && response.payload == ECHO => {
                     echo_pending = false;
                     let _ = events.try_send(NetworkEvent::EchoReceived);
                 }
-                Body::Pong(pong) if pong.nonce == nonce && pending.is_some() => {
+                (_, Body::Pong(pong)) if pong.nonce == nonce && pending.is_some() => {
                     if let Some((_, sent)) = pending.take() {
                         let _ = events.try_send(NetworkEvent::RoundTrip(sent.elapsed()));
                     }
                 }
-                Body::ZoneEvent(event) => enqueue_zone(&events, event)?,
-                Body::WorldSnapshot(snapshot) => match assembler.apply(*snapshot)? {
+                (epoch, Body::LobbyState(state)) if epoch >= membership => {
+                    let is_playing = state.room_id != 0 && state.playing;
+                    if epoch != membership || playing != is_playing {
+                        assembler = SnapshotAssembler::default();
+                        snapshots.send_replace(None);
+                        transition = 0;
+                        membership = epoch;
+                        playing = is_playing;
+                    }
+                    lobby.view.send_replace(Some(LobbyView { membership, state }));
+                }
+                (epoch, Body::LobbyError(error)) if epoch == membership => {
+                    let _ = events.try_send(NetworkEvent::LobbyError(epoch, error.reason));
+                }
+                (epoch, Body::ZoneEvent(event)) if playing && epoch == membership => enqueue_zone(&events, epoch, event)?,
+                (epoch, Body::WorldSnapshot(snapshot)) if playing && epoch == membership => match assembler.apply(*snapshot)? {
                     SnapshotUpdate::Applied => {
                         let snapshot = assembler.latest.as_ref().expect("applied snapshot");
                         transition = snapshot.transition;
-                        snapshots.send_replace(Some(snapshot.clone()));
+                        snapshots.send_replace(Some(RoomSnapshot { membership, state: snapshot.clone() }));
                     }
                     SnapshotUpdate::RequestFull => {
                         time::timeout(
                             pong_timeout,
-                            send(connection, Body::Resync(protocol::Resync {})),
+                            send_tagged(connection, membership, Body::Resync(protocol::Resync {})),
                         ).await??;
                     }
                     SnapshotUpdate::Ignored => {}
                 },
+                (epoch, Body::LobbyState(_) | Body::LobbyError(_) | Body::WorldSnapshot(_) | Body::ZoneEvent(_))
+                    if epoch < membership => {}
                 _ => return Err(invalid("unexpected server message")),
             }
         }
@@ -441,37 +506,60 @@ impl SnapshotAssembler {
     }
 }
 
-fn enqueue_zone(events: &SyncSender<NetworkEvent>, event: protocol::ZoneEvent) -> io::Result<()> {
-    events.try_send(NetworkEvent::Zone(event)).map_err(|error| {
-        io::Error::other(match error {
-            mpsc::TrySendError::Full(_) => "zone event queue overflow",
-            mpsc::TrySendError::Disconnected(_) => "zone event receiver closed",
+fn enqueue_zone(
+    events: &SyncSender<NetworkEvent>,
+    membership: u64,
+    event: protocol::ZoneEvent,
+) -> io::Result<()> {
+    events
+        .try_send(NetworkEvent::Zone(membership, event))
+        .map_err(|error| {
+            io::Error::other(match error {
+                mpsc::TrySendError::Full(_) => "zone event queue overflow",
+                mpsc::TrySendError::Disconnected(_) => "zone event receiver closed",
+            })
         })
-    })
 }
 
 async fn send(connection: &mut TcpConnection, body: Body) -> io::Result<()> {
+    send_tagged(connection, 0, body).await
+}
+
+async fn send_tagged(
+    connection: &mut TcpConnection,
+    membership: u64,
+    body: Body,
+) -> io::Result<()> {
     connection
-        .send(Packet { body: Some(body) }.encode_to_vec())
+        .send(
+            Packet {
+                membership,
+                body: Some(body),
+            }
+            .encode_to_vec(),
+        )
         .await
 }
 
 async fn receive(connection: &mut TcpConnection) -> io::Result<Body> {
+    receive_tagged(connection).await.map(|(_, body)| body)
+}
+
+async fn receive_tagged(connection: &mut TcpConnection) -> io::Result<(u64, Body)> {
     let payload = connection
         .recv()
         .await?
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "server closed connection"))?;
-    let body = Packet::decode(payload.as_slice())
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        .body
-        .ok_or_else(|| invalid("missing message body"))?;
+    let packet = Packet::decode(payload.as_slice())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let body = packet.body.ok_or_else(|| invalid("missing message body"))?;
     if let Body::Disconnect(message) = body {
         Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             format!("server disconnected: {}", message.reason),
         ))
     } else {
-        Ok(body)
+        Ok((packet.membership, body))
     }
 }
 
@@ -568,6 +656,7 @@ mod tests {
         for tick in 1..=2 {
             enqueue_zone(
                 &sender,
+                0,
                 protocol::ZoneEvent {
                     sequence: tick,
                     ..Default::default()
@@ -587,6 +676,7 @@ mod tests {
         }
         let error = enqueue_zone(
             &sender,
+            0,
             protocol::ZoneEvent {
                 sequence: 3,
                 ..Default::default()
@@ -597,7 +687,7 @@ mod tests {
         assert_eq!(assembler.latest.unwrap().tick, 2);
         for sequence in 1..=2 {
             assert!(
-                matches!(receiver.try_recv().unwrap(), NetworkEvent::Zone(event) if event.sequence == sequence)
+                matches!(receiver.try_recv().unwrap(), NetworkEvent::Zone(0, event) if event.sequence == sequence)
             );
         }
     }
@@ -643,7 +733,11 @@ mod tests {
     }
 
     async fn write_body(peer: &mut TcpStream, body: Body) {
-        let payload = Packet { body: Some(body) }.encode_to_vec();
+        let payload = Packet {
+            body: Some(body),
+            membership: 0,
+        }
+        .encode_to_vec();
         peer.write_u32(payload.len() as u32).await.unwrap();
         peer.write_all(&payload).await.unwrap();
     }
@@ -689,6 +783,10 @@ mod tests {
                     events,
                     watch::channel(None).1,
                     watch::channel(None).0,
+                    LobbyChannels {
+                        commands: async_mpsc::channel(1).1,
+                        view: watch::channel(None).0
+                    },
                     HEARTBEAT_INTERVAL,
                     Duration::from_millis(50)
                 ),
@@ -740,9 +838,9 @@ mod tests {
             loop {
                 client.snapshots.changed().await.unwrap();
                 if let Some(snapshot) = client.snapshots.borrow_and_update().as_ref()
-                    && predicate(snapshot)
+                    && predicate(&snapshot.state)
                 {
-                    return snapshot.clone();
+                    return snapshot.state.clone();
                 }
             }
         })
@@ -756,15 +854,75 @@ mod tests {
         predicate: impl Fn(&WorldSnapshot) -> bool,
     ) -> WorldSnapshot {
         let input = client.input.clone();
+        let membership = client.lobby.borrow().as_ref().unwrap().membership;
         tokio::select! {
             snapshot = wait_for_snapshot(client, predicate) => snapshot,
             _ = async {
                 loop {
-                    input.send_replace(Some((command, Instant::now())));
+                    input.send_replace(Some((membership, command, Instant::now())));
                     time::sleep(INPUT_INTERVAL).await;
                 }
             } => unreachable!(),
         }
+    }
+
+    async fn wait_for_lobby(
+        client: &NetworkClient,
+        predicate: impl Fn(&LobbyView) -> bool,
+    ) -> LobbyView {
+        let mut view = client.lobby.clone();
+        let state = time::timeout(
+            HANDSHAKE_TIMEOUT,
+            view.wait_for(|state| state.as_ref().is_some_and(&predicate)),
+        )
+        .await
+        .expect("expected lobby state")
+        .unwrap()
+        .clone();
+        state.unwrap()
+    }
+
+    async fn send_lobby(
+        client: &NetworkClient,
+        action: protocol::lobby_command::Action,
+        room_id: u64,
+    ) {
+        let view = wait_for_lobby(client, |_| true).await;
+        assert!(client.lobby_command(
+            view.membership,
+            protocol::LobbyCommand {
+                action: action as i32,
+                room_id,
+                character: 1,
+                ready: true,
+            }
+        ));
+    }
+
+    async fn create_room(host: &NetworkClient) -> u64 {
+        send_lobby(host, protocol::lobby_command::Action::Create, 0).await;
+        wait_for_lobby(host, |view| view.state.room_id != 0)
+            .await
+            .state
+            .room_id
+    }
+
+    async fn start_room(host: &NetworkClient, guest: Option<&NetworkClient>) {
+        use protocol::lobby_command::Action;
+        for player in std::iter::once(host).chain(guest) {
+            send_lobby(player, Action::Ready, 0).await;
+        }
+        wait_for_lobby(host, |view| {
+            view.state.members.iter().all(|member| member.ready)
+        })
+        .await;
+        send_lobby(host, Action::Start, 0).await;
+        wait_for_lobby(host, |view| view.state.playing).await;
+    }
+
+    async fn join_room(client: &NetworkClient, room: u64) -> LobbyView {
+        send_lobby(client, protocol::lobby_command::Action::Join, room).await;
+        wait_for_lobby(client, |view| view.state.room_id == room).await
     }
 
     fn connected_id(client: &NetworkClient) -> u64 {
@@ -852,6 +1010,9 @@ mod tests {
         let (mut direct, direct_worker) = NetworkClient::start(address).unwrap();
         let (mut delayed, delayed_worker) = NetworkClient::start(proxy_address).unwrap();
         let first = connected_id(&direct);
+        let room = create_room(&direct).await;
+        join_room(&delayed, room).await;
+        start_room(&direct, Some(&delayed)).await;
         let initial =
             wait_for_snapshot(&mut delayed, |snapshot| snapshot.prediction.is_some()).await;
         let second = delayed
@@ -943,6 +1104,8 @@ mod tests {
                 _ => panic!("missing expected {expected} event"),
             }
         }
+        let room = create_room(&client).await;
+        start_room(&client, None).await;
         let initial =
             wait_for_snapshot(&mut client, |snapshot| position(snapshot, first).is_some()).await;
         let geometry = SceneGeometry::from_scene(initial.scene.as_ref().unwrap()).unwrap();
@@ -965,12 +1128,43 @@ mod tests {
         let (mut second_client, second_worker) = NetworkClient::start(address).unwrap();
         let second = connected_id(&second_client);
         assert_ne!(first, second);
+        assert!(join_room(&second_client, room).await.state.playing);
         let joined = wait_for_snapshot(&mut second_client, |snapshot| {
             position(snapshot, first).is_some() && position(snapshot, second).is_some()
         })
         .await;
         assert!(joined.tick > landed.tick);
         assert_eq!(joined.scene, initial.scene);
+
+        let (mut other_host, other_host_worker) = NetworkClient::start(address).unwrap();
+        let other_host_id = connected_id(&other_host);
+        let other_room = create_room(&other_host).await;
+        assert_ne!(other_room, room);
+        let (mut other_guest, other_guest_worker) = NetworkClient::start(address).unwrap();
+        let other_guest_id = connected_id(&other_guest);
+        join_room(&other_guest, other_room).await;
+        send_lobby(&other_guest, protocol::lobby_command::Action::Select, 0).await;
+        wait_for_lobby(&other_guest, |view| view.state.character == 1).await;
+        start_room(&other_host, Some(&other_guest)).await;
+        let other_lobby_epoch = wait_for_lobby(&other_guest, |view| view.state.playing)
+            .await
+            .membership;
+        let other_before = wait_for_snapshot(&mut other_host, |snapshot| {
+            position(snapshot, other_host_id).is_some_and(|(_, y)| (y - floor).abs() < 1e-5)
+                && position(snapshot, other_guest_id).is_some()
+        })
+        .await;
+        assert!(position(&other_before, first).is_none());
+        assert!(position(&other_before, second).is_none());
+        assert_eq!(
+            other_before
+                .players
+                .iter()
+                .find(|p| p.id == other_guest_id)
+                .unwrap()
+                .character,
+            1
+        );
 
         let standing_y = position(&landed, first).unwrap().1;
         let lowered_y = standing_y - geometry.player_half_extent + geometry.crouched_half_height;
@@ -1031,7 +1225,10 @@ mod tests {
         })
         .await;
 
-        client.set_input(InputCommand::default());
+        client.set_input(
+            client.lobby.borrow().as_ref().unwrap().membership,
+            InputCommand::default(),
+        );
         let stopped =
             wait_for_snapshot(&mut client, |snapshot| snapshot.tick >= moved.tick + 5).await;
         let position_at_stop = position(&stopped, first);
@@ -1105,14 +1302,34 @@ mod tests {
                 assert!(position(&other, player).is_some());
             }
             if visit == 0 {
-                let (mut late, late_worker) = NetworkClient::start(address).unwrap();
-                let third = connected_id(&late);
-                let joined = wait_for_snapshot(&mut late, |s| position(s, third).is_some()).await;
+                let independent = wait_for_snapshot(&mut other_host, |snapshot| {
+                    snapshot.tick > other_before.tick
+                })
+                .await;
+                assert_eq!(independent.transition, other_before.transition);
+                assert_eq!(
+                    position(&independent, other_host_id),
+                    position(&other_before, other_host_id)
+                );
+                assert!(position(&independent, first).is_none());
+                assert!(position(&independent, second).is_none());
+                assert!(!other_host.events.try_iter().any(|event| matches!(
+                    event, NetworkEvent::Zone(_, event) if event.player_id == first || event.player_id == second
+                )));
+
+                send_lobby(&other_guest, protocol::lobby_command::Action::Leave, 0).await;
+                wait_for_lobby(&other_guest, |view| view.state.room_id == 0).await;
+                let rejoined = join_room(&other_guest, room).await;
+                assert!(rejoined.state.playing && rejoined.membership > other_lobby_epoch);
+                let joined =
+                    wait_for_snapshot(&mut other_guest, |s| position(s, other_guest_id).is_some())
+                        .await;
                 assert_eq!(joined.transition, current.transition);
                 assert_eq!(joined.scene, current.scene);
                 assert_eq!(joined.players.len(), 3);
-                drop(late);
-                late_worker.join().unwrap();
+                assert!(position(&joined, other_host_id).is_none());
+                send_lobby(&other_guest, protocol::lobby_command::Action::Leave, 0).await;
+                wait_for_lobby(&other_guest, |view| view.state.room_id == 0).await;
             }
         }
         assert_eq!(current.scene, initial.scene);
@@ -1123,6 +1340,10 @@ mod tests {
             position(snapshot, first).is_some() && position(snapshot, second).is_none()
         })
         .await;
+        drop(other_host);
+        drop(other_guest);
+        other_host_worker.join().unwrap();
+        other_guest_worker.join().unwrap();
         server.0.kill().unwrap();
         let error = time::timeout(HANDSHAKE_TIMEOUT, &mut client.result)
             .await

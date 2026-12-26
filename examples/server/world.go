@@ -28,6 +28,7 @@ type player struct {
 	acknowledgedInput     uint64
 	lastInput             time.Time
 	slot                  int
+	character             uint32
 	snapshots             chan *protocol.Packet
 }
 
@@ -43,8 +44,15 @@ type world struct {
 }
 
 func (w *world) join() (uint64, <-chan *protocol.Packet, uint64) {
+	return w.joinPlayer(0, 0)
+}
+
+func (w *world) joinPlayer(id uint64, character uint32) (uint64, <-chan *protocol.Packet, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if id != 0 && w.players[id] != nil {
+		return 0, nil, 0
+	}
 	var occupied [maxPlayers]bool
 	for _, p := range w.players {
 		occupied[p.slot] = true
@@ -54,7 +62,7 @@ func (w *world) join() (uint64, <-chan *protocol.Packet, uint64) {
 			continue
 		}
 		x, y := w.currentLevel().spawn(slot)
-		p := &player{x: x, y: y, slot: slot, snapshots: make(chan *protocol.Packet, 1)}
+		p := &player{x: x, y: y, slot: slot, character: character, snapshots: make(chan *protocol.Packet, 1)}
 		blocked := false
 		for _, other := range w.players {
 			if p.bounds().overlaps(other.bounds()) {
@@ -65,9 +73,12 @@ func (w *world) join() (uint64, <-chan *protocol.Packet, uint64) {
 		if blocked {
 			continue
 		}
-		w.nextID++
-		w.players[w.nextID] = p
-		return w.nextID, p.snapshots, w.zoneSequence
+		if id == 0 {
+			w.nextID++
+			id = w.nextID
+		}
+		w.players[id] = p
+		return id, p.snapshots, w.zoneSequence
 	}
 	return 0, nil, 0
 }
@@ -127,7 +138,7 @@ func (w *world) switchLevel(next level, ids []uint64) bool {
 	for _, id := range ids {
 		p := w.players[id]
 		x, y := next.spawn(p.slot)
-		*p = player{x: x, y: y, slot: p.slot, snapshots: p.snapshots}
+		*p = player{x: x, y: y, slot: p.slot, character: p.character, snapshots: p.snapshots}
 	}
 	return true
 }
@@ -192,7 +203,7 @@ func (w *world) advance(now time.Time) {
 	for _, id := range ids {
 		p := w.players[id]
 		states = append(states, &protocol.PlayerState{
-			Id: id, X: float32(p.x), Y: float32(p.y), Motion: p.motion(), Crouched: p.crouched,
+			Id: id, X: float32(p.x), Y: float32(p.y), Motion: p.motion(), Crouched: p.crouched, Character: p.character,
 		})
 	}
 	geometry := scene.geometry(uint32(w.transition%uint64(len(levels))) + 1)

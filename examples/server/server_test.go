@@ -33,11 +33,13 @@ func TestReadPacketRejectsInvalidLengths(t *testing.T) {
 }
 
 func TestLateJoinStartsAfterExistingZoneEvents(t *testing.T) {
-	w := world{players: make(map[uint64]*player)}
+	w := &world{players: make(map[uint64]*player)}
+	lobby := newLobby()
+	lobby.rooms[1] = &room{id: 1, world: w}
 	w.recordZone(99, true)
 	client, server := net.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- handleClient(server, &w) }()
+	go func() { done <- handleClient(server, lobby) }()
 	t.Cleanup(func() {
 		client.Close()
 		server.Close()
@@ -54,6 +56,17 @@ func TestLateJoinStartsAfterExistingZoneEvents(t *testing.T) {
 	welcome, err := readPacket(client)
 	if err != nil || welcome.GetWelcome().GetPlayerId() == 0 {
 		t.Fatalf("welcome: %v, %v", welcome, err)
+	}
+	if packet, err := readPacket(client); err != nil || packet.GetLobbyState() == nil {
+		t.Fatalf("initial lobby: %v, %v", packet, err)
+	}
+	if err := writePacket(client, &protocol.Packet{Body: &protocol.Packet_LobbyCommand{
+		LobbyCommand: &protocol.LobbyCommand{Action: protocol.LobbyCommand_JOIN, RoomId: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if packet, err := readPacket(client); err != nil || !packet.GetLobbyState().GetPlaying() {
+		t.Fatalf("playing lobby: %v, %v", packet, err)
 	}
 	w.mu.Lock()
 	w.recordZone(99, false)

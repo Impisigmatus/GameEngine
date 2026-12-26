@@ -12,8 +12,12 @@ use game_engine::{
 
 use crate::{
     audio_demo::AudioDemo,
+    lobby_ui::LobbyUi,
     multiplayer::Multiplayer,
-    network::{NetworkClient, NetworkEvent, TILE_COUNT},
+    network::{
+        NetworkClient, NetworkEvent, TILE_COUNT,
+        protocol::{LobbyCommand, lobby_command::Action},
+    },
     scene_demo::{LEVELS, LocalScene},
     ui_demo::DemoUi,
 };
@@ -186,6 +190,7 @@ pub(crate) struct ExampleGame {
     local_mode: bool,
     network: Option<NetworkClient>,
     multiplayer: Multiplayer,
+    lobby_ui: LobbyUi,
     resources: Option<Resources>,
     graphics: Option<Renderer>,
     audio_enabled: bool,
@@ -222,6 +227,20 @@ impl ExampleGame {
         let Some(client) = &mut self.network else {
             return;
         };
+        if client.lobby.has_changed().unwrap_or(false)
+            && let Some(view) = client.lobby.borrow_and_update().clone()
+        {
+            if view.membership != self.lobby_ui.membership()
+                || view.state.playing != self.lobby_ui.playing()
+            {
+                self.multiplayer.clear(&mut self.world);
+                self.camera.reset();
+                self.camera_target = None;
+                self.ui = DemoUi::default();
+            }
+            self.lobby_ui.refresh(view);
+        }
+        let membership = self.lobby_ui.membership();
         for event in client.events.try_iter() {
             match event {
                 NetworkEvent::Connected(id) => {
@@ -230,23 +249,29 @@ impl ExampleGame {
                 }
                 NetworkEvent::EchoReceived => println!("Server echo received."),
                 NetworkEvent::RoundTrip(rtt) => println!("Network RTT: {rtt:?}"),
-                NetworkEvent::Zone(event) => println!(
+                NetworkEvent::LobbyError(epoch, reason) if epoch == membership => {
+                    self.lobby_ui.error(reason)
+                }
+                NetworkEvent::Zone(epoch, event) if epoch == membership => println!(
                     "Player {} {} zone {} (transition {})",
                     event.player_id,
                     if event.entered { "entered" } else { "left" },
                     event.zone_id,
                     event.transition,
                 ),
+                NetworkEvent::LobbyError(..) | NetworkEvent::Zone(..) => {}
             }
         }
         let now = Instant::now();
         self.multiplayer.interpolate(now, elapsed, &mut self.world);
         if client.snapshots.has_changed().unwrap_or(false)
             && let Some(texture) = self.resources.as_ref().and_then(Resources::texture)
+            && self.lobby_ui.playing()
             && let Some(snapshot) = client.snapshots.borrow_and_update().clone()
+            && snapshot.membership == membership
         {
             self.multiplayer
-                .apply(snapshot, now, &mut self.world, texture);
+                .apply(snapshot.state, now, &mut self.world, texture);
         }
         match client.result.try_recv() {
             Ok(Err(error)) => eprintln!("Network disconnected: {error}"),
@@ -258,6 +283,8 @@ impl ExampleGame {
         }
         self.network = None;
         self.multiplayer.clear(&mut self.world);
+        self.multiplayer.own_id = None;
+        self.lobby_ui.disconnected();
     }
 }
 
@@ -425,7 +452,7 @@ impl Game for ExampleGame {
                 self.multiplayer
                     .sample_input(i32::from(horizontal), jump, crouch, timestep, false)
             {
-                client.set_input(command);
+                client.set_input(self.lobby_ui.membership(), command);
             }
             return;
         }
@@ -481,8 +508,45 @@ impl Game for ExampleGame {
             .advance_animations(ctx.delta_time(), &mut self.world);
         self.poll_network(ctx.frame_time());
         let input = ctx.input();
+        if let Some(audio) = &mut self.audio {
+            if input.button(InputButton::Key(KeyCode::KeyM)).pressed {
+                audio.toggle_mute();
+            }
+            if input.button(InputButton::Key(KeyCode::Equal)).pressed {
+                audio.change_volume(true);
+            }
+            if input.button(InputButton::Key(KeyCode::Minus)).pressed {
+                audio.change_volume(false);
+            }
+            audio.update();
+        }
+        if !self.local_mode && !self.lobby_ui.playing() {
+            let (command, quit) = self.lobby_ui.update(input, self.multiplayer.own_id);
+            if let Some(command) = command
+                && let Some(client) = &self.network
+                && !client.lobby_command(self.lobby_ui.membership(), command)
+            {
+                self.lobby_ui.error("COULD NOT SEND COMMAND");
+            }
+            if quit {
+                ctx.request_exit();
+            }
+            return;
+        }
         let was_open = self.ui.menu_open;
-        let menu = self.ui.update(input);
+        let menu = self.ui.update(input, !self.local_mode);
+        if menu.leave_room
+            && let Some(client) = &self.network
+            && !client.lobby_command(
+                self.lobby_ui.membership(),
+                LobbyCommand {
+                    action: Action::Leave as i32,
+                    ..LobbyCommand::default()
+                },
+            )
+        {
+            eprintln!("Could not send leave command.");
+        }
         if !was_open
             && menu.blocks_gameplay
             && let Some(client) = &self.network
@@ -490,7 +554,7 @@ impl Game for ExampleGame {
                 self.multiplayer
                     .sample_input(0, false, false, Duration::ZERO, true)
         {
-            client.set_input(command);
+            client.set_input(self.lobby_ui.membership(), command);
         }
         if menu.quit {
             ctx.request_exit();
@@ -560,19 +624,6 @@ impl Game for ExampleGame {
             println!("Cursor: ({:.2}, {:.2}) world units", world.x, world.y);
         }
 
-        if let Some(audio) = &mut self.audio {
-            if input.button(InputButton::Key(KeyCode::KeyM)).pressed {
-                audio.toggle_mute();
-            }
-            if input.button(InputButton::Key(KeyCode::Equal)).pressed {
-                audio.change_volume(true);
-            }
-            if input.button(InputButton::Key(KeyCode::Minus)).pressed {
-                audio.change_volume(false);
-            }
-            audio.update();
-        }
-
         let focused = input.is_focused();
         if self.last_focus.replace(focused) != Some(focused) {
             println!("Window focused: {focused}");
@@ -635,7 +686,16 @@ impl Game for ExampleGame {
             "{mode}   FPS: {:.0}\n{status}   ESC: MENU   C/V: ZOOM\n{controls}",
             ctx.fps()
         );
-        let ui = self.ui.frame(ctx.input(), &caption);
+        let lobby_screen = (!self.local_mode && !self.lobby_ui.playing())
+            .then(|| self.lobby_ui.screen(self.multiplayer.own_id));
+        let (ui, ui_response) = if let Some(screen) = &lobby_screen {
+            (screen.frame(ctx.input()), self.lobby_ui.response)
+        } else {
+            (
+                self.ui.frame(ctx.input(), &caption, !self.local_mode),
+                self.ui.response(),
+            )
+        };
         let tilemap = self
             .multiplayer
             .geometry
@@ -656,7 +716,7 @@ impl Game for ExampleGame {
             self.camera.projection(),
             &lines,
             &ui,
-            self.ui.response(),
+            ui_response,
         ) {
             Ok(FrameStatus::Presented) => {}
             Ok(FrameStatus::Skipped) => return,

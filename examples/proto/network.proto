@@ -17,8 +17,52 @@ message Packet {
     WorldSnapshot world_snapshot = 9;
     ZoneEvent zone_event = 10;
     Resync resync = 11;
+    LobbyCommand lobby_command = 12;
+    LobbyState lobby_state = 13;
+    LobbyError lobby_error = 14;
   }
+  // Identifies this connection's membership in a room.
+  uint64 membership = 15;
 }
+
+message LobbyCommand {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    CREATE = 1;
+    JOIN = 2;
+    LEAVE = 3;
+    SELECT = 4;
+    READY = 5;
+    START = 6;
+  }
+  Action action = 1;
+  uint64 room_id = 2;
+  uint32 character = 3;
+  bool ready = 4;
+}
+
+message LobbyMember {
+  uint64 player_id = 1;
+  uint32 character = 2;
+  bool ready = 3;
+}
+
+message RoomInfo {
+  uint64 id = 1;
+  uint32 player_count = 2;
+  bool playing = 3;
+}
+
+message LobbyState {
+  repeated RoomInfo rooms = 1;
+  uint64 room_id = 2;
+  uint64 host_id = 3;
+  bool playing = 4;
+  repeated LobbyMember members = 5;
+  uint32 character = 6;
+}
+
+message LobbyError { string reason = 1; }
 
 message Hello { uint32 protocol_version = 1; }
 message Welcome {
@@ -64,6 +108,7 @@ message PlayerState {
   float y = 3;
   PlayerMotion motion = 4;
   bool crouched = 5;
+  uint32 character = 6;
 }
 
 message PredictionState {

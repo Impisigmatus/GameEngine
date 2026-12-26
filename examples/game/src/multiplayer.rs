@@ -23,6 +23,7 @@ struct Player {
     from: Vec2,
     target: Vec2,
     motion: PlayerMotion,
+    character: u32,
 }
 
 struct MovingPlatform {
@@ -227,13 +228,14 @@ impl Multiplayer {
                     )
                     .expect("new entity is alive");
                 world
-                    .insert(entity, Animator::new(clip(motion)))
+                    .insert(entity, Animator::new(clip(motion, state.character)))
                     .expect("new entity is alive");
                 Player {
                     entity,
                     from: target,
                     target,
                     motion,
+                    character: state.character,
                 }
             });
             player.from = world
@@ -248,7 +250,7 @@ impl Multiplayer {
             sprite.size = size;
             player.target = target;
             if self.own_id != Some(state.id) || self.prediction.position().is_none() {
-                set_motion(player, world, motion);
+                set_motion(player, world, motion, state.character);
             }
         }
     }
@@ -295,7 +297,7 @@ impl Multiplayer {
                     .expect("player has a sprite")
                     .size
                     .y = half_height * 2.0;
-                set_motion(player, world, motion);
+                set_motion(player, world, motion, player.character);
                 position
             } else {
                 player.from.lerp(player.target, blend)
@@ -311,25 +313,25 @@ impl Multiplayer {
         for (_, player) in self.players.drain() {
             world.despawn(player.entity);
         }
-        self.platforms.clear();
-        self.prediction = Prediction::default();
-        self.zone_status = None;
-        self.last_snapshot = None;
-        self.geometry = None;
+        *self = Self {
+            own_id: self.own_id,
+            ..Self::default()
+        };
     }
 }
 
-fn set_motion(player: &mut Player, world: &mut World, motion: PlayerMotion) {
-    if player.motion != motion {
+fn set_motion(player: &mut Player, world: &mut World, motion: PlayerMotion, character: u32) {
+    if player.motion != motion || player.character != character {
         player.motion = motion;
+        player.character = character;
         *world
             .get_mut::<Animator>(player.entity)
-            .expect("player has an animation") = Animator::new(clip(motion));
+            .expect("player has an animation") = Animator::new(clip(motion, character));
     }
 }
 
-fn clip(motion: PlayerMotion) -> AnimationClip {
-    static CLIPS: OnceLock<[AnimationClip; 4]> = OnceLock::new();
+fn clip(motion: PlayerMotion, character: u32) -> AnimationClip {
+    static CLIPS: OnceLock<[AnimationClip; 8]> = OnceLock::new();
     let clips = CLIPS.get_or_init(|| {
         let settings = [
             (AnimationPlayback::Loop, [450, 450]),
@@ -344,7 +346,8 @@ fn clip(motion: PlayerMotion) -> AnimationClip {
             [(4, 4, 24, 27), (4, 3, 24, 27)],
             [(3, 4, 26, 26), (3, 3, 26, 26)],
         ];
-        std::array::from_fn(|row| {
+        std::array::from_fn(|index| {
+            let row = index % 4;
             let (playback, durations) = settings[row];
             AnimationClip::new(
                 playback,
@@ -353,7 +356,7 @@ fn clip(motion: PlayerMotion) -> AnimationClip {
                     (
                         SpriteFrame {
                             x: 32 * column as u32 + x,
-                            y: 32 * row as u32 + y,
+                            y: 32 * index as u32 + y,
                             width,
                             height,
                         },
@@ -364,12 +367,13 @@ fn clip(motion: PlayerMotion) -> AnimationClip {
             .expect("built-in clips have valid frame durations")
         })
     });
-    clips[match motion {
-        PlayerMotion::Unspecified | PlayerMotion::Idle => 0,
-        PlayerMotion::Walk => 1,
-        PlayerMotion::Jump => 2,
-        PlayerMotion::Fall => 3,
-    }]
+    clips[usize::from(character == 1) * 4
+        + match motion {
+            PlayerMotion::Unspecified | PlayerMotion::Idle => 0,
+            PlayerMotion::Walk => 1,
+            PlayerMotion::Jump => 2,
+            PlayerMotion::Fall => 3,
+        }]
     .clone()
 }
 
@@ -414,6 +418,7 @@ mod tests {
                 y: 0.0,
                 motion: motion.into(),
                 crouched: false,
+                character: 0,
             }],
             ..Default::default()
         };

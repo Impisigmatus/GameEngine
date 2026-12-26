@@ -1,5 +1,6 @@
 mod audio_demo;
 mod example_game;
+mod lobby_ui;
 mod multiplayer;
 mod network;
 mod prediction;

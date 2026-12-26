@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	protocolVersion  = 8
+	protocolVersion  = 9
 	maxMessageSize   = 64 * 1024
 	handshakeTimeout = 5 * time.Second
 	idleTimeout      = 8 * time.Second
@@ -27,7 +27,7 @@ func serve(ctx context.Context, listener net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stopListener := context.AfterFunc(ctx, func() { listener.Close() })
 	var clients sync.WaitGroup
-	world := &world{players: make(map[uint64]*player)}
+	lobby := newLobby()
 	clients.Go(func() {
 		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()
@@ -36,7 +36,7 @@ func serve(ctx context.Context, listener net.Listener) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				world.advance(time.Now())
+				lobby.tick(time.Now())
 			}
 		}
 	})
@@ -59,14 +59,14 @@ func serve(ctx context.Context, listener net.Listener) error {
 			stopConnection := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stopConnection()
 			defer conn.Close()
-			if err := handleClient(conn, world); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
+			if err := handleClient(conn, lobby); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
 				log.Printf("Client %s disconnected: %v", conn.RemoteAddr(), err)
 			}
 		})
 	}
 }
 
-func handleClient(conn net.Conn, world *world) error {
+func handleClient(conn net.Conn, lobby *lobby) error {
 	if err := conn.SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		return err
 	}
@@ -77,24 +77,26 @@ func handleClient(conn net.Conn, world *world) error {
 	if packet.GetHello().GetProtocolVersion() != protocolVersion {
 		return writePacket(conn, disconnectPacket(fmt.Sprintf("expected Hello with protocol version %d", protocolVersion)))
 	}
-	id, snapshots, zoneSequence := world.join()
-	if id == 0 {
+	client := lobby.connect()
+	if client == nil {
 		return writePacket(conn, disconnectPacket("server is full"))
 	}
-	defer world.leave(id)
+	defer lobby.disconnect(client)
 	if err := writePacket(conn, &protocol.Packet{Body: &protocol.Packet_Welcome{
-		Welcome: &protocol.Welcome{ProtocolVersion: protocolVersion, PlayerId: id},
+		Welcome: &protocol.Welcome{ProtocolVersion: protocolVersion, PlayerId: client.id},
 	}}); err != nil {
 		return err
 	}
 
 	responses := make(chan *protocol.Packet, 16)
 	writerDone := make(chan struct{})
-	resync := make(chan struct{}, 1)
+	resync := make(chan uint64, 1)
 	go func() {
 		defer close(writerDone)
 		defer conn.Close()
-		stream := snapshotStream{zoneSequence: zoneSequence}
+		var stream snapshotStream
+		var membership uint64
+		var snapshots <-chan *protocol.Packet
 		forceFull := false
 		for {
 			select {
@@ -102,8 +104,23 @@ func handleClient(conn net.Conn, world *world) error {
 				if !open || writePacket(conn, response) != nil {
 					return
 				}
-			case <-resync:
-				forceFull = true
+			case <-client.overflow:
+				_ = writePacket(conn, disconnectPacket("lobby update queue is full"))
+				return
+			case update := <-client.output:
+				if writePacket(conn, update.packet) != nil {
+					return
+				}
+				if membership != update.packet.GetMembership() || snapshots != update.subscription.snapshots {
+					membership = update.packet.GetMembership()
+					snapshots = update.subscription.snapshots
+					stream = snapshotStream{zoneSequence: update.subscription.zoneSequence}
+					forceFull = false
+				}
+			case request := <-resync:
+				if membership == request {
+					forceFull = true
+				}
 			case snapshot := <-snapshots:
 				state := snapshot.GetWorldSnapshot()
 				for _, event := range state.GetZoneEvents() {
@@ -114,14 +131,14 @@ func handleClient(conn net.Conn, world *world) error {
 						_ = writePacket(conn, disconnectPacket("zone event history overflow"))
 						return
 					}
-					packet := &protocol.Packet{Body: &protocol.Packet_ZoneEvent{ZoneEvent: event}}
+					packet := &protocol.Packet{Membership: membership, Body: &protocol.Packet_ZoneEvent{ZoneEvent: event}}
 					if writePacket(conn, packet) != nil {
 						return
 					}
 					stream.zoneSequence = event.GetSequence()
 				}
-				next, encoded := stream.encode(id, state, forceFull)
-				packet := &protocol.Packet{Body: &protocol.Packet_WorldSnapshot{WorldSnapshot: encoded}}
+				next, encoded := stream.encode(client.id, state, forceFull)
+				packet := &protocol.Packet{Membership: membership, Body: &protocol.Packet_WorldSnapshot{WorldSnapshot: encoded}}
 				if writePacket(conn, packet) != nil {
 					return
 				}
@@ -158,16 +175,24 @@ func handleClient(conn net.Conn, world *world) error {
 				EchoResponse: &protocol.EchoResponse{Payload: body.EchoRequest.GetPayload()},
 			}}
 		case *protocol.Packet_InputCommand:
-			if !world.input(id, body.InputCommand, time.Now()) {
+			if !lobby.acceptInput(client, packet.GetMembership(), body.InputCommand) {
 				return errors.New("invalid input direction")
 			}
 			continue
 		case *protocol.Packet_Resync:
 			select {
-			case resync <- struct{}{}:
+			case resync <- packet.GetMembership():
 			default:
 			}
 			continue
+		case *protocol.Packet_LobbyCommand:
+			err := lobby.command(client, packet.GetMembership(), body.LobbyCommand)
+			if err == nil {
+				continue
+			}
+			response = &protocol.Packet{Membership: packet.GetMembership(), Body: &protocol.Packet_LobbyError{
+				LobbyError: &protocol.LobbyError{Reason: err.Error()},
+			}}
 		case *protocol.Packet_Disconnect:
 			return nil
 		default:

@@ -40,7 +40,10 @@ impl Prediction {
         if let Some(state) = &mut self.state
             && self.pending.len() < MAX_PENDING
         {
+            let previous = position(state);
             step(state, &command, scene);
+            // Keep the displayed position continuous across prediction ticks.
+            self.correction += previous - position(state);
             self.pending.push_back(command);
         }
     }

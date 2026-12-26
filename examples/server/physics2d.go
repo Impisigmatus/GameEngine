@@ -29,8 +29,8 @@ type level struct {
 }
 
 var levels = [...]level{
-	newLevel(tileRect{38, 24, 53, 26}, 0.36, 1.05, -1),
-	newLevel(tileRect{11, 21, 26, 23}, -0.98, -0.36, 1),
+	newLevel(tileRect{38, 24, 53, 28}, 0.36, 1.05, -1),
+	newLevel(tileRect{11, 21, 26, 28}, -0.98, -0.36, 1),
 }
 
 func newLevel(platform tileRect, exitLeft, exitRight, spawnSide float64) level {

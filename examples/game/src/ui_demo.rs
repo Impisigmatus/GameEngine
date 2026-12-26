@@ -5,6 +5,7 @@ use game_engine::{
 
 const RESUME: UiId = UiId(1);
 const QUIT: UiId = UiId(2);
+const LEAVE_ROOM: UiId = UiId(3);
 const PANEL_COLOR: [f32; 4] = [0.018, 0.035, 0.065, 0.93];
 
 #[derive(Default)]
@@ -18,19 +19,21 @@ pub(crate) struct DemoUi {
 pub(crate) struct MenuUpdate {
     pub(crate) blocks_gameplay: bool,
     pub(crate) quit: bool,
+    pub(crate) leave_room: bool,
 }
 
 impl DemoUi {
-    pub(crate) fn update(&mut self, input: &InputState) -> MenuUpdate {
+    pub(crate) fn update(&mut self, input: &InputState, online: bool) -> MenuUpdate {
         let was_open = self.menu_open;
         if input.button(InputButton::Key(KeyCode::Escape)).pressed {
             self.menu_open = !self.menu_open;
             self.state.cancel();
         }
         let mut quit = false;
+        let mut leave_room = false;
         self.response = UiResponse::default();
         if self.menu_open {
-            let frame = menu(viewport(input));
+            let frame = menu(viewport(input), online);
             self.response = self.state.update(input, &frame);
             match self.response.event {
                 Some(UiEvent::Clicked(RESUME)) => {
@@ -38,16 +41,22 @@ impl DemoUi {
                     self.state.cancel();
                 }
                 Some(UiEvent::Clicked(QUIT)) => quit = true,
+                Some(UiEvent::Clicked(LEAVE_ROOM)) => {
+                    self.menu_open = false;
+                    self.state.cancel();
+                    leave_room = true;
+                }
                 _ => {}
             }
         }
         MenuUpdate {
             blocks_gameplay: was_open || self.menu_open || self.response.captures_pointer,
             quit,
+            leave_room,
         }
     }
 
-    pub(crate) fn frame<'a>(&self, input: &InputState, hud: &'a str) -> UiFrame<'a> {
+    pub(crate) fn frame<'a>(&self, input: &InputState, hud: &'a str, online: bool) -> UiFrame<'a> {
         let viewport = viewport(input);
         let mut frame = UiFrame::default();
         let size = (viewport - Vec2::splat(16.0)).min(Vec2::new(440.0, 60.0));
@@ -73,7 +82,7 @@ impl DemoUi {
         }
 
         if self.menu_open {
-            frame.items.extend(menu(viewport).items);
+            frame.items.extend(menu(viewport, online).items);
         }
         frame
     }
@@ -96,7 +105,7 @@ fn label(text: &str, position: Vec2, scale: f32) -> TextRun<'_> {
     }
 }
 
-fn centered_label(text: &str, rect: UiRect, max_scale: f32) -> TextRun<'_> {
+pub(crate) fn centered_label(text: &str, rect: UiRect, max_scale: f32) -> TextRun<'_> {
     let dots = Vec2::new((text.len() * 6 - 1) as f32, 7.0);
     let scale = (rect.size / dots * 0.78).min_element().min(max_scale);
     label(
@@ -106,9 +115,10 @@ fn centered_label(text: &str, rect: UiRect, max_scale: f32) -> TextRun<'_> {
     )
 }
 
-fn menu(viewport: Vec2) -> UiFrame<'static> {
+fn menu(viewport: Vec2, online: bool) -> UiFrame<'static> {
     let mut frame = UiFrame::default();
-    let size = (viewport - Vec2::splat(16.0)).min(Vec2::new(280.0, 184.0));
+    let size =
+        (viewport - Vec2::splat(16.0)).min(Vec2::new(280.0, if online { 232.0 } else { 184.0 }));
     if !size.cmpgt(Vec2::ZERO).all() {
         return frame;
     }
@@ -117,7 +127,12 @@ fn menu(viewport: Vec2) -> UiFrame<'static> {
         size,
     };
     let padding = (size.min_element() / 8.0).min(16.0);
-    let column = UiColumn::new(rect, padding, (padding * 0.65).min(10.0), 3);
+    let column = UiColumn::new(
+        rect,
+        padding,
+        (padding * 0.65).min(10.0),
+        if online { 4 } else { 3 },
+    );
     frame.items.push(UiItem::Panel(UiPanel {
         rect: UiRect {
             position: Vec2::ZERO,
@@ -134,7 +149,17 @@ fn menu(viewport: Vec2) -> UiFrame<'static> {
             .items
             .push(UiItem::Text(centered_label("GAME MENU", title, 2.4)));
     }
-    for (row, id, text) in [(1, RESUME, "RESUME"), (2, QUIT, "QUIT")] {
+    let buttons: &[(UiId, &str)] = if online {
+        &[
+            (RESUME, "RESUME"),
+            (LEAVE_ROOM, "LEAVE ROOM"),
+            (QUIT, "QUIT"),
+        ]
+    } else {
+        &[(RESUME, "RESUME"), (QUIT, "QUIT")]
+    };
+    for (index, &(id, text)) in buttons.iter().enumerate() {
+        let row = index as u32 + 1;
         if let Some(rect) = column.row(row) {
             frame.items.push(UiItem::Button(UiButton {
                 id,
