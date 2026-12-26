@@ -15,6 +15,8 @@ message Packet {
     Disconnect disconnect = 7;
     InputCommand input_command = 8;
     WorldSnapshot world_snapshot = 9;
+    ZoneEvent zone_event = 10;
+    Resync resync = 11;
   }
 }
 
@@ -35,6 +37,7 @@ message Pong { uint64 nonce = 1; }
 message EchoRequest { bytes payload = 1; }
 message EchoResponse { bytes payload = 1; }
 message Disconnect { string reason = 1; }
+message Resync {}
 
 // The client repeats each jump sequence until its next press or scene change.
 message InputCommand {
@@ -43,6 +46,7 @@ message InputCommand {
   uint64 transition = 3;
   uint64 jump_sequence = 4;
   bool crouch = 5;
+  uint64 sequence = 6;
 }
 
 // Movement state is sampled on the same server tick as position.
@@ -60,6 +64,21 @@ message PlayerState {
   float y = 3;
   PlayerMotion motion = 4;
   bool crouched = 5;
+}
+
+message PredictionState {
+  double x = 1;
+  double y = 2;
+  double vx = 3;
+  double vy = 4;
+  bool grounded = 5;
+  bool crouched = 6;
+  bool on_slope = 7;
+  bool on_platform = 8;
+  uint64 acknowledged_input = 9;
+  uint64 acknowledged_jump = 10;
+  uint64 scene_tick = 11;
+  bool in_zone = 12;
 }
 
 message TileLayer {
@@ -111,6 +130,8 @@ message Scene {
   repeated Slope slopes = 6;
   repeated Zone zones = 7;
   float crouched_half_height = 8;
+  StaticCollider2d platform_origin = 9;
+  float platform_travel = 10;
 }
 
 message WorldSnapshot {
@@ -120,4 +141,8 @@ message WorldSnapshot {
   Scene scene = 4;
   repeated Platform platforms = 5;
   repeated ZoneEvent zone_events = 6;
+  uint64 baseline_tick = 7;
+  repeated uint64 removed_players = 8;
+  repeated uint32 removed_platforms = 9;
+  PredictionState prediction = 10;
 }

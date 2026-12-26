@@ -105,6 +105,8 @@ func (l level) geometry(id uint32) *protocol.Scene {
 	for _, box := range l.colliders {
 		scene.StaticColliders = append(scene.StaticColliders, box.bounds())
 	}
+	scene.PlatformOrigin = l.moving.bounds()
+	scene.PlatformTravel = float32(l.travel)
 	return scene
 }
 

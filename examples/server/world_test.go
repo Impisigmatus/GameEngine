@@ -10,7 +10,7 @@ import (
 
 func TestWorldAppliesHorizontalMovementAndExpiresInput(t *testing.T) {
 	w := world{players: make(map[uint64]*player)}
-	id, snapshots := w.join()
+	id, snapshots, _ := w.join()
 	now := time.Now()
 	start := *w.players[id]
 	if !w.input(id, &protocol.InputCommand{Horizontal: 1}, now) {
@@ -35,8 +35,8 @@ func TestWorldAppliesHorizontalMovementAndExpiresInput(t *testing.T) {
 
 func TestWorldJoinAndLeaveAppearInNextSnapshot(t *testing.T) {
 	w := world{players: make(map[uint64]*player)}
-	first, firstSnapshots := w.join()
-	second, secondSnapshots := w.join()
+	first, firstSnapshots, _ := w.join()
+	second, secondSnapshots, _ := w.join()
 	if first == 0 || second == 0 || first == second {
 		t.Fatalf("invalid player ids: %d, %d", first, second)
 	}
@@ -73,7 +73,7 @@ func TestPlayerStopsAtFloorWallAndThinPlatform(t *testing.T) {
 func TestAllSpawnSlotsClearScene(t *testing.T) {
 	w := world{players: make(map[uint64]*player)}
 	for range maxPlayers {
-		id, _ := w.join()
+		id, _, _ := w.join()
 		if id == 0 {
 			t.Fatal("expected an available slot")
 		}
@@ -89,7 +89,7 @@ func TestAllSpawnSlotsClearScene(t *testing.T) {
 
 func TestJumpSequenceAndCeiling(t *testing.T) {
 	w := world{players: make(map[uint64]*player)}
-	id, _ := w.join()
+	id, _, _ := w.join()
 	p := w.players[id]
 	now := time.Now()
 	for range 30 {
@@ -130,8 +130,8 @@ func TestJumpSequenceAndCeiling(t *testing.T) {
 
 func TestGroupTransitionAndStaleCommands(t *testing.T) {
 	w := world{players: make(map[uint64]*player)}
-	first, firstSnapshots := w.join()
-	second, secondSnapshots := w.join()
+	first, firstSnapshots, _ := w.join()
+	second, secondSnapshots, _ := w.join()
 	now := time.Now()
 	for visit := uint64(0); visit < 2; visit++ {
 		scene := w.currentLevel()
@@ -141,7 +141,9 @@ func TestGroupTransitionAndStaleCommands(t *testing.T) {
 		w.input(second, &protocol.InputCommand{Horizontal: 1, Transition: visit}, now)
 		w.advance(now)
 		snapshot := (<-firstSnapshots).GetWorldSnapshot()
-		if snapshot != (<-secondSnapshots).GetWorldSnapshot() || snapshot.Transition != visit+1 ||
+		other := (<-secondSnapshots).GetWorldSnapshot()
+		if snapshot.Tick != other.Tick || snapshot.Transition != other.Transition ||
+			snapshot.Scene.Id != other.Scene.Id || len(other.Players) != 2 || snapshot.Transition != visit+1 ||
 			snapshot.Scene.Id != uint32(2-visit) || len(snapshot.Players) != 2 {
 			t.Fatalf("inconsistent transition: %v", snapshot)
 		}
@@ -255,8 +257,8 @@ func TestPlatformCarriesAndJumpDetaches(t *testing.T) {
 
 func TestPlayersStopAtContactAndGroundFrictionSlowsMotion(t *testing.T) {
 	w := world{players: make(map[uint64]*player)}
-	first, _ := w.join()
-	second, _ := w.join()
+	first, _, _ := w.join()
+	second, _, _ := w.join()
 	p, q := w.players[first], w.players[second]
 	p.x, q.x = -0.4, -0.05
 	p.y, q.y = -0.75+playerHalfExtent, -0.75+playerHalfExtent
@@ -282,7 +284,7 @@ func TestPlayersStopAtContactAndGroundFrictionSlowsMotion(t *testing.T) {
 
 func TestZoneReportsOnlyEdges(t *testing.T) {
 	w := world{players: make(map[uint64]*player)}
-	id, snapshots := w.join()
+	id, snapshots, _ := w.join()
 	p := w.players[id]
 	scene := w.currentLevel()
 	// Place a rider at the end of the route, then jump back out of the zone.
@@ -308,8 +310,8 @@ func TestZoneReportsOnlyEdges(t *testing.T) {
 
 func TestZoneEdgesSurviveGroupTransition(t *testing.T) {
 	w := world{players: make(map[uint64]*player)}
-	rider, snapshots := w.join()
-	traveller, _ := w.join()
+	rider, snapshots, _ := w.join()
+	traveller, _, _ := w.join()
 	scene := w.currentLevel()
 	w.sceneTick = 38
 	platform := scene.platform(38)

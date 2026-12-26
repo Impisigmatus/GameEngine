@@ -2,6 +2,7 @@ mod audio_demo;
 mod example_game;
 mod multiplayer;
 mod network;
+mod prediction;
 mod scene_demo;
 mod ui_demo;
 

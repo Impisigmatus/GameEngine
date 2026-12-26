@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	protocolVersion  = 7
+	protocolVersion  = 8
 	maxMessageSize   = 64 * 1024
 	handshakeTimeout = 5 * time.Second
 	idleTimeout      = 8 * time.Second
@@ -77,7 +77,7 @@ func handleClient(conn net.Conn, world *world) error {
 	if packet.GetHello().GetProtocolVersion() != protocolVersion {
 		return writePacket(conn, disconnectPacket(fmt.Sprintf("expected Hello with protocol version %d", protocolVersion)))
 	}
-	id, snapshots := world.join()
+	id, snapshots, zoneSequence := world.join()
 	if id == 0 {
 		return writePacket(conn, disconnectPacket("server is full"))
 	}
@@ -90,19 +90,46 @@ func handleClient(conn net.Conn, world *world) error {
 
 	responses := make(chan *protocol.Packet, 16)
 	writerDone := make(chan struct{})
+	resync := make(chan struct{}, 1)
 	go func() {
 		defer close(writerDone)
 		defer conn.Close()
+		stream := snapshotStream{zoneSequence: zoneSequence}
+		forceFull := false
 		for {
 			select {
 			case response, open := <-responses:
 				if !open || writePacket(conn, response) != nil {
 					return
 				}
+			case <-resync:
+				forceFull = true
 			case snapshot := <-snapshots:
-				if writePacket(conn, snapshot) != nil {
+				state := snapshot.GetWorldSnapshot()
+				for _, event := range state.GetZoneEvents() {
+					if event.GetSequence() <= stream.zoneSequence {
+						continue
+					}
+					if event.GetSequence() != stream.zoneSequence+1 {
+						_ = writePacket(conn, disconnectPacket("zone event history overflow"))
+						return
+					}
+					packet := &protocol.Packet{Body: &protocol.Packet_ZoneEvent{ZoneEvent: event}}
+					if writePacket(conn, packet) != nil {
+						return
+					}
+					stream.zoneSequence = event.GetSequence()
+				}
+				next, encoded := stream.encode(id, state, forceFull)
+				packet := &protocol.Packet{Body: &protocol.Packet_WorldSnapshot{WorldSnapshot: encoded}}
+				if writePacket(conn, packet) != nil {
 					return
 				}
+				stream.baseline = next
+				if encoded.GetBaselineTick() == 0 {
+					stream.fullTick = encoded.GetTick()
+				}
+				forceFull = false
 			}
 		}
 	}()
@@ -133,6 +160,12 @@ func handleClient(conn net.Conn, world *world) error {
 		case *protocol.Packet_InputCommand:
 			if !world.input(id, body.InputCommand, time.Now()) {
 				return errors.New("invalid input direction")
+			}
+			continue
+		case *protocol.Packet_Resync:
+			select {
+			case resync <- struct{}{}:
+			default:
 			}
 			continue
 		case *protocol.Packet_Disconnect:

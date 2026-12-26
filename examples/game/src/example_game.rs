@@ -1,4 +1,7 @@
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use game_engine::{
     Aabb2, AssetEvent, AssetId, AssetRequestId, AssetStore, Camera2d, Collider2d, Context,
@@ -215,7 +218,7 @@ impl ExampleGame {
         }
     }
 
-    fn poll_network(&mut self) {
+    fn poll_network(&mut self, elapsed: Duration) {
         let Some(client) = &mut self.network else {
             return;
         };
@@ -227,10 +230,17 @@ impl ExampleGame {
                 }
                 NetworkEvent::EchoReceived => println!("Server echo received."),
                 NetworkEvent::RoundTrip(rtt) => println!("Network RTT: {rtt:?}"),
+                NetworkEvent::Zone(event) => println!(
+                    "Player {} {} zone {} (transition {})",
+                    event.player_id,
+                    if event.entered { "entered" } else { "left" },
+                    event.zone_id,
+                    event.transition,
+                ),
             }
         }
         let now = Instant::now();
-        self.multiplayer.interpolate(now, &mut self.world);
+        self.multiplayer.interpolate(now, elapsed, &mut self.world);
         if client.snapshots.has_changed().unwrap_or(false)
             && let Some(texture) = self.resources.as_ref().and_then(Resources::texture)
             && let Some(snapshot) = client.snapshots.borrow_and_update().clone()
@@ -411,10 +421,12 @@ impl Game for ExampleGame {
         if let Some(client) = &self.network {
             let jump = !menu_blocks && input.action(MOVE_UP).pressed;
             let crouch = !menu_blocks && input.action(MOVE_DOWN).held;
-            let command = self
-                .multiplayer
-                .command(i32::from(horizontal), jump, crouch);
-            client.set_input(command);
+            if let Some(command) =
+                self.multiplayer
+                    .sample_input(i32::from(horizontal), jump, crouch, timestep, false)
+            {
+                client.set_input(command);
+            }
             return;
         }
         if menu_blocks {
@@ -467,13 +479,18 @@ impl Game for ExampleGame {
         }
         self.multiplayer
             .advance_animations(ctx.delta_time(), &mut self.world);
-        self.poll_network();
+        self.poll_network(ctx.frame_time());
         let input = ctx.input();
+        let was_open = self.ui.menu_open;
         let menu = self.ui.update(input);
-        if menu.blocks_gameplay
+        if !was_open
+            && menu.blocks_gameplay
             && let Some(client) = &self.network
+            && let Some(command) =
+                self.multiplayer
+                    .sample_input(0, false, false, Duration::ZERO, true)
         {
-            client.set_input(self.multiplayer.command(0, false, false));
+            client.set_input(command);
         }
         if menu.quit {
             ctx.request_exit();
@@ -600,7 +617,7 @@ impl Game for ExampleGame {
                     if entered {
                         " / IN ZONE"
                     } else {
-                        " / LEFT ZONE"
+                        " / OUTSIDE ZONE"
                     }
                 })
             )

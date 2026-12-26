@@ -21,7 +21,7 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 pub(crate) const TILE_COUNT: u8 = 4;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_MAX_AGE: Duration = Duration::from_millis(150);
@@ -35,6 +35,7 @@ pub(crate) enum NetworkEvent {
     Connected(u64),
     EchoReceived,
     RoundTrip(Duration),
+    Zone(protocol::ZoneEvent),
 }
 
 #[derive(Debug, PartialEq)]
@@ -47,6 +48,7 @@ pub(crate) struct SceneGeometry {
     pub(crate) crouched_half_height: f32,
     pub(crate) slopes: Vec<(Vec2, Vec2)>,
     pub(crate) zones: Vec<Aabb2>,
+    pub(crate) platform_motion: Option<(Aabb2, f32)>,
 }
 
 impl SceneGeometry {
@@ -130,8 +132,19 @@ impl SceneGeometry {
                 )
             })
             .collect::<io::Result<_>>()?;
+        let platform_motion = scene
+            .platform_origin
+            .as_ref()
+            .map(|origin| {
+                if !scene.platform_travel.is_finite() {
+                    return Err(invalid("invalid platform travel"));
+                }
+                Ok((decode_bounds(origin)?, scene.platform_travel))
+            })
+            .transpose()?;
         Ok(Self {
             id: scene.id,
+            platform_motion,
             tilemap,
             exit: decode_bounds(scene.exit.as_ref().ok_or_else(|| invalid("missing exit"))?)?,
             colliders,
@@ -179,7 +192,7 @@ pub(crate) struct NetworkClient {
 
 impl NetworkClient {
     pub(crate) fn start(address: SocketAddr) -> io::Result<(Self, JoinHandle<()>)> {
-        let (events_tx, events) = mpsc::sync_channel(16);
+        let (events_tx, events) = mpsc::sync_channel(128);
         let (stop, stop_rx) = oneshot::channel();
         let (result_tx, result) = oneshot::channel();
         let (input, input_rx) = watch::channel(None);
@@ -288,7 +301,7 @@ async fn session(
     let echo_deadline = time::Instant::now() + HANDSHAKE_TIMEOUT;
     let mut echo_pending = true;
     let mut nonce = 0_u64;
-    let mut last_tick = 0;
+    let mut assembler = SnapshotAssembler::default();
     let mut transition = 0;
     let mut pending = None;
     let mut heartbeat = time::interval(interval);
@@ -333,18 +346,108 @@ async fn session(
                         let _ = events.try_send(NetworkEvent::RoundTrip(sent.elapsed()));
                     }
                 }
-                Body::WorldSnapshot(snapshot) => {
-                    if snapshot.tick <= last_tick || snapshot.transition < transition {
-                        continue;
+                Body::ZoneEvent(event) => enqueue_zone(&events, event)?,
+                Body::WorldSnapshot(snapshot) => match assembler.apply(*snapshot)? {
+                    SnapshotUpdate::Applied => {
+                        let snapshot = assembler.latest.as_ref().expect("applied snapshot");
+                        transition = snapshot.transition;
+                        snapshots.send_replace(Some(snapshot.clone()));
                     }
-                    transition = snapshot.transition;
-                    last_tick = snapshot.tick;
-                    snapshots.send_replace(Some(*snapshot));
-                }
+                    SnapshotUpdate::RequestFull => {
+                        time::timeout(
+                            pong_timeout,
+                            send(connection, Body::Resync(protocol::Resync {})),
+                        ).await??;
+                    }
+                    SnapshotUpdate::Ignored => {}
+                },
                 _ => return Err(invalid("unexpected server message")),
             }
         }
     }
+}
+
+#[derive(Default)]
+struct SnapshotAssembler {
+    latest: Option<WorldSnapshot>,
+    waiting_for_full: bool,
+}
+
+enum SnapshotUpdate {
+    Applied,
+    RequestFull,
+    Ignored,
+}
+
+impl SnapshotAssembler {
+    fn apply(&mut self, mut update: WorldSnapshot) -> io::Result<SnapshotUpdate> {
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|last| update.tick <= last.tick || update.transition < last.transition)
+        {
+            return Ok(SnapshotUpdate::Ignored);
+        }
+        if update.baseline_tick != 0 {
+            if self.waiting_for_full {
+                return Ok(SnapshotUpdate::Ignored);
+            }
+            let Some(baseline) = self.latest.as_ref().filter(|last| {
+                last.tick == update.baseline_tick && last.transition == update.transition
+            }) else {
+                self.waiting_for_full = true;
+                return Ok(SnapshotUpdate::RequestFull);
+            };
+            if update.scene.is_some() {
+                return Err(invalid("delta contains scene geometry"));
+            }
+            update.scene.clone_from(&baseline.scene);
+
+            let mut players = baseline.players.clone();
+            players.retain(|p| {
+                !update.removed_players.contains(&p.id)
+                    && !update.players.iter().any(|change| change.id == p.id)
+            });
+            players.append(&mut update.players);
+            update.players = players;
+
+            let mut platforms = baseline.platforms.clone();
+            platforms.retain(|p| {
+                !update.removed_platforms.contains(&p.id)
+                    && !update.platforms.iter().any(|change| change.id == p.id)
+            });
+            platforms.append(&mut update.platforms);
+            update.platforms = platforms;
+        } else if update.scene.is_none() {
+            return Err(invalid("full snapshot missing scene geometry"));
+        }
+        if update.players.len() > 16
+            || update.platforms.len() > 16
+            || update.players.iter().any(|player| player.id == 0)
+            || update.players.iter().enumerate().any(|(i, player)| {
+                update.players[..i]
+                    .iter()
+                    .any(|other| other.id == player.id)
+            })
+        {
+            return Err(invalid("invalid reconstructed entities"));
+        }
+        self.waiting_for_full = false;
+        update.baseline_tick = 0;
+        update.removed_players.clear();
+        update.removed_platforms.clear();
+        self.latest = Some(update);
+        Ok(SnapshotUpdate::Applied)
+    }
+}
+
+fn enqueue_zone(events: &SyncSender<NetworkEvent>, event: protocol::ZoneEvent) -> io::Result<()> {
+    events.try_send(NetworkEvent::Zone(event)).map_err(|error| {
+        io::Error::other(match error {
+            mpsc::TrySendError::Full(_) => "zone event queue overflow",
+            mpsc::TrySendError::Disconnected(_) => "zone event receiver closed",
+        })
+    })
 }
 
 async fn send(connection: &mut TcpConnection, body: Body) -> io::Result<()> {
@@ -388,6 +491,116 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
+
+    #[test]
+    fn delta_requires_its_baseline_and_requests_resync_once() {
+        let mut assembler = SnapshotAssembler::default();
+        let full = WorldSnapshot {
+            tick: 1,
+            scene: Some(protocol::Scene {
+                id: 1,
+                ..Default::default()
+            }),
+            players: vec![protocol::PlayerState {
+                id: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            assembler.apply(full).unwrap(),
+            SnapshotUpdate::Applied
+        ));
+        let delta = WorldSnapshot {
+            tick: 3,
+            baseline_tick: 1,
+            removed_players: vec![1],
+            players: vec![protocol::PlayerState {
+                id: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            assembler.apply(delta).unwrap(),
+            SnapshotUpdate::Applied
+        ));
+        let applied = assembler.latest.as_ref().unwrap();
+        assert_eq!(applied.scene.as_ref().unwrap().id, 1);
+        assert_eq!(applied.players.len(), 1);
+        assert_eq!(applied.players[0].id, 2);
+
+        let missing = WorldSnapshot {
+            tick: 5,
+            baseline_tick: 4,
+            ..Default::default()
+        };
+        assert!(matches!(
+            assembler.apply(missing.clone()).unwrap(),
+            SnapshotUpdate::RequestFull
+        ));
+        assert!(matches!(
+            assembler.apply(missing).unwrap(),
+            SnapshotUpdate::Ignored
+        ));
+        assert_eq!(assembler.latest.as_ref().unwrap().tick, 3);
+
+        let recovered = WorldSnapshot {
+            tick: 6,
+            transition: 1,
+            scene: Some(protocol::Scene {
+                id: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            assembler.apply(recovered).unwrap(),
+            SnapshotUpdate::Applied
+        ));
+        assert_eq!(assembler.latest.unwrap().scene.unwrap().id, 2);
+    }
+
+    #[test]
+    fn zone_events_survive_snapshot_coalescing_and_report_queue_overflow() {
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let mut assembler = SnapshotAssembler::default();
+        for tick in 1..=2 {
+            enqueue_zone(
+                &sender,
+                protocol::ZoneEvent {
+                    sequence: tick,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assembler
+                .apply(WorldSnapshot {
+                    tick,
+                    scene: Some(protocol::Scene {
+                        id: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let error = enqueue_zone(
+            &sender,
+            protocol::ZoneEvent {
+                sequence: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "zone event queue overflow");
+        assert_eq!(assembler.latest.unwrap().tick, 2);
+        for sequence in 1..=2 {
+            assert!(
+                matches!(receiver.try_recv().unwrap(), NetworkEvent::Zone(event) if event.sequence == sequence)
+            );
+        }
+    }
 
     #[test]
     fn scene_geometry_rejects_invalid_size_bounds_and_count() {
@@ -577,6 +790,129 @@ mod tests {
             .map(|p| (p.x, p.y))
     }
 
+    #[derive(Default)]
+    struct ProxyStats {
+        dropped_delta: std::sync::atomic::AtomicBool,
+        requested_resync: std::sync::atomic::AtomicBool,
+    }
+
+    async fn relay_with_jitter(
+        mut reader: impl tokio::io::AsyncRead + Unpin,
+        mut writer: impl tokio::io::AsyncWrite + Unpin,
+        stats: &ProxyStats,
+        toward_server: bool,
+    ) -> io::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut frame_index = 0;
+        loop {
+            let length = reader.read_u32().await?;
+            let mut payload = vec![0; length as usize];
+            reader.read_exact(&mut payload).await?;
+            match Packet::decode(payload.as_slice()).unwrap().body {
+                Some(Body::WorldSnapshot(snapshot))
+                    if !toward_server
+                        && snapshot.baseline_tick != 0
+                        && !stats.dropped_delta.swap(true, Relaxed) =>
+                {
+                    continue;
+                }
+                Some(Body::Resync(_)) => stats.requested_resync.store(true, Relaxed),
+                _ => {}
+            }
+            let delay_ms = [14, 30, 21][frame_index % 3];
+            frame_index += 1;
+            time::sleep(Duration::from_millis(delay_ms)).await;
+            writer.write_u32(length).await?;
+            writer.write_all(&payload).await?;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go server binary at GAME_SERVER_BIN"]
+    async fn rust_and_go_exchange_protobuf_with_jitter_and_missing_update() {
+        use std::sync::{Arc, atomic::Ordering::Relaxed};
+
+        let binary = std::env::var_os("GAME_SERVER_BIN").expect("set GAME_SERVER_BIN");
+        let (_server, address) = launch_server(binary);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let stats = Arc::new(ProxyStats::default());
+        let proxy_stats = Arc::clone(&stats);
+        let proxy = tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = TcpStream::connect(address).await.unwrap();
+            let (client_rx, client_tx) = client.into_split();
+            let (server_rx, server_tx) = server.into_split();
+            tokio::select! {
+                _ = relay_with_jitter(client_rx, server_tx, &proxy_stats, true) => {},
+                _ = relay_with_jitter(server_rx, client_tx, &proxy_stats, false) => {},
+            }
+        });
+
+        let (mut direct, direct_worker) = NetworkClient::start(address).unwrap();
+        let (mut delayed, delayed_worker) = NetworkClient::start(proxy_address).unwrap();
+        let first = connected_id(&direct);
+        let initial =
+            wait_for_snapshot(&mut delayed, |snapshot| snapshot.prediction.is_some()).await;
+        let second = delayed
+            .events
+            .try_iter()
+            .find_map(|event| match event {
+                NetworkEvent::Connected(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(first, second);
+
+        let sequence = 42;
+        let confirmed = drive_until(
+            &mut delayed,
+            InputCommand {
+                horizontal: -1,
+                sequence,
+                transition: initial.transition,
+                ..Default::default()
+            },
+            |snapshot| {
+                snapshot
+                    .prediction
+                    .as_ref()
+                    .is_some_and(|p| p.acknowledged_input == sequence)
+            },
+        )
+        .await;
+        assert!(stats.dropped_delta.load(Relaxed));
+        assert!(stats.requested_resync.load(Relaxed));
+        assert!(confirmed.scene.is_some());
+        wait_for_snapshot(&mut direct, |snapshot| {
+            snapshot.tick >= confirmed.tick && position(snapshot, second).is_some()
+        })
+        .await;
+        let direct_rtt = direct
+            .events
+            .try_iter()
+            .find_map(|event| match event {
+                NetworkEvent::RoundTrip(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        let delayed_rtt = delayed
+            .events
+            .try_iter()
+            .find_map(|event| match event {
+                NetworkEvent::RoundTrip(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        assert!(delayed_rtt >= Duration::from_millis(28));
+        eprintln!("Direct RTT {direct_rtt:?}, with jitter {delayed_rtt:?}");
+        drop(delayed);
+        drop(direct);
+        delayed_worker.join().unwrap();
+        direct_worker.join().unwrap();
+        proxy.abort();
+    }
+
     #[tokio::test]
     #[ignore = "requires a Go server binary at GAME_SERVER_BIN"]
     async fn rust_and_go_exchange_protobuf() {
@@ -721,6 +1057,7 @@ mod tests {
                 transition: visit,
                 jump_sequence: 0,
                 crouch: false,
+                ..Default::default()
             };
             let takeoff = side - horizontal as f32 * 0.19;
             drive_until(&mut client, command, |snapshot| {

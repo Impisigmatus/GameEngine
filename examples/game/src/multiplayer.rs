@@ -9,9 +9,11 @@ use game_engine::{
     Transform, Vec2, World,
 };
 
+use crate::prediction::Prediction;
+
 use crate::network::{
     SceneGeometry, decode_bounds,
-    protocol::{PlayerMotion, WorldSnapshot},
+    protocol::{InputCommand, PlayerMotion, WorldSnapshot},
 };
 
 const SERVER_TICK: Duration = Duration::from_millis(50);
@@ -42,31 +44,48 @@ pub(crate) struct Multiplayer {
     pub(crate) own_id: Option<u64>,
     pub(crate) transition: u64,
     jump_sequence: u64,
+    input_sequence: u64,
+    input_elapsed: Duration,
+    pending_jump: bool,
+    prediction: Prediction,
     pub(crate) geometry: Option<SceneGeometry>,
     players: HashMap<u64, Player>,
     platforms: HashMap<u32, MovingPlatform>,
-    last_zone_event: u64,
     pub(crate) zone_status: Option<bool>,
     last_snapshot: Option<(u64, Instant)>,
     blend_time: Duration,
 }
 
 impl Multiplayer {
-    pub(crate) fn command(
+    pub(crate) fn sample_input(
         &mut self,
         horizontal: i32,
         pressed: bool,
         crouch: bool,
-    ) -> crate::network::protocol::InputCommand {
-        if pressed {
-            self.jump_sequence += 1;
+        elapsed: Duration,
+        force_neutral: bool,
+    ) -> Option<InputCommand> {
+        let scene = self.geometry.as_ref()?;
+        self.pending_jump = !force_neutral && (self.pending_jump || pressed);
+        self.input_elapsed += elapsed;
+        if !force_neutral && self.input_elapsed < SERVER_TICK {
+            return None;
         }
-        crate::network::protocol::InputCommand {
+        self.input_elapsed = self.input_elapsed.saturating_sub(SERVER_TICK);
+        if self.pending_jump {
+            self.jump_sequence += 1;
+            self.pending_jump = false;
+        }
+        self.input_sequence += 1;
+        let command = InputCommand {
             horizontal,
             transition: self.transition,
             jump_sequence: self.jump_sequence,
             crouch,
-        }
+            sequence: self.input_sequence,
+        };
+        self.prediction.push(command, scene);
+        Some(command)
     }
 
     pub(crate) fn own_entity(&self) -> Option<Entity> {
@@ -113,12 +132,10 @@ impl Multiplayer {
                 .players
                 .iter()
                 .any(|state| state.id == 0 || !state.x.is_finite() || !state.y.is_finite())
-            || snapshot.zone_events.len() > 64
         {
             eprintln!("Rejected invalid network actors or events");
             return;
         }
-        let joining = self.geometry.is_none();
         if self.geometry.is_none() || snapshot.transition != self.transition {
             let Some(geometry) = snapshot
                 .scene
@@ -131,11 +148,23 @@ impl Multiplayer {
             self.clear(world);
             self.transition = snapshot.transition;
             self.jump_sequence = 0;
+            self.input_sequence = 0;
+            self.input_elapsed = SERVER_TICK;
+            self.pending_jump = false;
             println!(
                 "Network scene {} (transition {})",
                 geometry.id, self.transition
             );
             self.geometry = Some(geometry);
+        }
+        if let Some(state) = snapshot.prediction
+            && [state.x, state.y, state.vx, state.vy]
+                .into_iter()
+                .all(f64::is_finite)
+        {
+            self.zone_status = Some(state.in_zone);
+            self.prediction
+                .reconcile(state, self.geometry.as_ref().expect("validated scene"));
         }
         let previous_blend = self.blend_at(now);
         self.platforms
@@ -147,24 +176,6 @@ impl Multiplayer {
             });
             platform.from = platform.bounds(previous_blend).unwrap_or(target);
             platform.target = target;
-        }
-        for event in snapshot.zone_events {
-            if event.sequence <= self.last_zone_event {
-                continue;
-            }
-            self.last_zone_event = event.sequence;
-            if self.own_id == Some(event.player_id) && event.transition == self.transition {
-                self.zone_status = Some(event.entered);
-            }
-            if !joining {
-                println!(
-                    "Player {} {} zone {} (transition {})",
-                    event.player_id,
-                    if event.entered { "entered" } else { "left" },
-                    event.zone_id,
-                    event.transition
-                );
-            }
         }
         self.blend_time = self.last_snapshot.map_or(SERVER_TICK, |(tick, _)| {
             SERVER_TICK * (snapshot.tick.saturating_sub(tick).clamp(1, 2) as u32)
@@ -236,11 +247,8 @@ impl Multiplayer {
             player.from.y += (size.y - sprite.size.y) * 0.5;
             sprite.size = size;
             player.target = target;
-            if player.motion != motion {
-                player.motion = motion;
-                *world
-                    .get_mut::<Animator>(player.entity)
-                    .expect("player has an animation") = Animator::new(clip(motion));
+            if self.own_id != Some(state.id) || self.prediction.position().is_none() {
+                set_motion(player, world, motion);
             }
         }
     }
@@ -267,13 +275,35 @@ impl Multiplayer {
             .filter_map(move |platform| platform.bounds(blend))
     }
 
-    pub(crate) fn interpolate(&self, now: Instant, world: &mut World) {
+    pub(crate) fn interpolate(&mut self, now: Instant, elapsed: Duration, world: &mut World) {
         let blend = self.blend_at(now);
-        for player in self.players.values() {
+        self.prediction.smooth(elapsed.as_secs_f32());
+        for (&id, player) in &mut self.players {
+            let position = if Some(id) == self.own_id
+                && let (Some(position), Some((crouched, motion)), Some(geometry)) = (
+                    self.prediction.position(),
+                    self.prediction.pose(),
+                    self.geometry.as_ref(),
+                ) {
+                let half_height = if crouched {
+                    geometry.crouched_half_height
+                } else {
+                    geometry.player_half_extent
+                };
+                world
+                    .get_mut::<Sprite>(player.entity)
+                    .expect("player has a sprite")
+                    .size
+                    .y = half_height * 2.0;
+                set_motion(player, world, motion);
+                position
+            } else {
+                player.from.lerp(player.target, blend)
+            };
             world
                 .get_mut::<Transform>(player.entity)
                 .expect("player has a transform")
-                .position = player.from.lerp(player.target, blend).extend(0.0);
+                .position = position.extend(0.0);
         }
     }
 
@@ -282,9 +312,19 @@ impl Multiplayer {
             world.despawn(player.entity);
         }
         self.platforms.clear();
+        self.prediction = Prediction::default();
         self.zone_status = None;
         self.last_snapshot = None;
         self.geometry = None;
+    }
+}
+
+fn set_motion(player: &mut Player, world: &mut World, motion: PlayerMotion) {
+    if player.motion != motion {
+        player.motion = motion;
+        *world
+            .get_mut::<Animator>(player.entity)
+            .expect("player has an animation") = Animator::new(clip(motion));
     }
 }
 
@@ -297,17 +337,25 @@ fn clip(motion: PlayerMotion) -> AnimationClip {
             (AnimationPlayback::Once, [90, 160]),
             (AnimationPlayback::Once, [100, 180]),
         ];
+        // Tight bounds within each 32×32 cell of player-animation.png.
+        let frame_bounds = [
+            [(4, 4, 24, 26), (4, 5, 24, 26)],
+            [(3, 4, 25, 26), (4, 5, 25, 26)],
+            [(4, 4, 24, 27), (4, 3, 24, 27)],
+            [(3, 4, 26, 26), (3, 3, 26, 26)],
+        ];
         std::array::from_fn(|row| {
             let (playback, durations) = settings[row];
             AnimationClip::new(
                 playback,
                 durations.into_iter().enumerate().map(|(column, millis)| {
+                    let (x, y, width, height) = frame_bounds[row][column];
                     (
                         SpriteFrame {
-                            x: 32 * column as u32,
-                            y: 32 * row as u32,
-                            width: 32,
-                            height: 32,
+                            x: 32 * column as u32 + x,
+                            y: 32 * row as u32 + y,
+                            width,
+                            height,
                         },
                         Duration::from_millis(millis),
                     )
@@ -374,18 +422,18 @@ mod tests {
         multiplayer.apply(snapshot(1, 0, PlayerMotion::Walk), now, &mut world, texture);
         let player = multiplayer.players[&1].entity;
         multiplayer.advance_animations(Duration::from_millis(100), &mut world);
-        assert_eq!(world.get::<Animator>(player).unwrap().frame().x, 32);
+        assert_eq!(world.get::<Animator>(player).unwrap().frame().x, 36);
 
         multiplayer.apply(snapshot(2, 0, PlayerMotion::Walk), now, &mut world, texture);
-        assert_eq!(world.get::<Animator>(player).unwrap().frame().x, 32);
+        assert_eq!(world.get::<Animator>(player).unwrap().frame().x, 36);
         multiplayer.apply(snapshot(3, 0, PlayerMotion::Jump), now, &mut world, texture);
-        assert_eq!(world.get::<Animator>(player).unwrap().frame().y, 64);
+        assert_eq!(world.get::<Animator>(player).unwrap().frame().y, 68);
 
         multiplayer.apply(snapshot(4, 1, PlayerMotion::Fall), now, &mut world, texture);
         assert!(!world.contains(player));
         let player = multiplayer.players[&1].entity;
         let frame = world.get::<Animator>(player).unwrap().frame();
-        assert_eq!((frame.x, frame.y), (0, 96));
+        assert_eq!((frame.x, frame.y), (3, 100));
         multiplayer.clear(&mut world);
         assert!(world.get::<Animator>(player).is_none());
     }

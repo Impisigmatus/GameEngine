@@ -1,0 +1,9 @@
+# name terrain x y vx vy grounded on_slope on_platform crouched horizontal jump crouch next_x next_y next_vx next_vy next_crouched
+walk floor 0 -0.61 0 0 1 0 0 0 1 0 0 0.05 -0.61 1 0 0
+friction floor 0 -0.61 1.15 0 1 0 0 0 0 0 0 0 -0.61 0 0 0
+jump floor 0 -0.61 0 0 1 0 0 0 0 1 0 0 -0.5125 0 1.95 0
+crouch floor 0 -0.61 0 0 1 0 0 0 0 0 1 0 -0.675 0 0 1
+headroom ceiling 0 -0.675 0 0 1 0 0 1 0 0 0 0 -0.675 0 0 1
+slope_up slope 0 -0.26 0.5 0 1 1 0 0 1 0 0 0.0575 -0.2485 1.15 0 0
+slope_down slope 0 -0.26 -0.5 0 1 1 0 0 -1 0 0 -0.0575 -0.2715 -1.15 0 0
+platform platform 0 0.24 0 0 1 0 1 0 0 0 0 0.0025 0.24 0 0 0

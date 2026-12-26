@@ -24,6 +24,8 @@ type player struct {
 	grounded, jumpPending bool
 	walking               bool
 	jumpSequence          uint64
+	inputSequence         uint64
+	acknowledgedInput     uint64
 	lastInput             time.Time
 	slot                  int
 	snapshots             chan *protocol.Packet
@@ -40,7 +42,7 @@ type world struct {
 	zoneEvents   []*protocol.ZoneEvent
 }
 
-func (w *world) join() (uint64, <-chan *protocol.Packet) {
+func (w *world) join() (uint64, <-chan *protocol.Packet, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var occupied [maxPlayers]bool
@@ -65,9 +67,9 @@ func (w *world) join() (uint64, <-chan *protocol.Packet) {
 		}
 		w.nextID++
 		w.players[w.nextID] = p
-		return w.nextID, p.snapshots
+		return w.nextID, p.snapshots, w.zoneSequence
 	}
-	return 0, nil
+	return 0, nil, 0
 }
 
 func (w *world) leave(id uint64) {
@@ -92,6 +94,12 @@ func (w *world) input(id uint64, command *protocol.InputCommand, now time.Time) 
 	}
 	if command.GetTransition() != w.transition {
 		return true // Ignore queued commands from a different level visit.
+	}
+	if sequence := command.GetSequence(); sequence != 0 {
+		if sequence <= p.inputSequence {
+			return true
+		}
+		p.inputSequence = sequence
 	}
 	if sequence := command.GetJumpSequence(); sequence > p.jumpSequence {
 		p.jumpSequence = sequence
@@ -156,6 +164,7 @@ func (w *world) advance(now time.Time) {
 		// Standing through the underside of a one-way platform is forbidden too.
 		p.setCrouch(crouch, append(obstacles, platform))
 		advancePlayer(p, obstacles, tickInterval.Seconds(), horizontal, scene, platform, previousPlatform)
+		p.acknowledgedInput = p.inputSequence
 	}
 
 	reachedExit := false
@@ -186,15 +195,22 @@ func (w *world) advance(now time.Time) {
 			Id: id, X: float32(p.x), Y: float32(p.y), Motion: p.motion(), Crouched: p.crouched,
 		})
 	}
-	packet := &protocol.Packet{Body: &protocol.Packet_WorldSnapshot{
-		WorldSnapshot: &protocol.WorldSnapshot{
-			Tick: w.tick, Players: states, Transition: w.transition,
-			Scene:      scene.geometry(uint32(w.transition%uint64(len(levels))) + 1),
-			Platforms:  []*protocol.Platform{{Id: 1, Bounds: platform.bounds()}},
-			ZoneEvents: append([]*protocol.ZoneEvent(nil), w.zoneEvents...),
-		},
-	}}
+	geometry := scene.geometry(uint32(w.transition%uint64(len(levels))) + 1)
+	platforms := []*protocol.Platform{{Id: 1, Bounds: platform.bounds()}}
+	events := append([]*protocol.ZoneEvent(nil), w.zoneEvents...)
 	for _, p := range w.players {
+		packet := &protocol.Packet{Body: &protocol.Packet_WorldSnapshot{
+			WorldSnapshot: &protocol.WorldSnapshot{
+				Tick: w.tick, Players: states, Transition: w.transition,
+				Scene: geometry, Platforms: platforms, ZoneEvents: events,
+				Prediction: &protocol.PredictionState{
+					X: p.x, Y: p.y, Vx: p.vx, Vy: p.vy, Grounded: p.grounded,
+					Crouched: p.crouched, OnSlope: p.onSlope, OnPlatform: p.onPlatform,
+					AcknowledgedInput: p.acknowledgedInput, AcknowledgedJump: p.jumpSequence,
+					SceneTick: w.sceneTick, InZone: p.inZone,
+				},
+			},
+		}}
 		// Prefer the latest state if a connection is still writing an older snapshot.
 		select {
 		case <-p.snapshots:
