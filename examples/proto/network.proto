@@ -60,11 +60,27 @@ message PlayerState {
   PlayerMotion motion = 4;
 }
 
+message TileLayer {
+  sint32 order = 1;
+  bytes cells = 2;
+  bool solid = 3;
+}
+
+message Tilemap {
+  uint32 columns = 1;
+  uint32 rows = 2;
+  float origin_x = 3;
+  float origin_y = 4;
+  float tile_size = 5;
+  repeated TileLayer layers = 6;
+}
+
 message Scene {
   uint32 id = 1;
   repeated StaticCollider2d static_colliders = 2;
   float player_half_extent = 3;
   StaticCollider2d exit = 4;
+  Tilemap tilemap = 5;
 }
 
 message WorldSnapshot {

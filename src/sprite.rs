@@ -351,22 +351,57 @@ impl SpriteRenderer {
     pub(crate) fn prepare(
         &self,
         device: &wgpu::Device,
-        world: &World,
+        scene: (
+            &World,
+            Option<(crate::TilemapDraw<'_>, &crate::OrthographicCamera)>,
+        ),
         view_projection: Mat4,
         overlay: Overlay<'_>,
         viewport: PhysicalSize<u32>,
         scale_factor: f64,
     ) -> Result<Option<SpriteDraws<'_>>, RenderError> {
-        let sprites = ordered_sprites(world);
+        let (world, tilemap) = scene;
+        let mut quads = Vec::new();
+        if let Some((tiles, camera)) = tilemap {
+            if !tiles.map.matches(tiles.tileset) {
+                return Err(crate::TilemapError::InvalidTileset.into());
+            }
+            quads.extend(tiles.map.visible(camera, viewport).filter_map(
+                |(layer, center, cell)| {
+                    let frame = tiles.tileset.frame(cell)?;
+                    Some((
+                        layer,
+                        tiles.texture,
+                        tiles.map.tile_size(),
+                        Mat4::from_translation(center.extend(0.0)),
+                        Some(frame),
+                    ))
+                },
+            ));
+        }
+        quads.extend(
+            ordered_sprites(world)
+                .into_iter()
+                .map(|(entity, sprite, transform)| {
+                    let matrix = world
+                        .get::<crate::WorldTransform>(entity)
+                        .map_or_else(|| transform.matrix(), |world| world.0);
+                    let frame = world.get::<Animator>(entity).map(Animator::frame);
+                    (sprite.layer, sprite.texture, sprite.size, matrix, frame)
+                }),
+        );
+        // Keep row-major map order and entity ID order for equal layers. Tiles
+        // draw before entities on the same layer.
+        quads.sort_by_key(|quad| quad.0);
         let mut vertices = Vec::new();
         let mut draws = Vec::new();
         let vertex_limit = (device.limits().max_buffer_size / size_of::<SpriteVertex>() as u64)
             .min(u64::from(u32::MAX)) as usize;
-        for (entity, sprite, transform) in sprites {
+        for (_, texture_id, size, matrix, frame) in quads {
             let texture = self
                 .textures
-                .get(&sprite.texture)
-                .ok_or(RenderError::SpriteTextureNotUploaded(sprite.texture))?;
+                .get(&texture_id)
+                .ok_or(RenderError::SpriteTextureNotUploaded(texture_id))?;
             let (group, uv, width, height) = match &texture.placement {
                 Placement::Atlas { page, rect } => (
                     &self.pages[*page].as_ref().unwrap().texture.group,
@@ -381,11 +416,11 @@ impl SpriteRenderer {
                     texture.image.height(),
                 ),
             };
-            let uv = world.get::<Animator>(entity).map_or(uv, |animator| {
-                animator.frame().normalized_bounds(width, height).map_or_else(
+            let uv = frame.map_or(uv, |frame| {
+                frame.normalized_bounds(width, height).map_or_else(
                     || {
                         if !texture.warned_invalid_frame.replace(true) {
-                            tracing::warn!(asset = ?sprite.texture, "animation frame outside texture; drawing the complete image");
+                            tracing::warn!(asset = ?texture_id, "sprite frame outside texture; drawing the complete image");
                         }
                         uv
                     },
@@ -397,15 +432,7 @@ impl SpriteRenderer {
                 &mut draws,
                 vertex_limit,
                 group,
-                quad_vertices(
-                    sprite.size,
-                    view_projection
-                        * world
-                            .get::<crate::WorldTransform>(entity)
-                            .map_or_else(|| transform.matrix(), |world| world.0),
-                    uv,
-                    [1.0; 4],
-                ),
+                quad_vertices(size, view_projection * matrix, uv, [1.0; 4]),
             )?;
         }
         let dimensions = logical_viewport(viewport, scale_factor);

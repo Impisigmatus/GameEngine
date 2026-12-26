@@ -162,3 +162,31 @@ func TestGroupTransitionAndStaleCommands(t *testing.T) {
 		t.Fatal("invalid scene must preserve current world")
 	}
 }
+
+func TestTilemapSolidsMatchMergedColliders(t *testing.T) {
+	for index, scene := range levels {
+		if !scene.valid() {
+			t.Fatalf("level %d failed validation", index)
+		}
+		if len(scene.colliders) != 4 {
+			t.Fatalf("level %d did not merge its floor, walls and platform: %v", index, scene.colliders)
+		}
+		wire := scene.geometry(uint32(index + 1)).GetTilemap()
+		for row := range mapRows {
+			for column := range mapColumns {
+				cell := tileRect{column, row, column + 1, row + 1}.bounds()
+				x, y := (cell.minX+cell.maxX)/2, (cell.minY+cell.maxY)/2
+				covered := 0
+				for _, box := range scene.colliders {
+					if x > box.minX && x < box.maxX && y > box.minY && y < box.maxY {
+						covered++
+					}
+				}
+				solid := wire.Layers[1].Cells[row*mapColumns+column] != 0
+				if solid != (covered == 1) || covered > 1 {
+					t.Fatalf("level %d cell (%d,%d) solid=%t covered=%d", index, column, row, solid, covered)
+				}
+			}
+		}
+	}
+}

@@ -21,7 +21,8 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
+pub(crate) const TILE_COUNT: u8 = 4;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_MAX_AGE: Duration = Duration::from_millis(150);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,6 +43,7 @@ pub(crate) struct SceneGeometry {
     pub(crate) exit: Aabb2,
     pub(crate) colliders: Vec<Aabb2>,
     pub(crate) player_half_extent: f32,
+    pub(crate) tilemap: game_engine::Tilemap,
 }
 
 impl SceneGeometry {
@@ -64,12 +66,57 @@ impl SceneGeometry {
             .iter()
             .map(bounds)
             .collect::<io::Result<_>>()?;
+        let map = scene
+            .tilemap
+            .as_ref()
+            .ok_or_else(|| invalid("missing tilemap"))?;
+        if !(1..=64).contains(&map.columns)
+            || !(1..=64).contains(&map.rows)
+            || !(1..=4).contains(&map.layers.len())
+            || map.layers.iter().filter(|layer| layer.solid).count() != 1
+        {
+            return Err(invalid("invalid server tilemap dimensions or layers"));
+        }
+        let layers = map
+            .layers
+            .iter()
+            .map(|layer| game_engine::TileLayer {
+                order: layer.order,
+                cells: layer.cells.clone(),
+            })
+            .collect();
+        let tilemap = game_engine::Tilemap::new(
+            Vec2::new(map.origin_x, map.origin_y),
+            Vec2::splat(map.tile_size),
+            map.columns,
+            map.rows,
+            TILE_COUNT,
+            layers,
+        )
+        .map_err(io::Error::other)?;
         Ok(Self {
             id: scene.id,
+            tilemap,
             exit: bounds(scene.exit.as_ref().ok_or_else(|| invalid("missing exit"))?)?,
             colliders,
             player_half_extent: half_extent,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_tilemap() -> protocol::Tilemap {
+    protocol::Tilemap {
+        columns: 1,
+        rows: 1,
+        origin_y: 1.0,
+        tile_size: 1.0,
+        layers: vec![protocol::TileLayer {
+            order: -1,
+            cells: vec![1],
+            solid: true,
+        }],
+        ..Default::default()
     }
 }
 
@@ -306,11 +353,15 @@ mod tests {
             exit: Some(bounds),
             player_half_extent: 0.14,
             static_colliders: vec![bounds],
+            tilemap: Some(test_tilemap()),
         };
         assert_eq!(
             SceneGeometry::from_scene(&scene).unwrap().colliders.len(),
             1
         );
+        scene.tilemap.as_mut().unwrap().layers[0].cells.push(1);
+        assert!(SceneGeometry::from_scene(&scene).is_err());
+        scene.tilemap = Some(test_tilemap());
         scene.player_half_extent = f32::NAN;
         assert!(SceneGeometry::from_scene(&scene).is_err());
         scene.player_half_extent = 0.14;

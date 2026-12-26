@@ -48,6 +48,8 @@ pub enum FrameStatus {
 pub enum RenderError {
     #[error(transparent)]
     Asset(#[from] crate::AssetError),
+    #[error(transparent)]
+    Tilemap(#[from] crate::TilemapError),
     #[error("sprite asset {0:?} is missing from the asset store")]
     MissingSpriteAsset(AssetId),
     #[error("sprite texture {0:?} has not been uploaded")]
@@ -375,7 +377,7 @@ impl Renderer {
         lines: &[DebugLine2d],
         text: &[TextRun<'_>],
     ) -> Result<FrameStatus, RenderError> {
-        self.draw_scene(clear, world, camera, lines, Overlay::Text(text))
+        self.draw_scene(clear, (world, None), camera, lines, Overlay::Text(text))
     }
 
     /// Draw sprites and debug lines followed by UI in logical pixels.
@@ -388,13 +390,26 @@ impl Renderer {
         ui: &UiFrame<'_>,
         response: UiResponse,
     ) -> Result<FrameStatus, RenderError> {
-        self.draw_scene(clear, world, camera, lines, Overlay::Ui(ui, response))
+        self.render_tilemap_with_ui(clear, (world, None), camera, lines, ui, response)
+    }
+
+    /// Draw a tilemap and sprites in layer order, then debug lines and UI.
+    pub fn render_tilemap_with_ui(
+        &mut self,
+        clear: [f64; 4],
+        scene: (&World, Option<crate::TilemapDraw<'_>>),
+        camera: &OrthographicCamera,
+        lines: &[DebugLine2d],
+        ui: &UiFrame<'_>,
+        response: UiResponse,
+    ) -> Result<FrameStatus, RenderError> {
+        self.draw_scene(clear, scene, camera, lines, Overlay::Ui(ui, response))
     }
 
     fn draw_scene(
         &mut self,
         clear: [f64; 4],
-        world: &World,
+        scene: (&World, Option<crate::TilemapDraw<'_>>),
         camera: &OrthographicCamera,
         lines: &[DebugLine2d],
         overlay: Overlay<'_>,
@@ -421,7 +436,7 @@ impl Renderer {
             }
             let draws = renderer.sprites.prepare(
                 &renderer.device,
-                world,
+                (scene.0, scene.1.as_ref().map(|tiles| (*tiles, camera))),
                 view_projection,
                 if debug.is_some() {
                     Overlay::Text(&[])
@@ -434,7 +449,7 @@ impl Renderer {
             let overlay = if debug.is_some() && !overlay.is_empty() {
                 renderer.sprites.prepare(
                     &renderer.device,
-                    &World::new(),
+                    (&World::new(), None),
                     view_projection,
                     overlay,
                     size,

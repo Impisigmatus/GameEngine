@@ -254,6 +254,7 @@ mod tests {
                 static_colliders: vec![bounds],
                 player_half_extent: 0.14,
                 exit: Some(bounds),
+                tilemap: Some(crate::network::test_tilemap()),
             }),
             players: vec![PlayerState {
                 id: 1,

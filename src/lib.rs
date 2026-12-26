@@ -43,3 +43,6 @@ pub use ui::{
     UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel, UiRect, UiResponse, UiState,
     logical_viewport,
 };
+
+mod tilemap;
+pub use tilemap::{TileLayer, TileSet, Tilemap, TilemapDraw, TilemapError};

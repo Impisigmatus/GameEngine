@@ -3,13 +3,14 @@ use std::{path::Path, time::Instant};
 use game_engine::{
     AssetEvent, AssetId, AssetRequestId, AssetStore, Collider2d, Context, DebugLine2d, Entity,
     FrameStatus, Game, InputButton, KeyCode, MouseButton, OrthographicCamera, PhysicalSize,
-    Physics2d, Quat, Renderer, RigidBody2d, SceneInstance, Transform, Vec2, World,
+    Physics2d, Quat, Renderer, RigidBody2d, SceneInstance, SpriteFrame, TileSet, TilemapDraw,
+    Transform, Vec2, World,
 };
 
 use crate::{
     audio_demo::AudioDemo,
     multiplayer::Multiplayer,
-    network::{NetworkClient, NetworkEvent},
+    network::{NetworkClient, NetworkEvent, TILE_COUNT},
     scene_demo::{LEVELS, LocalScene},
     ui_demo::DemoUi,
 };
@@ -34,6 +35,8 @@ struct Resources {
     window_ready: Option<AssetId>,
     sprite_request: Option<AssetRequestId>,
     sprite: Option<AssetId>,
+    tile_request: Option<AssetRequestId>,
+    tiles: Option<(AssetId, TileSet)>,
     asset_status: &'static str,
     uploaded: bool,
 }
@@ -53,6 +56,16 @@ impl Resources {
                 eprintln!("Could not request the sprite: {error}");
             })
             .ok();
+        let tile_request = if local_mode {
+            None
+        } else {
+            store
+                .request_load("terrain.png")
+                .map_err(|error| {
+                    eprintln!("Could not request the tileset: {error}");
+                })
+                .ok()
+        };
         if let Err(error) = store.request_load("window-ready.txt") {
             eprintln!("Could not request the window message: {error}");
         }
@@ -69,6 +82,8 @@ impl Resources {
             window_ready: None,
             sprite_request,
             sprite: None,
+            tile_request,
+            tiles: None,
             asset_status,
             uploaded: false,
         }
@@ -90,6 +105,24 @@ impl Resources {
                     if self.upload(renderer, id) {
                         initialized = Some(id);
                     }
+                }
+                AssetEvent::Loaded { request, id } if Some(request) == self.tile_request => {
+                    match renderer.load_sprite_texture(&self.store, id) {
+                        Ok(()) => {
+                            let frames = (0..u32::from(TILE_COUNT))
+                                .map(|column| SpriteFrame {
+                                    x: column * 16,
+                                    y: 0,
+                                    width: 16,
+                                    height: 16,
+                                })
+                                .collect();
+                            let tileset = TileSet::new(frames).expect("valid demo tileset");
+                            self.tiles = Some((id, tileset));
+                        }
+                        Err(error) => eprintln!("Tileset upload failed: {error}"),
+                    }
+                    self.store.unload(id);
                 }
                 AssetEvent::Loaded { request, id } => {
                     if audio
@@ -505,9 +538,23 @@ impl Game for ExampleGame {
             ctx.fps()
         );
         let ui = self.ui.frame(ctx.input(), &caption);
-        match renderer.render_sprites_with_ui(
+        let tilemap = self
+            .multiplayer
+            .geometry
+            .as_ref()
+            .zip(
+                self.resources
+                    .as_ref()
+                    .and_then(|resources| resources.tiles.as_ref()),
+            )
+            .map(|(scene, (texture, tileset))| TilemapDraw {
+                map: &scene.tilemap,
+                tileset,
+                texture: *texture,
+            });
+        match renderer.render_tilemap_with_ui(
             color,
-            &self.world,
+            (&self.world, tilemap),
             &CAMERA,
             &lines,
             &ui,
@@ -574,6 +621,8 @@ mod scene_tests {
         let mut game = ExampleGame {
             local_mode: true,
             resources: Some(Resources {
+                tile_request: None,
+                tiles: None,
                 store,
                 window_ready: None,
                 sprite_request: None,

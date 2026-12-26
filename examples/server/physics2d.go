@@ -14,31 +14,25 @@ type aabb2 struct {
 
 type level struct {
 	colliders []aabb2
+	tiles     *tilemap
 	exit      aabb2
 	spawnSide float64
 }
 
 var levels = [...]level{
-	{
-		colliders: []aabb2{
-			{-1.6, -0.85, 1.6, -0.75},
-			{-1.6, -0.75, -1.45, 0.8},
-			{1.45, -0.75, 1.6, 0.8},
-			{0.28, -0.45, 1.05, -0.35},
-		},
-		exit:      aabb2{0.36, -0.35, 1.05, 0.04},
-		spawnSide: -1,
-	},
-	{
-		colliders: []aabb2{
-			{-1.6, -0.85, 1.6, -0.75},
-			{-1.6, -0.75, -1.45, 0.8},
-			{1.45, -0.75, 1.6, 0.8},
-			{-1.05, -0.36, -0.28, -0.26},
-		},
-		exit:      aabb2{-0.98, -0.26, -0.36, 0.13},
-		spawnSide: 1,
-	},
+	newLevel(tileRect{38, 23, 53, 25}, 0.36, 1.05, -1),
+	newLevel(tileRect{11, 21, 26, 23}, -0.98, -0.36, 1),
+}
+
+func newLevel(platform tileRect, exitLeft, exitRight, spawnSide float64) level {
+	tiles := makeTilemap(platform)
+	platformTop := platform.bounds().maxY
+	return level{
+		colliders: tiles.colliders(),
+		tiles:     &tiles,
+		exit:      aabb2{exitLeft, platformTop, exitRight, platformTop + 0.39},
+		spawnSide: spawnSide,
+	}
 }
 
 func (l level) spawn(slot int) (float64, float64) {
@@ -76,7 +70,7 @@ func (box aabb2) bounds() *protocol.StaticCollider2D {
 }
 
 func (l level) geometry(id uint32) *protocol.Scene {
-	scene := &protocol.Scene{Id: id, PlayerHalfExtent: playerHalfExtent, Exit: l.exit.bounds()}
+	scene := &protocol.Scene{Id: id, PlayerHalfExtent: playerHalfExtent, Exit: l.exit.bounds(), Tilemap: l.tiles.wire()}
 	for _, box := range l.colliders {
 		scene.StaticColliders = append(scene.StaticColliders, box.bounds())
 	}
