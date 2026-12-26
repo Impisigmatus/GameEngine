@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "floor",
+      "local": {
+        "position": [
+          0,
+          -0.8,
+          0
+        ]
+      },
+      "data": {
+        "layer": 0,
+        "size": [
+          3,
+          0.22
+        ],
+        "body": "static"
+      }
+    },
+    {
+      "id": "wall",
+      "local": {
+        "position": [
+          0.55,
+          -0.49000000000000005,
+          0
+        ]
+      },
+      "data": {
+        "layer": 0,
+        "size": [
+          0.25,
+          0.4
+        ],
+        "body": "static"
+      }
+    },
+    {
+      "id": "player",
+      "local": {
+        "position": [
+          -0.55,
+          0.65,
+          0
+        ]
+      },
+      "data": {
+        "layer": 1,
+        "size": [
+          0.24,
+          0.24
+        ],
+        "body": "dynamic"
+      }
+    },
+    {
+      "id": "beacon-left",
+      "local": {
+        "position": [
+          -1.2,
+          0.62,
+          0
+        ]
+      },
+      "data": {
+        "layer": 0
+      }
+    },
+    {
+      "id": "beacon-right",
+      "local": {
+        "position": [
+          1.2,
+          0.48,
+          0
+        ],
+        "scale": [
+          1.35,
+          1.35,
+          1
+        ]
+      },
+      "data": {
+        "layer": 0
+      }
+    }
+  ]
+}

@@ -3,7 +3,8 @@ pub use glam::{Mat4, Quat, Vec2, Vec3};
 use crate::{PhysicalPosition, PhysicalSize};
 
 /// A model transform from local coordinates to world coordinates.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct Transform {
     pub position: Vec3,
     /// Unit quaternion representing the rotation.

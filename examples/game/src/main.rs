@@ -2,6 +2,7 @@ mod audio_demo;
 mod example_game;
 mod multiplayer;
 mod network;
+mod scene_demo;
 mod ui_demo;
 
 use game_engine::{Engine, InputButton, KeyCode, MouseButton};

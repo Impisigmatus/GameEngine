@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 game-engine = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
 tracing-subscriber = "0.3"
 pollster = "0.4"
 winit = "0.30"

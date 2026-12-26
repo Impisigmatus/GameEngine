@@ -22,8 +22,7 @@ message Hello { uint32 protocol_version = 1; }
 message Welcome {
   uint32 protocol_version = 1;
   uint64 player_id = 2;
-  repeated StaticCollider2d static_colliders = 3;
-  float player_half_extent = 4;
+  reserved 3, 4;
 }
 message StaticCollider2d {
   float min_x = 1;
@@ -37,10 +36,12 @@ message EchoRequest { bytes payload = 1; }
 message EchoResponse { bytes payload = 1; }
 message Disconnect { string reason = 1; }
 
-// Each axis must be -1, 0, or 1. Positions are computed on the server.
+// The client repeats each jump sequence until its next press or scene change.
 message InputCommand {
   sint32 horizontal = 1;
-  sint32 vertical = 2;
+  reserved 2;
+  uint64 transition = 3;
+  uint64 jump_sequence = 4;
 }
 
 message PlayerState {
@@ -49,7 +50,16 @@ message PlayerState {
   float y = 3;
 }
 
+message Scene {
+  uint32 id = 1;
+  repeated StaticCollider2d static_colliders = 2;
+  float player_half_extent = 3;
+  StaticCollider2d exit = 4;
+}
+
 message WorldSnapshot {
   uint64 tick = 1;
   repeated PlayerState players = 2;
+  uint64 transition = 3;
+  Scene scene = 4;
 }

@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	protocolVersion  = 3
+	protocolVersion  = 4
 	maxMessageSize   = 64 * 1024
 	handshakeTimeout = 5 * time.Second
 	idleTimeout      = 8 * time.Second
@@ -83,7 +83,7 @@ func handleClient(conn net.Conn, world *world) error {
 	}
 	defer world.leave(id)
 	if err := writePacket(conn, &protocol.Packet{Body: &protocol.Packet_Welcome{
-		Welcome: &protocol.Welcome{ProtocolVersion: protocolVersion, PlayerId: id, StaticColliders: sceneGeometry(), PlayerHalfExtent: playerHalfExtent},
+		Welcome: &protocol.Welcome{ProtocolVersion: protocolVersion, PlayerId: id},
 	}}); err != nil {
 		return err
 	}

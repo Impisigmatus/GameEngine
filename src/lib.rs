@@ -10,6 +10,7 @@ mod math;
 mod network;
 mod physics2d;
 mod renderer;
+mod scene;
 mod sprite;
 mod text;
 mod timing;
@@ -27,6 +28,10 @@ pub use input::{
 pub use math::{Mat4, OrthographicCamera, Quat, Transform, Vec2, Vec3};
 pub use physics2d::{Aabb2, Collider2d, Physics2d, RayHit2d, RigidBody2d};
 pub use renderer::{DebugLine2d, FrameStatus, Mesh, RenderError, Renderer, Vertex};
+pub use scene::{
+    PrefabDocument, SceneDocument, SceneError, SceneInstance, SceneNode, SceneNodeComponents,
+    WorldTransform,
+};
 pub use sprite::Sprite;
 pub use text::TextRun;
 

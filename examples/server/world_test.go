@@ -13,7 +13,7 @@ func TestWorldAppliesHorizontalMovementAndExpiresInput(t *testing.T) {
 	id, snapshots := w.join()
 	now := time.Now()
 	start := *w.players[id]
-	if !w.input(id, &protocol.InputCommand{Horizontal: 1, Vertical: 1}, now) {
+	if !w.input(id, &protocol.InputCommand{Horizontal: 1}, now) {
 		t.Fatal("valid input rejected")
 	}
 	w.advance(now.Add(tickInterval))
@@ -53,11 +53,11 @@ func TestWorldJoinAndLeaveAppearInNextSnapshot(t *testing.T) {
 }
 
 func TestPlayerStopsAtFloorWallAndThinPlatform(t *testing.T) {
-	floor := sceneColliders[0]
-	wall := sceneColliders[2]
-	p := player{x: 1.0, y: 0.55}
+	floor := levels[0].colliders[0]
+	wall := levels[0].colliders[2]
+	p := player{x: 1.25, y: 0.55}
 	for range 40 {
-		advancePlayer(&p, sceneColliders[:], tickInterval.Seconds(), 1)
+		advancePlayer(&p, levels[0].colliders, tickInterval.Seconds(), 1)
 	}
 	if p.x != wall.minX-playerHalfExtent || p.y != floor.maxY+playerHalfExtent || p.vy != 0 {
 		t.Fatalf("player did not settle at wall and floor: %+v", p)
@@ -78,7 +78,7 @@ func TestAllSpawnSlotsClearScene(t *testing.T) {
 			t.Fatal("expected an available slot")
 		}
 		p := w.players[id]
-		for _, box := range sceneColliders {
+		for _, box := range levels[0].colliders {
 			if p.x > box.minX-playerHalfExtent && p.x < box.maxX+playerHalfExtent &&
 				p.y > box.minY-playerHalfExtent && p.y < box.maxY+playerHalfExtent {
 				t.Fatalf("spawn %d overlaps collider %+v", p.slot, box)

@@ -3,13 +3,14 @@ use std::{path::Path, time::Instant};
 use game_engine::{
     AssetEvent, AssetId, AssetRequestId, AssetStore, Collider2d, Context, DebugLine2d, Entity,
     FrameStatus, Game, InputButton, KeyCode, MouseButton, OrthographicCamera, PhysicalSize,
-    Physics2d, Quat, Renderer, RigidBody2d, Sprite, Transform, Vec2, Vec3, World,
+    Physics2d, Quat, Renderer, RigidBody2d, SceneInstance, Transform, Vec2, World,
 };
 
 use crate::{
     audio_demo::AudioDemo,
     multiplayer::Multiplayer,
-    network::{NetworkClient, NetworkEvent, protocol::InputCommand},
+    network::{NetworkClient, NetworkEvent},
+    scene_demo::{LEVELS, LocalScene},
     ui_demo::DemoUi,
 };
 
@@ -22,8 +23,6 @@ pub(crate) const ROTATE_LEFT: &str = "rotate_left";
 pub(crate) const ROTATE_RIGHT: &str = "rotate_right";
 pub(crate) const SCALE_DOWN: &str = "scale_down";
 pub(crate) const SCALE_UP: &str = "scale_up";
-
-const PLAYER_START: Vec3 = Vec3::new(-0.55, 0.65, 0.0);
 
 const CAMERA: OrthographicCamera = OrthographicCamera {
     position: Vec2::ZERO,
@@ -160,6 +159,9 @@ pub(crate) struct ExampleGame {
     physics: Physics2d,
     show_physics: bool,
     player: Option<Entity>,
+    scene: SceneInstance,
+    scene_index: Option<usize>,
+    player_spawn: Transform,
     first_frame: bool,
     alternate_color: bool,
     last_focus: Option<bool>,
@@ -183,8 +185,7 @@ impl ExampleGame {
         };
         for event in client.events.try_iter() {
             match event {
-                NetworkEvent::Connected(id, geometry) => {
-                    self.multiplayer.geometry = Some(geometry);
+                NetworkEvent::Connected(id) => {
                     self.multiplayer.own_id = Some(id);
                     println!("Connected to game server as player {id}.");
                 }
@@ -215,58 +216,24 @@ impl ExampleGame {
 }
 
 impl ExampleGame {
-    fn spawn_local_player(&mut self, texture: AssetId) {
-        let player = self.world.spawn();
-        for (entity, position, size, body, layer) in [
-            (
-                self.world.spawn(),
-                Vec3::new(0.0, -0.8, 0.0),
-                Vec2::new(3.0, 0.22),
-                RigidBody2d::static_body(),
-                0,
-            ),
-            (
-                self.world.spawn(),
-                Vec3::new(0.55, -0.49, 0.0),
-                Vec2::new(0.25, 0.4),
-                RigidBody2d::static_body(),
-                0,
-            ),
-            (
-                player,
-                PLAYER_START,
-                Vec2::splat(0.24),
-                RigidBody2d::dynamic(),
-                1,
-            ),
-        ] {
-            self.world
-                .insert(
-                    entity,
-                    Transform {
-                        position,
-                        ..Default::default()
-                    },
-                )
-                .expect("new entity is alive");
-            self.world
-                .insert(
-                    entity,
-                    Sprite {
-                        texture,
-                        size,
-                        layer,
-                    },
-                )
-                .expect("new entity is alive");
-            self.world
-                .insert(entity, Collider2d::new(size * 0.5).expect("positive size"))
-                .expect("new entity is alive");
-            self.world
-                .insert(entity, body)
-                .expect("new entity is alive");
+    fn load_local_scene(&mut self, index: usize) {
+        let Some(resources) = &mut self.resources else {
+            return;
+        };
+        let Some(texture) = resources.texture() else {
+            return;
+        };
+        match LocalScene::load(&mut resources.store, texture, index) {
+            Ok(level) => {
+                self.world = level.world;
+                self.player = Some(level.player);
+                self.player_spawn = level.spawn;
+                self.scene = level.instance;
+                self.scene_index = Some(index);
+                println!("Loaded scene: {}", LEVELS[index].1);
+            }
+            Err(error) => eprintln!("Could not load {}: {error:#}", LEVELS[index].0),
         }
-        self.player = Some(player);
     }
 
     fn debug_lines(&self, ctx: &Context) -> Vec<DebugLine2d> {
@@ -275,6 +242,11 @@ impl ExampleGame {
                 .colliders
                 .iter()
                 .flat_map(|bounds| collider_lines(bounds.min(), bounds.max(), [0.2, 1.0, 0.2]))
+                .chain(collider_lines(
+                    scene.exit.min(),
+                    scene.exit.max(),
+                    [1.0, 0.7, 0.04],
+                ))
                 .collect();
         }
         if !self.show_physics {
@@ -361,10 +333,8 @@ impl Game for ExampleGame {
             axis(MOVE_RIGHT, MOVE_LEFT)
         };
         if let Some(client) = &self.network {
-            let command = InputCommand {
-                horizontal: i32::from(horizontal),
-                vertical: 0,
-            };
+            let jump = !menu_blocks && input.action(MOVE_UP).pressed;
+            let command = self.multiplayer.command(i32::from(horizontal), jump);
             client.set_input(command);
             return;
         }
@@ -389,10 +359,7 @@ impl Game for ExampleGame {
             .get_mut::<Transform>(player)
             .expect("player has transform");
         if reset {
-            *transform = Transform {
-                position: PLAYER_START,
-                ..Default::default()
-            };
+            *transform = self.player_spawn;
         }
         let rotation = f32::from(axis(ROTATE_LEFT, ROTATE_RIGHT));
         if rotation != 0.0 {
@@ -406,14 +373,17 @@ impl Game for ExampleGame {
             transform.scale.y = size;
         }
         self.physics.step(&mut self.world, timestep);
+        if let Err(error) = self.scene.update_transforms(&mut self.world) {
+            eprintln!("Could not update scene transforms: {error:#}");
+        }
     }
 
     fn update(&mut self, ctx: &mut Context) {
         if let (Some(resources), Some(renderer)) = (&mut self.resources, &mut self.graphics)
-            && let Some(texture) = resources.poll(renderer, self.audio.as_mut())
+            && resources.poll(renderer, self.audio.as_mut()).is_some()
             && self.local_mode
         {
-            self.spawn_local_player(texture);
+            self.load_local_scene(0);
         }
         self.poll_network();
         let input = ctx.input();
@@ -421,13 +391,22 @@ impl Game for ExampleGame {
         if menu.blocks_gameplay
             && let Some(client) = &self.network
         {
-            client.set_input(InputCommand::default());
+            client.set_input(self.multiplayer.command(0, false));
         }
         if menu.quit {
             ctx.request_exit();
             return;
         }
 
+        if !menu.blocks_gameplay
+            && self.local_mode
+            && input.button(InputButton::Key(KeyCode::Tab)).pressed
+        {
+            self.load_local_scene(
+                self.scene_index
+                    .map_or(0, |index| (index + 1) % LEVELS.len()),
+            );
+        }
         if !menu.blocks_gameplay
             && self.local_mode
             && input.button(InputButton::Key(KeyCode::F1)).pressed
@@ -492,18 +471,27 @@ impl Game for ExampleGame {
             .as_ref()
             .map_or("LOADING SPRITES", |resources| resources.asset_status);
         let mode = if self.local_mode {
-            "LOCAL".to_owned()
+            self.scene_index
+                .map_or("LOCAL", |index| LEVELS[index].1)
+                .to_owned()
         } else if self.multiplayer.own_id.is_some() {
-            format!("ONLINE / {} PLAYERS", self.multiplayer.player_count())
+            format!(
+                "ONLINE / {} PLAYERS / LEVEL {}",
+                self.multiplayer.player_count(),
+                self.multiplayer
+                    .geometry
+                    .as_ref()
+                    .map_or(0, |scene| scene.id)
+            )
         } else if self.network.is_some() {
             "CONNECTING".to_owned()
         } else {
             "DISCONNECTED".to_owned()
         };
         let controls = if self.local_mode {
-            "ARROWS: MOVE  R: RESET  F1: COLLIDERS"
+            "ARROWS: MOVE  R: RESET  F1: COLLIDERS  TAB: LEVEL"
         } else {
-            "LEFT AND RIGHT: MOVE"
+            "LEFT RIGHT: MOVE  UP: JUMP  GOLD: EXIT"
         };
         let caption = format!(
             "{mode}   FPS: {:.0}\n{status}   ESC: MENU\n{controls}",
@@ -549,5 +537,52 @@ impl Game for ExampleGame {
             }
         }
         println!("Game closed.");
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn failed_scene_transition_keeps_the_active_world() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("game-engine-scene-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        for file in ["level-one.json", "beacon.json", "diamond.png"] {
+            fs::copy(original.join(file), root.join(file)).unwrap();
+        }
+        fs::write(root.join("level-two.json"), b"broken scene").unwrap();
+        let mut store = AssetStore::new(root.clone());
+        let texture = store.load("diamond.png").unwrap();
+        let mut game = ExampleGame {
+            local_mode: true,
+            resources: Some(Resources {
+                store,
+                window_ready: None,
+                diamond_request: None,
+                diamond: Some(texture),
+                asset_status: "SPRITES READY",
+                uploaded: true,
+            }),
+            ..ExampleGame::default()
+        };
+        game.load_local_scene(0);
+        let player = game.player.unwrap();
+        game.load_local_scene(1);
+        assert_eq!(game.scene_index, Some(0));
+        assert_eq!(game.player, Some(player));
+        assert!(game.world.contains(player));
+        drop(game);
+        fs::remove_dir_all(root).unwrap();
     }
 }

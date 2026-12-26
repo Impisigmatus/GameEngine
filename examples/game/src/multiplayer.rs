@@ -18,6 +18,8 @@ struct Player {
 #[derive(Default)]
 pub(crate) struct Multiplayer {
     pub(crate) own_id: Option<u64>,
+    pub(crate) transition: u64,
+    jump_sequence: u64,
     pub(crate) geometry: Option<SceneGeometry>,
     players: HashMap<u64, Player>,
     last_snapshot: Option<(u64, Instant)>,
@@ -25,6 +27,21 @@ pub(crate) struct Multiplayer {
 }
 
 impl Multiplayer {
+    pub(crate) fn command(
+        &mut self,
+        horizontal: i32,
+        pressed: bool,
+    ) -> crate::network::protocol::InputCommand {
+        if pressed {
+            self.jump_sequence += 1;
+        }
+        crate::network::protocol::InputCommand {
+            horizontal,
+            transition: self.transition,
+            jump_sequence: self.jump_sequence,
+        }
+    }
+
     pub(crate) fn player_count(&self) -> usize {
         self.players.len()
     }
@@ -36,6 +53,31 @@ impl Multiplayer {
         world: &mut World,
         texture: AssetId,
     ) {
+        if snapshot.transition < self.transition
+            || self
+                .last_snapshot
+                .is_some_and(|(tick, _)| snapshot.tick <= tick)
+        {
+            return;
+        }
+        if self.geometry.is_none() || snapshot.transition != self.transition {
+            let Some(geometry) = snapshot
+                .scene
+                .as_ref()
+                .and_then(|scene| SceneGeometry::from_scene(scene).ok())
+            else {
+                eprintln!("Rejected invalid network scene");
+                return;
+            };
+            self.clear(world);
+            self.transition = snapshot.transition;
+            self.jump_sequence = 0;
+            println!(
+                "Network scene {} (transition {})",
+                geometry.id, self.transition
+            );
+            self.geometry = Some(geometry);
+        }
         self.blend_time = self.last_snapshot.map_or(SERVER_TICK, |(tick, _)| {
             SERVER_TICK * (snapshot.tick.saturating_sub(tick).clamp(1, 2) as u32)
         });

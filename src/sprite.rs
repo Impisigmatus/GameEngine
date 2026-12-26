@@ -359,7 +359,7 @@ impl SpriteRenderer {
         let mut draws = Vec::new();
         let vertex_limit = (device.limits().max_buffer_size / size_of::<SpriteVertex>() as u64)
             .min(u64::from(u32::MAX)) as usize;
-        for (_, sprite, transform) in sprites {
+        for (entity, sprite, transform) in sprites {
             let texture = self
                 .textures
                 .get(&sprite.texture)
@@ -378,7 +378,10 @@ impl SpriteRenderer {
                 group,
                 quad_vertices(
                     sprite.size,
-                    view_projection * transform.matrix(),
+                    view_projection
+                        * world
+                            .get::<crate::WorldTransform>(entity)
+                            .map_or_else(|| transform.matrix(), |world| world.0),
                     uv,
                     [1.0; 4],
                 ),
