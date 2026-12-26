@@ -435,6 +435,23 @@ mod tests {
         .expect("expected world snapshot")
     }
 
+    async fn drive_until(
+        client: &mut NetworkClient,
+        command: InputCommand,
+        predicate: impl Fn(&WorldSnapshot) -> bool,
+    ) -> WorldSnapshot {
+        let input = client.input.clone();
+        tokio::select! {
+            snapshot = wait_for_snapshot(client, predicate) => snapshot,
+            _ = async {
+                loop {
+                    input.send_replace(Some((command, Instant::now())));
+                    time::sleep(INPUT_INTERVAL).await;
+                }
+            } => unreachable!(),
+        }
+    }
+
     fn connected_id(client: &NetworkClient) -> u64 {
         match client.events.recv_timeout(HANDSHAKE_TIMEOUT).unwrap() {
             NetworkEvent::Connected(id) => id,
@@ -501,18 +518,15 @@ mod tests {
         assert!(joined.tick > landed.tick);
         assert_eq!(joined.scene, initial.scene);
 
-        let input = client.input.clone();
-        let moved = tokio::select! {
-            snapshot = wait_for_snapshot(&mut client, |snapshot| {
-                position(snapshot, first).is_some_and(|(x, _)| (x - wall).abs() < 1e-5)
-            }) => snapshot,
-            _ = async {
-                loop {
-                    input.send_replace(Some((InputCommand { horizontal: -1, ..Default::default() }, Instant::now())));
-                    time::sleep(INPUT_INTERVAL).await;
-                }
-            } => unreachable!(),
-        };
+        let moved = drive_until(
+            &mut client,
+            InputCommand {
+                horizontal: -1,
+                ..Default::default()
+            },
+            |snapshot| position(snapshot, first).is_some_and(|(x, _)| (x - wall).abs() < 1e-5),
+        )
+        .await;
         let (moved_x, moved_y) = position(&moved, first).unwrap();
         assert!((moved_y - floor).abs() < 1e-5);
         wait_for_snapshot(&mut second_client, |snapshot| {
@@ -530,6 +544,74 @@ mod tests {
         })
         .await;
         assert_eq!(position(&later, first), position_at_stop);
+
+        // Approach the platform, then jump from beside it. The other
+        // client remains idle throughout both transitions.
+        let mut current = stopped;
+        for (visit, horizontal) in [(0, 1), (1, -1)] {
+            let scene = SceneGeometry::from_scene(current.scene.as_ref().unwrap()).unwrap();
+            let platform = scene.colliders[3];
+            let side = if horizontal > 0 {
+                platform.min().x - scene.player_half_extent
+            } else {
+                platform.max().x + scene.player_half_extent
+            };
+            let mut command = InputCommand {
+                horizontal,
+                transition: visit,
+                jump_sequence: 0,
+            };
+            let takeoff = side - horizontal as f32 * 0.25;
+            drive_until(&mut client, command, |snapshot| {
+                position(snapshot, first).is_some_and(|(x, y)| {
+                    (x - takeoff) * horizontal as f32 >= 0.0 && (y - floor).abs() < 1e-5
+                })
+            })
+            .await;
+            command.horizontal = 0;
+            command.jump_sequence = 1;
+            drive_until(&mut client, command, |snapshot| {
+                snapshot.transition == visit
+                    && position(snapshot, first)
+                        .is_some_and(|(_, y)| y > platform.max().y + scene.player_half_extent)
+            })
+            .await;
+            command.horizontal = horizontal;
+            let exit_center = (scene.exit.min().x + scene.exit.max().x) * 0.5;
+            let over_exit = drive_until(&mut client, command, |snapshot| {
+                snapshot.transition > visit
+                    || position(snapshot, first)
+                        .is_some_and(|(x, _)| (x - exit_center) * horizontal as f32 >= 0.0)
+            })
+            .await;
+            command.horizontal = 0;
+            current = if over_exit.transition > visit {
+                over_exit
+            } else {
+                drive_until(&mut client, command, |snapshot| {
+                    snapshot.transition == visit + 1
+                })
+                .await
+            };
+            let other = wait_for_snapshot(&mut second_client, |s| s.transition == visit + 1).await;
+            assert_eq!(current.scene, other.scene);
+            assert_ne!(current.scene.as_ref().unwrap().id, scene.id);
+            for player in [first, second] {
+                assert!(position(&current, player).is_some());
+                assert!(position(&other, player).is_some());
+            }
+            if visit == 0 {
+                let (mut late, late_worker) = NetworkClient::start(address).unwrap();
+                let third = connected_id(&late);
+                let joined = wait_for_snapshot(&mut late, |s| position(s, third).is_some()).await;
+                assert_eq!(joined.transition, current.transition);
+                assert_eq!(joined.scene, current.scene);
+                assert_eq!(joined.players.len(), 3);
+                drop(late);
+                late_worker.join().unwrap();
+            }
+        }
+        assert_eq!(current.scene, initial.scene);
 
         drop(second_client);
         second_worker.join().unwrap();

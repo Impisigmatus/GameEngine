@@ -86,3 +86,79 @@ func TestAllSpawnSlotsClearScene(t *testing.T) {
 		}
 	}
 }
+
+func TestJumpSequenceAndCeiling(t *testing.T) {
+	w := world{players: make(map[uint64]*player)}
+	id, _ := w.join()
+	p := w.players[id]
+	now := time.Now()
+	for range 30 {
+		w.advance(now)
+	}
+	floor := p.y
+	if !p.grounded {
+		t.Fatal("expected grounded spawn after falling")
+	}
+	// Repeated input samples between server ticks must preserve a short press.
+	for range 3 {
+		w.input(id, &protocol.InputCommand{JumpSequence: 1}, now)
+	}
+	w.advance(now)
+	if p.y <= floor || p.grounded {
+		t.Fatal("jump did not leave the floor")
+	}
+	rising := p.vy
+	w.input(id, &protocol.InputCommand{JumpSequence: 2}, now)
+	w.advance(now)
+	if p.vy >= rising {
+		t.Fatal("airborne jump changed vertical velocity")
+	}
+	for range 40 {
+		w.input(id, &protocol.InputCommand{JumpSequence: 2}, now)
+		w.advance(now)
+	}
+	if p.y != floor || !p.grounded {
+		t.Fatal("replayed jump after landing")
+	}
+	ceiling := aabb2{-1, 0.2, 1, 0.25}
+	airborne := player{vy: jumpSpeed}
+	advancePlayer(&airborne, []aabb2{ceiling}, tickInterval.Seconds(), 0)
+	if airborne.y != ceiling.minY-playerHalfExtent || airborne.vy != 0 || airborne.grounded {
+		t.Fatalf("ceiling should stop ascent without grounding: %+v", airborne)
+	}
+}
+
+func TestGroupTransitionAndStaleCommands(t *testing.T) {
+	w := world{players: make(map[uint64]*player)}
+	first, firstSnapshots := w.join()
+	second, secondSnapshots := w.join()
+	now := time.Now()
+	for visit := uint64(0); visit < 2; visit++ {
+		scene := w.currentLevel()
+		p := w.players[first]
+		p.x, p.y = (scene.exit.minX+scene.exit.maxX)/2, scene.exit.minY+playerHalfExtent+0.001
+		p.vy = -1
+		w.input(second, &protocol.InputCommand{Horizontal: 1, Transition: visit}, now)
+		w.advance(now)
+		snapshot := (<-firstSnapshots).GetWorldSnapshot()
+		if snapshot != (<-secondSnapshots).GetWorldSnapshot() || snapshot.Transition != visit+1 ||
+			snapshot.Scene.Id != uint32(2-visit) || len(snapshot.Players) != 2 {
+			t.Fatalf("inconsistent transition: %v", snapshot)
+		}
+		for _, id := range []uint64{first, second} {
+			p := w.players[id]
+			x, y := w.currentLevel().spawn(p.slot)
+			if p.x != x || p.y != y || p.vy != 0 || p.horizontal != 0 || p.grounded {
+				t.Fatalf("player %d not reset: %+v", id, p)
+			}
+		}
+		w.input(first, &protocol.InputCommand{Horizontal: -1, JumpSequence: 5, Transition: visit}, now)
+		if p.horizontal != 0 || p.jumpPending {
+			t.Fatal("accepted input from previous visit")
+		}
+	}
+	before := *w.players[first]
+	if w.switchLevel(level{}) || w.transition != 2 || *w.players[first] != before {
+		t.Fatal("invalid scene must preserve current world")
+	}
+}
