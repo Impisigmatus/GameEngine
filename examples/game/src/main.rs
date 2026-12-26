@@ -1,18 +1,15 @@
-mod audio_demo;
-mod example_game;
-mod lobby_ui;
+mod audio;
+mod game;
 mod multiplayer;
-mod network;
-mod prediction;
-mod scene_demo;
-mod ui_demo;
+mod scenes;
+mod ui;
 
 use game_engine::{Engine, InputButton, KeyCode, MouseButton};
 use winit::window::Theme;
 
-use network::NetworkClient;
+use multiplayer::network::NetworkClient;
 
-use example_game::{
+use game::{
     CHANGE_COLOR, ExampleGame, MOVE_DOWN, MOVE_LEFT, MOVE_RIGHT, MOVE_UP, ROTATE_LEFT,
     ROTATE_RIGHT, SCALE_DOWN, SCALE_UP,
 };

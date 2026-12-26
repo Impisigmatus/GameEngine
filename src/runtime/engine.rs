@@ -12,11 +12,9 @@ use winit::{
     window::{Theme, Window, WindowId},
 };
 
-use crate::{
-    input::{InputButton, InputState},
-    renderer::RenderError,
-    timing::Timing,
-};
+use crate::{InputButton, InputState, RenderError};
+
+use super::timing::Timing;
 
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 

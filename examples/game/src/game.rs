@@ -11,15 +11,15 @@ use game_engine::{
 };
 
 use crate::{
-    audio_demo::AudioDemo,
-    lobby_ui::LobbyUi,
+    audio::AudioDemo,
     multiplayer::Multiplayer,
-    network::{
+    multiplayer::network::{
         NetworkClient, NetworkEvent, TILE_COUNT,
         protocol::{LobbyCommand, lobby_command::Action},
     },
-    scene_demo::{LEVELS, LocalScene},
-    ui_demo::DemoUi,
+    scenes::{LEVELS, LocalScene},
+    ui::hud::DemoUi,
+    ui::lobby::LobbyUi,
 };
 
 pub(crate) const CHANGE_COLOR: &str = "change_color";
@@ -48,9 +48,9 @@ impl Resources {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mut store = AssetStore::new(root);
         let sprite_file = if local_mode {
-            "diamond.png"
+            "textures/diamond.png"
         } else {
-            "player-animation.png"
+            "textures/player-animation.png"
         };
         let sprite_request = store
             .request_load(sprite_file)
@@ -62,13 +62,13 @@ impl Resources {
             None
         } else {
             store
-                .request_load("terrain.png")
+                .request_load("textures/terrain.png")
                 .map_err(|error| {
                     eprintln!("Could not request the tileset: {error}");
                 })
                 .ok()
         };
-        if let Err(error) = store.request_load("window-ready.txt") {
+        if let Err(error) = store.request_load("text/window-ready.txt") {
             eprintln!("Could not request the window message: {error}");
         }
         if let Some(audio) = audio {
@@ -770,12 +770,18 @@ mod scene_tests {
             std::env::temp_dir().join(format!("game-engine-scene-{}-{stamp}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
-        for file in ["level-one.json", "beacon.json", "diamond.png"] {
-            fs::copy(original.join(file), root.join(file)).unwrap();
+        for file in [
+            "scenes/level-one.json",
+            "prefabs/beacon.json",
+            "textures/diamond.png",
+        ] {
+            let destination = root.join(file);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::copy(original.join(file), destination).unwrap();
         }
-        fs::write(root.join("level-two.json"), b"broken scene").unwrap();
+        fs::write(root.join("scenes/level-two.json"), b"broken scene").unwrap();
         let mut store = AssetStore::new(root.clone());
-        let texture = store.load("diamond.png").unwrap();
+        let texture = store.load("textures/diamond.png").unwrap();
         let mut game = ExampleGame {
             local_mode: true,
             resources: Some(Resources {

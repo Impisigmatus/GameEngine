@@ -6,8 +6,9 @@ use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::{
     AssetId, AssetStore, Mat4, OrthographicCamera, TextRun, UiFrame, UiResponse, Vec2, World,
-    sprite::{Overlay, SpriteRenderer},
 };
+
+use super::render_2d::sprite::{Overlay, SpriteRenderer};
 
 const TRANSFORM_SIZE: u64 = size_of::<[f32; 16]>() as u64;
 
@@ -174,7 +175,7 @@ impl Renderer {
         });
 
         tracing::debug!(adapter = ?adapter.get_info(), "created GPU device");
-        let shader = device.create_shader_module(wgpu::include_wgsl!("renderer.wgsl"));
+        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/mesh.wgsl"));
         let transform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("model-view-projection uniform"),
             size: TRANSFORM_SIZE,

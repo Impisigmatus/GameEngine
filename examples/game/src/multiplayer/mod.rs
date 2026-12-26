@@ -1,3 +1,6 @@
+pub(crate) mod network;
+mod prediction;
+
 use std::{
     collections::HashMap,
     sync::OnceLock,
@@ -9,9 +12,9 @@ use game_engine::{
     Transform, Vec2, World,
 };
 
-use crate::prediction::Prediction;
+use self::prediction::Prediction;
 
-use crate::network::{
+use crate::multiplayer::network::{
     SceneGeometry, decode_bounds,
     protocol::{InputCommand, PlayerMotion, WorldSnapshot},
 };
@@ -387,12 +390,12 @@ mod tests {
 
     #[test]
     fn snapshots_keep_the_active_frame_and_transitions_restart_animation() {
-        use crate::network::protocol::{PlayerState, Scene, StaticCollider2d};
+        use crate::multiplayer::network::protocol::{PlayerState, Scene, StaticCollider2d};
         use game_engine::AssetStore;
 
         let mut store =
             AssetStore::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"));
-        let texture = store.load("player-animation.png").unwrap();
+        let texture = store.load("textures/player-animation.png").unwrap();
         let now = Instant::now();
         let bounds = StaticCollider2d {
             min_x: 0.0,
@@ -408,7 +411,7 @@ mod tests {
                 static_colliders: vec![bounds],
                 player_half_extent: 0.14,
                 exit: Some(bounds),
-                tilemap: Some(crate::network::test_tilemap()),
+                tilemap: Some(crate::multiplayer::network::test_tilemap()),
                 crouched_half_height: 0.075,
                 ..Default::default()
             }),

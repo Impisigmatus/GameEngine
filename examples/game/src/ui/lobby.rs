@@ -4,11 +4,11 @@ use game_engine::{
 };
 
 use crate::{
-    network::{
+    multiplayer::network::{
         LobbyView,
         protocol::{LobbyCommand, lobby_command::Action},
     },
-    ui_demo::centered_label,
+    ui::hud::centered_label,
 };
 
 const ROOMS_PER_PAGE: usize = 5;

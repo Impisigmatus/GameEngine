@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use game_engine::{Aabb2, Vec2};
 
-use crate::network::{
+use crate::multiplayer::network::{
     SceneGeometry,
     protocol::{InputCommand, PlayerMotion, PredictionState},
 };
@@ -310,10 +310,10 @@ fn step(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::{protocol::Scene, test_tilemap};
+    use crate::multiplayer::network::{protocol::Scene, test_tilemap};
 
     fn test_scene() -> SceneGeometry {
-        let floor = crate::network::protocol::StaticCollider2d {
+        let floor = crate::multiplayer::network::protocol::StaticCollider2d {
             min_x: -1.0,
             min_y: -0.85,
             max_x: 1.0,
@@ -372,7 +372,10 @@ mod tests {
 
     #[test]
     fn replay_matches_shared_go_physics_cases() {
-        let cases = include_str!("../../proto/prediction-cases.txt");
+        let cases = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../proto/prediction-cases.txt"
+        ));
         for line in cases.lines().filter(|line| !line.starts_with('#')) {
             let fields: Vec<_> = line.split_whitespace().collect();
             let number = |i: usize| fields[i].parse::<f64>().unwrap();

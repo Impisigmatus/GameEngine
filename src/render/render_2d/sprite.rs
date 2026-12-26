@@ -4,9 +4,12 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     Animator, AssetId, Entity, Mat4, PhysicalSize, RenderError, TextRun, Transform, UiFrame,
-    UiItem, UiPanel, UiRect, UiResponse, Vec2, World,
+    UiItem, UiPanel, UiRect, UiResponse, Vec2, World, logical_viewport,
+};
+
+use super::{
     atlas::{AtlasLayout, Rect, pad_image},
-    logical_viewport, text,
+    text,
 };
 
 const ATLAS_EXTENT: u32 = 512;
@@ -95,7 +98,7 @@ impl SpriteDraws<'_> {
 
 impl SpriteRenderer {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("sprite.wgsl"));
+        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/sprite.wgsl"));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nearest sprite sampler"),
             ..Default::default()
@@ -633,7 +636,10 @@ mod tests {
     use super::*;
     use crate::AssetStore;
 
-    const PNG: &[u8] = include_bytes!("../examples/game/resources/diamond.png");
+    const PNG: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/game/resources/textures/diamond.png"
+    ));
 
     #[test]
     fn png_decodes_opaque_translucent_and_transparent_pixels() {
@@ -651,7 +657,7 @@ mod tests {
         let mut assets = AssetStore::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/game/resources"),
         );
-        let texture = assets.load("diamond.png").unwrap();
+        let texture = assets.load("textures/diamond.png").unwrap();
         let mut world = World::new();
         let first = world.spawn();
         let second = world.spawn();

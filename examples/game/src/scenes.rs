@@ -5,8 +5,8 @@ use game_engine::{
 use serde::Deserialize;
 
 pub(crate) const LEVELS: [(&str, &str); 2] = [
-    ("level-one.json", "LEVEL ONE"),
-    ("level-two.json", "LEVEL TWO"),
+    ("scenes/level-one.json", "LEVEL ONE"),
+    ("scenes/level-two.json", "LEVEL TWO"),
 ];
 
 #[derive(Deserialize)]
@@ -38,7 +38,7 @@ impl LocalScene {
         level: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let scene = SceneDocument::<NodeData>::from_json(&read(store, LEVELS[level].0)?)?;
-        let prefab = PrefabDocument::<NodeData>::from_json(&read(store, "beacon.json")?)?;
+        let prefab = PrefabDocument::<NodeData>::from_json(&read(store, "prefabs/beacon.json")?)?;
         let player = scene
             .nodes
             .iter()

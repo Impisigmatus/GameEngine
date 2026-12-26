@@ -31,8 +31,8 @@ impl AudioDemo {
     }
 
     pub(crate) fn request(&mut self, store: &mut AssetStore) {
-        self.music_request = request(store, "music.wav");
-        self.effect_request = request(store, "effect.wav");
+        self.music_request = request(store, "audio/music.wav");
+        self.effect_request = request(store, "audio/effect.wav");
     }
 
     pub(crate) fn loaded(
