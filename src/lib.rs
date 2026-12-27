@@ -16,6 +16,7 @@ pub use render::render_2d::animation::{
     AnimationClip, AnimationError, AnimationPlayback, Animator, SpriteFrame,
 };
 pub use render::render_2d::camera2d::Camera2d;
+pub use render::render_2d::particles::{ParticleBurst2d, ParticleSystem2d};
 pub use runtime::engine::{Context, Engine, EngineError, Game};
 pub use runtime::input::{
     ButtonState, InputButton, InputState, KeyCode, LogicalPosition, MouseButton, PhysicalPosition,

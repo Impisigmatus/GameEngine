@@ -3,8 +3,8 @@ use std::{cell::Cell, collections::HashMap, io::Cursor, ops::Range};
 use wgpu::util::DeviceExt;
 
 use crate::{
-    Animator, AssetId, Entity, Mat4, PhysicalSize, RenderError, TextRun, Transform, UiFrame,
-    UiItem, UiPanel, UiRect, UiResponse, Vec2, World, logical_viewport,
+    Animator, AssetId, Entity, Mat4, ParticleSystem2d, PhysicalSize, RenderError, TextRun,
+    Transform, UiFrame, UiItem, UiPanel, UiRect, UiResponse, Vec2, World, logical_viewport,
 };
 
 use super::{
@@ -359,11 +359,12 @@ impl SpriteRenderer {
             Option<(crate::TilemapDraw<'_>, &crate::OrthographicCamera)>,
         ),
         view_projection: Mat4,
-        overlay: Overlay<'_>,
+        layers: (Overlay<'_>, Option<&ParticleSystem2d>),
         viewport: PhysicalSize<u32>,
         scale_factor: f64,
     ) -> Result<Option<SpriteDraws<'_>>, RenderError> {
         let (world, tilemap) = scene;
+        let (overlay, particles) = layers;
         let mut quads = Vec::new();
         if let Some((tiles, camera)) = tilemap {
             if !tiles.map.matches(tiles.tileset) {
@@ -437,6 +438,22 @@ impl SpriteRenderer {
                 group,
                 quad_vertices(size, view_projection * matrix, uv, [1.0; 4]),
             )?;
+        }
+        if let (Some(font), Some(particles)) = (&self.font, particles) {
+            for (position, size, color) in particles.quads() {
+                append_quad(
+                    &mut vertices,
+                    &mut draws,
+                    vertex_limit,
+                    &font.group,
+                    quad_vertices(
+                        Vec2::splat(size),
+                        view_projection * Mat4::from_translation(position.extend(0.0)),
+                        text::WHITE_UV,
+                        color,
+                    ),
+                )?;
+            }
         }
         let dimensions = logical_viewport(viewport, scale_factor);
         if let Some(font) = &self.font

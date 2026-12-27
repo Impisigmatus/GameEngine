@@ -19,7 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = None;
     let mut title = None;
     let mut audio_enabled = true;
-    const USAGE: &str = "usage: game [--server <ip:port>] [--title <title>] [--no-audio]";
+    let mut particles_enabled = true;
+    let mut frame_stats = false;
+    const USAGE: &str = "usage: game [--server <ip:port>] [--title <title>] [--no-audio] [--no-particles] [--frame-stats]";
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--server" if server.is_none() => {
@@ -27,6 +29,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--title" if title.is_none() => title = Some(args.next().ok_or(USAGE)?),
             "--no-audio" => audio_enabled = false,
+            "--no-particles" => particles_enabled = false,
+            "--frame-stats" => frame_stats = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -53,7 +57,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_action_binding(ROTATE_RIGHT, InputButton::Key(KeyCode::KeyE))
         .with_action_binding(SCALE_DOWN, InputButton::Key(KeyCode::KeyZ))
         .with_action_binding(SCALE_UP, InputButton::Key(KeyCode::KeyX))
-        .run(ExampleGame::new(client, audio_enabled));
+        .run(ExampleGame::new(
+            client,
+            audio_enabled,
+            particles_enabled,
+            frame_stats,
+        ));
     if let Some(worker) = worker {
         worker.join().map_err(|_| "network worker panicked")?;
     }

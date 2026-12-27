@@ -1,3 +1,4 @@
+use game_engine::{ParticleBurst2d, ParticleSystem2d};
 pub(crate) mod network;
 mod prediction;
 
@@ -26,6 +27,7 @@ struct Player {
     from: Vec2,
     target: Vec2,
     motion: PlayerMotion,
+    authoritative_motion: PlayerMotion,
     character: u32,
 }
 
@@ -45,6 +47,7 @@ impl MovingPlatform {
 
 #[derive(Default)]
 pub(crate) struct Multiplayer {
+    pub(crate) particles: ParticleSystem2d,
     pub(crate) own_id: Option<u64>,
     pub(crate) transition: u64,
     jump_sequence: u64,
@@ -238,9 +241,15 @@ impl Multiplayer {
                     from: target,
                     target,
                     motion,
+                    authoritative_motion: motion,
                     character: state.character,
                 }
             });
+            if let Some(burst) = movement_burst(player.authoritative_motion, motion) {
+                self.particles
+                    .emit(target - Vec2::Y * (size.y * 0.5), burst);
+            }
+            player.authoritative_motion = motion;
             player.from = world
                 .get::<Transform>(player.entity)
                 .expect("player has a transform")
@@ -283,6 +292,7 @@ impl Multiplayer {
     pub(crate) fn interpolate(&mut self, now: Instant, elapsed: Duration, world: &mut World) {
         let blend = self.blend_at(now);
         self.prediction.smooth(elapsed.as_secs_f32());
+        self.particles.update(elapsed);
         for (&id, player) in &mut self.players {
             let position = if Some(id) == self.own_id
                 && let (Some(position), Some((crouched, motion)), Some(geometry)) = (
@@ -316,11 +326,36 @@ impl Multiplayer {
         for (_, player) in self.players.drain() {
             world.despawn(player.entity);
         }
+        self.particles.clear();
         *self = Self {
+            particles: std::mem::take(&mut self.particles),
             own_id: self.own_id,
             ..Self::default()
         };
     }
+}
+
+fn movement_burst(previous: PlayerMotion, current: PlayerMotion) -> Option<ParticleBurst2d> {
+    let grounded = |motion| matches!(motion, PlayerMotion::Idle | PlayerMotion::Walk);
+    let takeoff = grounded(previous) && current == PlayerMotion::Jump;
+    let landing = matches!(previous, PlayerMotion::Jump | PlayerMotion::Fall) && grounded(current);
+    if !takeoff && !landing {
+        return None;
+    }
+    Some(ParticleBurst2d {
+        count: if takeoff { 9 } else { 15 },
+        lifetime: Duration::from_millis(if takeoff { 270 } else { 360 }),
+        velocity: Vec2::new(0.0, 0.16),
+        spread: Vec2::new(if takeoff { 0.38 } else { 0.57 }, 0.11),
+        acceleration: Vec2::new(0.0, -0.22),
+        size: [0.026, if takeoff { 0.012 } else { 0.047 }],
+        start_color: if takeoff {
+            [0.42, 0.81, 1.0, 0.94]
+        } else {
+            [1.0, 0.83, 0.46, 0.9]
+        },
+        end_color: [0.52, 0.62, 0.72, 0.0],
+    })
 }
 
 fn set_motion(player: &mut Player, world: &mut World, motion: PlayerMotion, character: u32) {
@@ -437,13 +472,31 @@ mod tests {
         multiplayer.apply(snapshot(3, 0, PlayerMotion::Jump), now, &mut world, texture);
         assert_eq!(world.get::<Animator>(player).unwrap().frame().y, 68);
 
-        multiplayer.apply(snapshot(4, 1, PlayerMotion::Fall), now, &mut world, texture);
+        assert!(!multiplayer.particles.is_empty());
+        multiplayer.particles.update(Duration::from_secs(1));
+        multiplayer.apply(snapshot(3, 0, PlayerMotion::Idle), now, &mut world, texture);
+        multiplayer.apply(snapshot(4, 0, PlayerMotion::Jump), now, &mut world, texture);
+        assert!(multiplayer.particles.is_empty());
+
+        multiplayer.apply(snapshot(5, 0, PlayerMotion::Fall), now, &mut world, texture);
+        assert!(multiplayer.particles.is_empty());
+        multiplayer.apply(snapshot(6, 0, PlayerMotion::Idle), now, &mut world, texture);
+        assert!(!multiplayer.particles.is_empty());
+
+        multiplayer.apply(snapshot(7, 1, PlayerMotion::Fall), now, &mut world, texture);
+        assert!(multiplayer.particles.is_empty());
         assert!(!world.contains(player));
         let player = multiplayer.players[&1].entity;
         let frame = world.get::<Animator>(player).unwrap().frame();
         assert_eq!((frame.x, frame.y), (3, 100));
-        multiplayer.clear(&mut world);
+        let mut outside_interest = snapshot(8, 1, PlayerMotion::Fall);
+        outside_interest.players.clear();
+        multiplayer.apply(outside_interest, now, &mut world, texture);
         assert!(world.get::<Animator>(player).is_none());
+        multiplayer.apply(snapshot(9, 1, PlayerMotion::Idle), now, &mut world, texture);
+        assert!(multiplayer.particles.is_empty());
+        multiplayer.clear(&mut world);
+        assert_eq!(multiplayer.player_count(), 0);
     }
 
     #[test]

@@ -194,6 +194,7 @@ pub(crate) struct ExampleGame {
     resources: Option<Resources>,
     graphics: Option<Renderer>,
     audio_enabled: bool,
+    frame_stats: Option<Vec<Duration>>,
     audio: Option<AudioDemo>,
     ui: DemoUi,
     world: World,
@@ -214,10 +215,21 @@ pub(crate) struct ExampleGame {
 }
 
 impl ExampleGame {
-    pub(crate) fn new(network: Option<NetworkClient>, audio_enabled: bool) -> Self {
+    pub(crate) fn new(
+        network: Option<NetworkClient>,
+        audio_enabled: bool,
+        particles_enabled: bool,
+        frame_stats: bool,
+    ) -> Self {
+        let mut multiplayer = Multiplayer::default();
+        if !particles_enabled {
+            multiplayer.particles = game_engine::ParticleSystem2d::new(0, 1);
+        }
         Self {
             local_mode: network.is_none(),
             audio_enabled,
+            frame_stats: frame_stats.then(Vec::new),
+            multiplayer,
             network,
             ..Self::default()
         }
@@ -710,13 +722,13 @@ impl Game for ExampleGame {
                 tileset,
                 texture: *texture,
             });
-        match renderer.render_tilemap_with_ui(
+        match renderer.render_tilemap_with_particles(
             color,
             (&self.world, tilemap),
             self.camera.projection(),
             &lines,
-            &ui,
-            ui_response,
+            (&ui, ui_response),
+            &self.multiplayer.particles,
         ) {
             Ok(FrameStatus::Presented) => {}
             Ok(FrameStatus::Skipped) => return,
@@ -726,6 +738,27 @@ impl Game for ExampleGame {
             }
         }
 
+        if (self.local_mode || self.lobby_ui.playing())
+            && let Some(samples) = &mut self.frame_stats
+            && !ctx.frame_time().is_zero()
+        {
+            samples.push(ctx.frame_time());
+            if samples.len() == 480 {
+                samples.sort_unstable();
+                let millis = |rank: usize| samples[rank - 1].as_secs_f64() * 1000.0;
+                let late = samples
+                    .iter()
+                    .filter(|sample| **sample > Duration::from_micros(16_667))
+                    .count();
+                println!(
+                    "480 frames: p50={:.2} ms p95={:.2} ms p99={:.2} ms over 16.67 ms={late}",
+                    millis(240),
+                    millis(456),
+                    millis(476),
+                );
+                samples.clear();
+            }
+        }
         if !self.first_frame && !ctx.frame_time().is_zero() {
             self.first_frame = true;
             println!("Frame time: {:?}, FPS: {:.1}", ctx.frame_time(), ctx.fps());

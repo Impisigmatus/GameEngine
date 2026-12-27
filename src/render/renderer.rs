@@ -5,7 +5,8 @@ use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
 use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::{
-    AssetId, AssetStore, Mat4, OrthographicCamera, TextRun, UiFrame, UiResponse, Vec2, World,
+    AssetId, AssetStore, Mat4, OrthographicCamera, ParticleSystem2d, TextRun, UiFrame, UiResponse,
+    Vec2, World,
 };
 
 use super::render_2d::sprite::{Overlay, SpriteRenderer};
@@ -378,7 +379,14 @@ impl Renderer {
         lines: &[DebugLine2d],
         text: &[TextRun<'_>],
     ) -> Result<FrameStatus, RenderError> {
-        self.draw_scene(clear, (world, None), camera, lines, Overlay::Text(text))
+        self.draw_scene(
+            clear,
+            (world, None),
+            camera,
+            lines,
+            Overlay::Text(text),
+            None,
+        )
     }
 
     /// Draw sprites and debug lines followed by UI in logical pixels.
@@ -404,7 +412,27 @@ impl Renderer {
         ui: &UiFrame<'_>,
         response: UiResponse,
     ) -> Result<FrameStatus, RenderError> {
-        self.draw_scene(clear, scene, camera, lines, Overlay::Ui(ui, response))
+        self.draw_scene(clear, scene, camera, lines, Overlay::Ui(ui, response), None)
+    }
+
+    /// Draw a tilemap, sprites, and world-space particles, followed by debug lines and UI.
+    pub fn render_tilemap_with_particles(
+        &mut self,
+        clear: [f64; 4],
+        scene: (&World, Option<crate::TilemapDraw<'_>>),
+        camera: &OrthographicCamera,
+        lines: &[DebugLine2d],
+        ui: (&UiFrame<'_>, UiResponse),
+        particles: &ParticleSystem2d,
+    ) -> Result<FrameStatus, RenderError> {
+        self.draw_scene(
+            clear,
+            scene,
+            camera,
+            lines,
+            Overlay::Ui(ui.0, ui.1),
+            (!particles.is_empty()).then_some(particles),
+        )
     }
 
     fn draw_scene(
@@ -414,6 +442,7 @@ impl Renderer {
         camera: &OrthographicCamera,
         lines: &[DebugLine2d],
         overlay: Overlay<'_>,
+        particles: Option<&ParticleSystem2d>,
     ) -> Result<FrameStatus, RenderError> {
         self.draw_frame(|renderer, frame, size| {
             let view_projection = camera
@@ -430,7 +459,7 @@ impl Renderer {
             } else {
                 Some(renderer.prepare_debug_lines(lines, format, view_projection)?)
             };
-            if !overlay.is_empty() {
+            if !overlay.is_empty() || particles.is_some() {
                 renderer
                     .sprites
                     .ensure_font(&renderer.device, &renderer.queue);
@@ -439,11 +468,14 @@ impl Renderer {
                 &renderer.device,
                 (scene.0, scene.1.as_ref().map(|tiles| (*tiles, camera))),
                 view_projection,
-                if debug.is_some() {
-                    Overlay::Text(&[])
-                } else {
-                    overlay
-                },
+                (
+                    if debug.is_some() {
+                        Overlay::Text(&[])
+                    } else {
+                        overlay
+                    },
+                    particles,
+                ),
                 size,
                 renderer.window.scale_factor(),
             )?;
@@ -452,7 +484,7 @@ impl Renderer {
                     &renderer.device,
                     (&World::new(), None),
                     view_projection,
-                    overlay,
+                    (overlay, None),
                     size,
                     renderer.window.scale_factor(),
                 )?
