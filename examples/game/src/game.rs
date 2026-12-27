@@ -47,7 +47,11 @@ struct Resources {
 
 impl Resources {
     fn request(audio: Option<&mut AudioDemo>, local_mode: bool, lighting_enabled: bool) -> Self {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let root = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|directory| directory.join("resources")))
+            .filter(|directory| directory.is_dir())
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"));
         let mut store = AssetStore::new(root);
         let sprite_file = if local_mode {
             "textures/diamond.png"

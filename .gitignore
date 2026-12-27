@@ -1,4 +1,5 @@
 /target/
+/build/
 .vscode/
 graphify-out/
 *__debug_bin*
