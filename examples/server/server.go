@@ -17,18 +17,19 @@ import (
 )
 
 const (
-	protocolVersion  = 10
+	protocolVersion  = 11
 	maxMessageSize   = 64 * 1024
 	handshakeTimeout = 5 * time.Second
 	idleTimeout      = 8 * time.Second
 	writeTimeout     = 2 * time.Second
 )
 
-func serve(ctx context.Context, listener net.Listener) error {
+func serve(ctx context.Context, listener net.Listener, saves *saveStore) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stopListener := context.AfterFunc(ctx, func() { listener.Close() })
 	var clients sync.WaitGroup
 	lobby := newLobby()
+	lobby.saves = saves
 	clients.Go(func() {
 		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()

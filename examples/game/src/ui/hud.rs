@@ -36,7 +36,7 @@ impl DemoUi {
         let mut connect = false;
         self.response = UiResponse::default();
         if self.menu_open {
-            let frame = menu(viewport(input), online);
+            let frame = menu(viewport(input), online, None);
             self.response = self.state.update(input, &frame);
             match self.response.event {
                 Some(UiEvent::Clicked(RESUME)) => {
@@ -64,7 +64,13 @@ impl DemoUi {
         }
     }
 
-    pub(crate) fn frame<'a>(&self, input: &InputState, hud: &'a str, online: bool) -> UiFrame<'a> {
+    pub(crate) fn frame<'a>(
+        &self,
+        input: &InputState,
+        hud: &'a str,
+        online: bool,
+        save_code: Option<&'a str>,
+    ) -> UiFrame<'a> {
         let viewport = viewport(input);
         let mut frame = UiFrame::default();
         let size = (viewport - Vec2::splat(16.0)).min(Vec2::new(440.0, 60.0));
@@ -90,7 +96,7 @@ impl DemoUi {
         }
 
         if self.menu_open {
-            frame.items.extend(menu(viewport, online).items);
+            frame.items.extend(menu(viewport, online, save_code).items);
         }
         frame
     }
@@ -123,7 +129,7 @@ pub(crate) fn centered_label(text: &str, rect: UiRect, max_scale: f32) -> TextRu
     )
 }
 
-fn menu(viewport: Vec2, online: bool) -> UiFrame<'static> {
+fn menu(viewport: Vec2, online: bool, save_code: Option<&str>) -> UiFrame<'_> {
     let mut frame = UiFrame::default();
     let size = (viewport - Vec2::splat(16.0)).min(Vec2::new(280.0, 232.0));
     if !size.cmpgt(Vec2::ZERO).all() {
@@ -147,9 +153,26 @@ fn menu(viewport: Vec2, online: bool) -> UiFrame<'static> {
         color: PANEL_COLOR,
     }));
     if let Some(title) = column.row(0) {
-        frame
-            .items
-            .push(UiItem::Text(centered_label("GAME MENU", title, 2.4)));
+        if let Some(code) = save_code {
+            let half = UiRect {
+                size: title.size * Vec2::new(1.0, 0.5),
+                ..title
+            };
+            let bottom = UiRect {
+                position: half.position + Vec2::Y * half.size.y,
+                ..half
+            };
+            frame
+                .items
+                .push(UiItem::Text(centered_label("PRIVATE SAVE CODE", half, 1.5)));
+            frame
+                .items
+                .push(UiItem::Text(centered_label(code, bottom, 1.5)));
+        } else {
+            frame
+                .items
+                .push(UiItem::Text(centered_label("GAME MENU", title, 2.4)));
+        }
     }
     let buttons: &[(UiId, &str)] = if online {
         &[

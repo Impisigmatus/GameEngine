@@ -1,6 +1,6 @@
 use game_engine::{
-    InputState, UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel, UiRect, UiResponse,
-    UiState, Vec2, logical_viewport,
+    InputButton, InputState, KeyCode, UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel,
+    UiRect, UiResponse, UiState, Vec2, logical_viewport,
 };
 
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
 
 const ROOMS_PER_PAGE: usize = 5;
 const ROOM_WIDGET_BASE: u64 = 32;
+const SAVE_CODE_LEN: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct LobbyUi {
@@ -20,15 +21,18 @@ pub(crate) struct LobbyUi {
     page: usize,
     error: Option<String>,
     pointer: UiState,
+    restore_code: Option<String>,
     pub(crate) response: UiResponse,
 }
 
-#[derive(Clone, Copy)]
 enum Click {
     Command(LobbyCommand),
     Previous,
     Next,
     Quit,
+    OpenRestore,
+    SubmitRestore,
+    CancelRestore,
 }
 
 struct Row {
@@ -43,6 +47,13 @@ impl LobbyUi {
         self.view.as_ref().map_or(0, |view| view.membership)
     }
 
+    pub(crate) fn save_code(&self) -> Option<&str> {
+        self.view
+            .as_ref()
+            .map(|view| view.state.save_code.as_str())
+            .filter(|code| !code.is_empty())
+    }
+
     pub(crate) fn playing(&self) -> bool {
         self.view.as_ref().is_some_and(|view| view.state.playing)
     }
@@ -51,6 +62,7 @@ impl LobbyUi {
         if self.membership() != view.membership || self.playing() != view.state.playing {
             self.error = None;
             self.page = 0;
+            self.restore_code = None;
             self.pointer.cancel();
         }
         let last = view.state.rooms.len().saturating_sub(1) / ROOMS_PER_PAGE;
@@ -64,6 +76,7 @@ impl LobbyUi {
 
     pub(crate) fn disconnected(&mut self) {
         self.view = None;
+        self.restore_code = None;
         self.pointer.cancel();
         self.error("SERVER DISCONNECTED");
     }
@@ -73,6 +86,27 @@ impl LobbyUi {
         input: &InputState,
         player: Option<u64>,
     ) -> (Option<LobbyCommand>, bool) {
+        if let Some(code) = &mut self.restore_code {
+            for character in input.text().chars() {
+                if character == '\u{8}' {
+                    code.pop();
+                    self.error = None;
+                } else if character.is_ascii_hexdigit() && code.len() < SAVE_CODE_LEN {
+                    code.push(character.to_ascii_uppercase());
+                    self.error = None;
+                }
+            }
+            if input.button(InputButton::Key(KeyCode::Escape)).pressed {
+                self.restore_code = None;
+                self.error = None;
+                self.pointer.cancel();
+                self.response = UiResponse::default();
+                return (None, false);
+            }
+            if input.button(InputButton::Key(KeyCode::Enter)).pressed {
+                return (self.restore_command(), false);
+            }
+        }
         let screen = self.screen(player);
         self.response = self.pointer.update(input, &screen.frame(input));
         let Some(UiEvent::Clicked(id)) = self.response.event else {
@@ -81,11 +115,11 @@ impl LobbyUi {
         match screen
             .0
             .iter()
-            .find_map(|row| row.button.filter(|(button, _)| *button == id))
+            .find_map(|row| row.button.as_ref().filter(|(button, _)| *button == id))
         {
             Some((_, Click::Command(command))) => {
                 self.error = None;
-                (Some(command), false)
+                (Some(command.clone()), false)
             }
             Some((_, Click::Previous)) => {
                 self.page = self.page.saturating_sub(1);
@@ -96,17 +130,54 @@ impl LobbyUi {
                 (None, false)
             }
             Some((_, Click::Quit)) => (None, true),
+            Some((_, Click::OpenRestore)) => {
+                self.restore_code = Some(String::new());
+                self.error = None;
+                self.pointer.cancel();
+                (None, false)
+            }
+            Some((_, Click::SubmitRestore)) => (self.restore_command(), false),
+            Some((_, Click::CancelRestore)) => {
+                self.restore_code = None;
+                self.error = None;
+                self.pointer.cancel();
+                (None, false)
+            }
             None => (None, false),
         }
     }
 
+    fn restore_command(&mut self) -> Option<LobbyCommand> {
+        let save_code = self.restore_code.as_ref()?;
+        if save_code.len() != SAVE_CODE_LEN {
+            self.error("ENTER THE 32 CHARACTER SAVE CODE");
+            return None;
+        }
+        self.error = None;
+        Some(LobbyCommand {
+            action: Action::Restore as i32,
+            save_code: save_code.clone(),
+            ..LobbyCommand::default()
+        })
+    }
+
     pub(crate) fn screen(&self, player: Option<u64>) -> LobbyScreen {
         let mut screen = LobbyScreen(Vec::new());
-        if let Some(view) = &self.view {
+        if let Some(code) = &self.restore_code {
+            screen.text("RESTORE SAVED GAME");
+            screen.text(if code.is_empty() {
+                "TYPE SAVE CODE"
+            } else {
+                code
+            });
+            screen.button(10, "RESTORE", Click::SubmitRestore);
+            screen.button(11, "CANCEL", Click::CancelRestore);
+        } else if let Some(view) = &self.view {
             let state = &view.state;
             if state.room_id == 0 {
                 screen.text("MULTIPLAYER LOBBY");
                 screen.command(1, "CREATE ROOM", Action::Create);
+                screen.button(9, "RESTORE SAVE", Click::OpenRestore);
                 screen.character(state.character);
                 let first = self.page * ROOMS_PER_PAGE;
                 if state.rooms.is_empty() {
@@ -135,6 +206,9 @@ impl LobbyUi {
                 }
             } else {
                 screen.text(format!("ROOM {}", state.room_id));
+                if let Some(code) = self.save_code() {
+                    screen.text(format!("SAVE CODE {code}"));
+                }
                 screen.character(state.character);
                 let ready = state
                     .members
@@ -261,9 +335,9 @@ impl LobbyScreen {
         for (index, row) in self.0.iter().enumerate() {
             if let Some(rect) = column.row(index as u32) {
                 let label = centered_label(&row.label, rect, 2.0);
-                if let Some((id, _)) = row.button {
+                if let Some((id, _)) = &row.button {
                     frame.items.push(UiItem::Button(UiButton {
-                        id,
+                        id: *id,
                         rect,
                         label,
                         normal: [0.040, 0.090, 0.165, 1.0],

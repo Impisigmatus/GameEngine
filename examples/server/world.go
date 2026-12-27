@@ -30,6 +30,7 @@ type player struct {
 	slot                  int
 	character             uint32
 	snapshots             chan *protocol.Packet
+	respawnEpoch          uint64
 }
 
 type world struct {
@@ -41,6 +42,7 @@ type world struct {
 	sceneTick    uint64
 	zoneSequence uint64
 	zoneEvents   []*protocol.ZoneEvent
+	checkpoint   int
 }
 
 func (w *world) join() (uint64, <-chan *protocol.Packet, uint64) {
@@ -65,7 +67,7 @@ func (w *world) joinPlayerLocked(id uint64, character uint32) (uint64, <-chan *p
 		if used {
 			continue
 		}
-		x, y := w.currentLevel().spawn(slot)
+		x, y := w.spawn(slot)
 		p := &player{x: x, y: y, slot: slot, character: character, snapshots: make(chan *protocol.Packet, 1)}
 		blocked := false
 		for _, other := range w.players {
@@ -108,7 +110,7 @@ func (w *world) detachPlayer(id uint64) (player, uint64, bool) {
 		w.recordZone(id, false)
 	}
 	delete(w.players, id)
-	return player{x: p.x, y: p.y, crouched: p.crouched, character: p.character, slot: p.slot}, w.transition, true
+	return player{x: p.x, y: p.y, crouched: p.crouched, character: p.character, slot: p.slot, respawnEpoch: p.respawnEpoch}, w.transition, true
 }
 
 func (w *world) restorePlayer(id uint64, saved player, transition uint64) (uint64, <-chan *protocol.Packet, uint64) {
@@ -179,6 +181,7 @@ func (w *world) switchLevel(next level, ids []uint64) bool {
 	}
 	w.transition++
 	w.sceneTick = 0
+	w.checkpoint = 0
 	for _, id := range ids {
 		p := w.players[id]
 		x, y := next.spawn(p.slot)
@@ -220,12 +223,18 @@ func (w *world) advance(now time.Time) {
 		p.setCrouch(crouch, append(obstacles, platform))
 		advancePlayer(p, obstacles, tickInterval.Seconds(), horizontal, scene, platform, previousPlatform)
 		p.acknowledgedInput = p.inputSequence
+		if p.y < -1.05 {
+			w.respawn(id, p)
+		}
 	}
 
 	reachedExit := false
 	for _, id := range ids {
 		p := w.players[id]
 		inside := p.bounds().overlaps(scene.zone)
+		if inside {
+			w.checkpoint = 1
+		}
 		if inside != p.inZone {
 			p.inZone = inside
 			w.recordZone(id, inside)
@@ -247,7 +256,7 @@ func (w *world) advance(now time.Time) {
 	for _, id := range ids {
 		p := w.players[id]
 		states = append(states, &protocol.PlayerState{
-			Id: id, X: float32(p.x), Y: float32(p.y), Motion: p.motion(), Crouched: p.crouched, Character: p.character,
+			Id: id, X: float32(p.x), Y: float32(p.y), Motion: p.motion(), Crouched: p.crouched, Character: p.character, RespawnEpoch: p.respawnEpoch,
 		})
 	}
 	geometry := scene.geometry(uint32(w.transition%uint64(len(levels))) + 1)
@@ -262,7 +271,7 @@ func (w *world) advance(now time.Time) {
 					X: p.x, Y: p.y, Vx: p.vx, Vy: p.vy, Grounded: p.grounded,
 					Crouched: p.crouched, OnSlope: p.onSlope, OnPlatform: p.onPlatform,
 					AcknowledgedInput: p.acknowledgedInput, AcknowledgedJump: p.jumpSequence,
-					SceneTick: w.sceneTick, InZone: p.inZone,
+					SceneTick: w.sceneTick, InZone: p.inZone, RespawnEpoch: p.respawnEpoch,
 				},
 			},
 		}}
@@ -298,5 +307,50 @@ func (p *player) motion() protocol.PlayerMotion {
 		return protocol.PlayerMotion_PLAYER_MOTION_WALK
 	default:
 		return protocol.PlayerMotion_PLAYER_MOTION_IDLE
+	}
+}
+
+func (w *world) progress() savedProgress {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return savedProgress{
+		Version:    saveVersion,
+		Level:      int(w.transition%uint64(len(levels))) + 1,
+		Checkpoint: w.checkpoint,
+	}
+}
+
+func (w *world) spawn(slot int) (float64, float64) {
+	if w.checkpoint != 0 {
+		return w.currentLevel().checkpointSpawn(slot)
+	}
+	return w.currentLevel().spawn(slot)
+}
+
+// The current slot is reserved. Find a clear body above its checkpoint spawn
+// if another player occupies that spot when this player falls.
+func (w *world) respawn(id uint64, p *player) {
+	if p.inZone {
+		w.recordZone(id, false)
+	}
+	x, y := w.spawn(p.slot)
+	for {
+		body := (&player{x: x, y: y}).bounds()
+		occupied := false
+		for otherID, other := range w.players {
+			if otherID != id && body.overlaps(other.bounds()) {
+				occupied = true
+				break
+			}
+		}
+		if !occupied {
+			break
+		}
+		y += 0.32
+	}
+	*p = player{
+		x: x, y: y, slot: p.slot, character: p.character, snapshots: p.snapshots,
+		inputSequence: p.inputSequence, acknowledgedInput: p.acknowledgedInput,
+		jumpSequence: p.jumpSequence, respawnEpoch: p.respawnEpoch + 1,
 	}
 }

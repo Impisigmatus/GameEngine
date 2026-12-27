@@ -24,6 +24,8 @@ type lobby struct {
 	nextSession  uint64
 	nextRoom     uint64
 	reservations map[[resumeTokenSize]byte]reservation
+	saves        *saveStore
+	restoring    map[string]bool
 }
 
 type room struct {
@@ -31,6 +33,8 @@ type room struct {
 	members  []*lobbyClient // Join order determines the host.
 	world    *world
 	reserved int
+	saveCode string
+	progress savedProgress
 }
 
 type reservation struct {
@@ -63,7 +67,7 @@ type lobbyUpdate struct {
 }
 
 func newLobby() *lobby {
-	return &lobby{sessions: make(map[uint64]*lobbyClient), rooms: make(map[uint64]*room), reservations: make(map[[resumeTokenSize]byte]reservation)}
+	return &lobby{sessions: make(map[uint64]*lobbyClient), rooms: make(map[uint64]*room), reservations: make(map[[resumeTokenSize]byte]reservation), restoring: make(map[string]bool)}
 }
 
 func (l *lobby) connect() *lobbyClient {
@@ -165,11 +169,15 @@ func (l *lobby) tick(now time.Time) {
 	for _, room := range l.rooms {
 		if room.world != nil {
 			room.world.advance(now)
+			l.saveProgress(room)
 		}
 	}
 }
 
 func (l *lobby) command(client *lobbyClient, membership uint64, command *protocol.LobbyCommand) error {
+	if command.GetAction() == protocol.LobbyCommand_RESTORE {
+		return l.restoreRoom(client, membership, command.GetSaveCode())
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if membership != client.membership {
@@ -231,6 +239,10 @@ func (l *lobby) command(client *lobbyClient, membership uint64, command *protoco
 				}
 			}
 			simulation := &world{players: make(map[uint64]*player)}
+			if room.progress.Level != 0 {
+				simulation.transition = uint64(room.progress.Level - 1)
+				simulation.checkpoint = room.progress.Checkpoint
+			}
 			subscriptions := make([]roomSubscription, 0, len(room.members))
 			for _, member := range room.members {
 				id, snapshots, sequence := simulation.joinPlayer(member.id, member.character)
@@ -239,10 +251,18 @@ func (l *lobby) command(client *lobbyClient, membership uint64, command *protoco
 				}
 				subscriptions = append(subscriptions, roomSubscription{snapshots, sequence})
 			}
+			if l.saves != nil && room.saveCode == "" {
+				code, err := saveCode()
+				if err != nil {
+					return errors.New("COULD NOT CREATE SAVE CODE")
+				}
+				room.saveCode = code
+			}
 			for i, member := range room.members {
 				member.subscription = subscriptions[i]
 			}
 			room.world = simulation
+			l.saveProgress(room)
 		}
 	default:
 		return errors.New("UNKNOWN LOBBY COMMAND")
@@ -317,6 +337,9 @@ func (l *lobby) publish(client *lobbyClient, directory []*protocol.RoomInfo) {
 	state := &protocol.LobbyState{Rooms: directory, Character: client.character}
 	if room := client.room; room != nil {
 		state.RoomId, state.HostId, state.Playing = room.id, room.members[0].id, room.world != nil
+		if room.members[0] == client && client.resumeToken != nil {
+			state.SaveCode = room.saveCode
+		}
 		for _, member := range room.members {
 			state.Members = append(state.Members, &protocol.LobbyMember{
 				PlayerId: member.id, Character: member.character, Ready: member.ready,
@@ -333,4 +356,64 @@ func (l *lobby) publish(client *lobbyClient, directory []*protocol.RoomInfo) {
 	default:
 		close(client.overflow)
 	}
+}
+
+func (l *lobby) saveProgress(room *room) {
+	if l.saves == nil || room.saveCode == "" {
+		return
+	}
+	progress := room.world.progress()
+	if progress != room.progress {
+		room.progress = progress
+		l.saves.enqueue(room.saveCode, progress)
+	}
+}
+
+func (l *lobby) restoreRoom(client *lobbyClient, membership uint64, code string) error {
+	code, valid := normalizeSaveCode(code)
+	if !valid {
+		return errors.New("INVALID SAVE CODE")
+	}
+	l.mu.Lock()
+	if membership != client.membership || l.sessions[client.id] != client {
+		l.mu.Unlock()
+		return nil
+	}
+	if client.resumeToken == nil || l.saves == nil {
+		l.mu.Unlock()
+		return errors.New("RESTORE REQUIRES TLS OR LOCAL CONNECTION AND SAVES ENABLED")
+	}
+	if client.room != nil || len(l.rooms) >= maxRooms || l.restoring[code] {
+		l.mu.Unlock()
+		return errors.New("LEAVE YOUR ROOM FIRST OR TRY AGAIN WHEN A SLOT IS FREE")
+	}
+	for _, existing := range l.rooms {
+		if existing.saveCode == code {
+			l.mu.Unlock()
+			return errors.New("SAVE IS ALREADY IN USE")
+		}
+	}
+	l.restoring[code] = true
+	l.mu.Unlock()
+
+	progress, err := l.saves.load(code)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.restoring, code)
+	if err != nil {
+		return err
+	}
+	if membership != client.membership || l.sessions[client.id] != client {
+		return nil
+	}
+	if client.room != nil || len(l.rooms) >= maxRooms {
+		return errors.New("LEAVE YOUR ROOM FIRST OR TRY AGAIN WHEN A SLOT IS FREE")
+	}
+	l.nextRoom++
+	destination := &room{id: l.nextRoom, saveCode: code, progress: progress}
+	l.rooms[destination.id] = destination
+	l.join(client, destination)
+	l.publishAll()
+	return nil
 }

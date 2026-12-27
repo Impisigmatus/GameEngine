@@ -29,6 +29,7 @@ struct Player {
     motion: PlayerMotion,
     authoritative_motion: PlayerMotion,
     character: u32,
+    respawn_epoch: u64,
 }
 
 struct MovingPlatform {
@@ -97,6 +98,12 @@ impl Multiplayer {
 
     pub(crate) fn own_entity(&self) -> Option<Entity> {
         self.players.get(&self.own_id?).map(|player| player.entity)
+    }
+
+    pub(crate) fn own_respawn_epoch(&self) -> Option<u64> {
+        self.players
+            .get(&self.own_id?)
+            .map(|player| player.respawn_epoch)
     }
 
     pub(crate) fn player_count(&self) -> usize {
@@ -243,9 +250,12 @@ impl Multiplayer {
                     motion,
                     authoritative_motion: motion,
                     character: state.character,
+                    respawn_epoch: state.respawn_epoch,
                 }
             });
-            if let Some(burst) = movement_burst(player.authoritative_motion, motion) {
+            let respawned = player.respawn_epoch != state.respawn_epoch;
+            player.respawn_epoch = state.respawn_epoch;
+            if !respawned && let Some(burst) = movement_burst(player.authoritative_motion, motion) {
                 self.particles
                     .emit(target - Vec2::Y * (size.y * 0.5), burst);
             }
@@ -261,6 +271,16 @@ impl Multiplayer {
             player.from.y += (size.y - sprite.size.y) * 0.5;
             sprite.size = size;
             player.target = target;
+            if respawned {
+                player.from = target;
+                world
+                    .get_mut::<Transform>(player.entity)
+                    .expect("player has a transform")
+                    .position = target.extend(0.0);
+                if self.own_id == Some(state.id) {
+                    self.pending_jump = false;
+                }
+            }
             if self.own_id != Some(state.id) || self.prediction.position().is_none() {
                 set_motion(player, world, motion, state.character);
             }
@@ -457,6 +477,7 @@ mod tests {
                 motion: motion.into(),
                 crouched: false,
                 character: 0,
+                ..Default::default()
             }],
             ..Default::default()
         };

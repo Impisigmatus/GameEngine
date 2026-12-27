@@ -32,7 +32,7 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 const RESUME_TOKEN_SIZE: usize = 32;
 pub(crate) const TILE_COUNT: u8 = 4;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
@@ -195,7 +195,7 @@ pub(crate) fn test_tilemap() -> protocol::Tilemap {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct LobbyView {
     pub(crate) membership: u64,
     pub(crate) state: protocol::LobbyState,
@@ -1036,7 +1036,30 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
-    struct TestServer(Child);
+    struct TestSaveDir(std::path::PathBuf);
+
+    impl TestSaveDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let name = format!(
+                "game-engine-saves-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            );
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir(&dir).expect("create isolated save directory");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestSaveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct TestServer(Child, Option<TestSaveDir>);
 
     impl Drop for TestServer {
         fn drop(&mut self) {
@@ -1046,12 +1069,24 @@ mod tests {
     }
 
     fn launch_server(binary: std::ffi::OsString) -> (TestServer, SocketAddr) {
+        let save_dir = TestSaveDir::new();
+        let (mut server, address) = launch_server_using_saves(binary, &save_dir.0);
+        server.1 = Some(save_dir);
+        (server, address)
+    }
+
+    fn launch_server_using_saves(
+        binary: std::ffi::OsString,
+        save_dir: &std::path::Path,
+    ) -> (TestServer, SocketAddr) {
         let mut server = TestServer(
             Command::new(binary)
-                .args(["-listen", "127.0.0.1:0"])
+                .args(["-listen", "127.0.0.1:0", "-save-dir"])
+                .arg(save_dir)
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
+            None,
         );
         let stdout = server.0.stdout.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -1133,6 +1168,7 @@ mod tests {
                 room_id,
                 character: 1,
                 ready: true,
+                ..Default::default()
             }
         ));
     }
@@ -1184,6 +1220,220 @@ mod tests {
             .iter()
             .find(|player| player.id == id)
             .map(|p| (p.x, p.y))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go server binary at GAME_SERVER_BIN"]
+    async fn rust_and_go_exchange_protobuf_save_and_restore() {
+        use protocol::lobby_command::Action;
+
+        let binary = std::env::var_os("GAME_SERVER_BIN").expect("set GAME_SERVER_BIN");
+        let save_dir = TestSaveDir::new();
+        let (server, address) = launch_server_using_saves(binary.clone(), &save_dir.0);
+        let (mut host, host_worker) = NetworkClient::start(address).unwrap();
+        let first = connected_id(&host);
+        let room = create_room(&host).await;
+        let (mut guest, guest_worker) = NetworkClient::start(address).unwrap();
+        let second = connected_id(&guest);
+        join_room(&guest, room).await;
+        start_room(&host, Some(&guest)).await;
+        let code = wait_for_lobby(&host, |lobby| !lobby.state.save_code.is_empty())
+            .await
+            .state
+            .save_code;
+        assert_eq!(code.len(), 32);
+        assert!(
+            wait_for_lobby(&guest, |lobby| lobby.state.playing)
+                .await
+                .state
+                .save_code
+                .is_empty()
+        );
+        let initial =
+            wait_for_snapshot(&mut host, |snapshot| position(snapshot, first).is_some()).await;
+        let scene = SceneGeometry::from_scene(initial.scene.as_ref().unwrap()).unwrap();
+        let floor = scene.colliders[0].max().y + scene.player_half_extent;
+        let platform = scene.colliders[3];
+        let takeoff = platform.min().x - scene.player_half_extent - 0.19;
+        let mut command = InputCommand {
+            horizontal: 1,
+            ..Default::default()
+        };
+        drive_until(&mut host, command, |snapshot| {
+            position(snapshot, first).is_some_and(|(x, y)| x >= takeoff && (y - floor).abs() < 1e-5)
+        })
+        .await;
+        command.horizontal = 0;
+        command.jump_sequence = 1;
+        drive_until(&mut host, command, |snapshot| {
+            player_motion(snapshot, first) == Some(protocol::PlayerMotion::Jump)
+                && position(snapshot, first)
+                    .is_some_and(|(_, y)| y > platform.max().y + scene.player_half_extent)
+        })
+        .await;
+        command.horizontal = 1;
+        let exit_center = (scene.exit.min().x + scene.exit.max().x) * 0.5;
+        let over_exit = drive_until(&mut host, command, |snapshot| {
+            snapshot.transition > 0
+                || position(snapshot, first).is_some_and(|(x, _)| x >= exit_center)
+        })
+        .await;
+        command.horizontal = 0;
+        let next = if over_exit.transition > 0 {
+            over_exit
+        } else {
+            drive_until(&mut host, command, |snapshot| snapshot.transition > 0).await
+        };
+        let level = next.scene.unwrap().id;
+        assert_eq!(level, 2);
+        let other = wait_for_snapshot(&mut guest, |snapshot| {
+            snapshot
+                .scene
+                .as_ref()
+                .is_some_and(|scene| scene.id == level)
+        })
+        .await;
+        assert!(position(&other, first).is_some() && position(&other, second).is_some());
+
+        // Stagger the players who start in the same column so that the host
+        // has room to jump beside the platform before steering into the zone.
+        let mut command = InputCommand {
+            horizontal: -1,
+            transition: 1,
+            ..Default::default()
+        };
+        drive_until(&mut guest, command, |snapshot| {
+            position(snapshot, second).is_some_and(|(x, _)| x <= 0.62)
+        })
+        .await;
+        guest.set_input(
+            guest.lobby.borrow().as_ref().unwrap().membership,
+            InputCommand {
+                transition: 1,
+                ..Default::default()
+            },
+        );
+        wait_for_snapshot(&mut host, |snapshot| {
+            player_motion(snapshot, first) == Some(protocol::PlayerMotion::Idle)
+        })
+        .await;
+        command.horizontal = 0;
+        command.jump_sequence = 1;
+        drive_until(&mut host, command, |snapshot| {
+            position(snapshot, first).is_some_and(|(_, y)| y > -0.07)
+        })
+        .await;
+        command.horizontal = -1;
+        drive_until(&mut host, command, |snapshot| {
+            snapshot
+                .prediction
+                .as_ref()
+                .is_some_and(|state| state.in_zone)
+        })
+        .await;
+        host.set_input(
+            host.lobby.borrow().as_ref().unwrap().membership,
+            InputCommand {
+                transition: 1,
+                jump_sequence: 1,
+                ..Default::default()
+            },
+        );
+        let fell_and_respawned = |snapshot: &WorldSnapshot| {
+            snapshot
+                .players
+                .iter()
+                .any(|player| player.id == second && player.respawn_epoch > 0)
+        };
+        let respawned = drive_until(
+            &mut guest,
+            InputCommand {
+                horizontal: -1,
+                crouch: true,
+                transition: 1,
+                ..Default::default()
+            },
+            fell_and_respawned,
+        )
+        .await;
+        assert_eq!(respawned.transition, 1);
+        assert!(position(&respawned, second).is_some_and(|(x, _)| x > 0.7));
+        guest.set_input(
+            guest.lobby.borrow().as_ref().unwrap().membership,
+            InputCommand {
+                transition: 1,
+                ..Default::default()
+            },
+        );
+        wait_for_snapshot(&mut host, fell_and_respawned).await;
+
+        // The checkpoint save is written asynchronously. Wait for its durable
+        // replacement so killing the server here tests restoration, not shutdown.
+        time::timeout(HANDSHAKE_TIMEOUT, async {
+            loop {
+                let written = std::fs::read_dir(&save_dir.0)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|suffix| suffix == "json")
+                    })
+                    .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                    .any(|data| {
+                        let compact: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+                        compact.contains(r#""level":2"#) && compact.contains(r#""checkpoint":1"#)
+                    });
+                if written {
+                    break;
+                }
+                time::sleep(INPUT_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("server saves the checkpoint before restart");
+
+        drop(server);
+        drop(host);
+        drop(guest);
+        host_worker.join().unwrap();
+        guest_worker.join().unwrap();
+
+        let (_server, address) = launch_server_using_saves(binary, &save_dir.0);
+        let (mut host, host_worker) = NetworkClient::start(address).unwrap();
+        let first = connected_id(&host);
+        let lobby = wait_for_lobby(&host, |_| true).await;
+        assert!(host.lobby_command(
+            lobby.membership,
+            protocol::LobbyCommand {
+                action: Action::Restore as i32,
+                save_code: code,
+                ..Default::default()
+            }
+        ));
+        let view = wait_for_lobby(&host, |lobby| lobby.state.room_id != 0).await;
+        assert!(!view.state.playing);
+        let (mut guest, guest_worker) = NetworkClient::start(address).unwrap();
+        let second = connected_id(&guest);
+        join_room(&guest, view.state.room_id).await;
+        start_room(&host, Some(&guest)).await;
+        for player in [&mut host, &mut guest] {
+            let saved = wait_for_snapshot(player, |snapshot| {
+                position(snapshot, first).is_some() && position(snapshot, second).is_some()
+            })
+            .await;
+            assert_eq!(saved.scene.as_ref().unwrap().id, level);
+            assert!(
+                [first, second].into_iter().any(|id| {
+                    position(&saved, id).is_some_and(|(x, _)| (x - 0.9).abs() < 1e-5)
+                })
+            );
+        }
+        drop(host);
+        drop(guest);
+        host_worker.join().unwrap();
+        guest_worker.join().unwrap();
     }
 
     #[derive(Default)]

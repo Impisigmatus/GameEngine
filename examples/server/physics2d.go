@@ -34,7 +34,7 @@ var levels = [...]level{
 }
 
 func newLevel(platform tileRect, exitLeft, exitRight, spawnSide float64) level {
-	tiles := makeTilemap(platform)
+	tiles := makeTilemap(platform, spawnSide > 0)
 	platformTop := platform.bounds().maxY
 	slope := slope2{-0.57, -0.39, -0.22, -0.22}
 	moving := aabb2{-0.88, -0.27, -0.58, -0.22}
@@ -60,7 +60,19 @@ func (l level) spawn(slot int) (float64, float64) {
 	if slot%2 != 0 {
 		side = -side
 	}
-	return side * (1.26 - float64(slot/2%4)*0.36), 0.25 + float64(slot/8)*0.32
+	x, y := side*(1.26-float64(slot/2%4)*0.36), 0.25+float64(slot/8)*0.32
+	if l.spawnSide > 0 && x < -1.1 {
+		// Place the stranded leftmost slots above clear ground on the right.
+		x, y = -x, y+0.64
+	}
+	return x, y
+}
+
+// Bring the first players back on the side of the moving-platform checkpoint.
+func (l level) checkpointSpawn(slot int) (float64, float64) {
+	// The first two positions are near the checkpoint zone on the spawn side.
+	order := [...]int{2, 0, 4, 6, 3, 1, 5, 7}
+	return l.spawn(order[slot%8] + slot/8*8)
 }
 
 func (l level) valid() bool {

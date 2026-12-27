@@ -34,11 +34,13 @@ message LobbyCommand {
     SELECT = 4;
     READY = 5;
     START = 6;
+    RESTORE = 7;
   }
   Action action = 1;
   uint64 room_id = 2;
   uint32 character = 3;
   bool ready = 4;
+  string save_code = 5;
 }
 
 message LobbyMember {
@@ -60,6 +62,7 @@ message LobbyState {
   bool playing = 4;
   repeated LobbyMember members = 5;
   uint32 character = 6;
+  string save_code = 7;
 }
 
 message LobbyError { string reason = 1; }
@@ -113,6 +116,7 @@ message PlayerState {
   PlayerMotion motion = 4;
   bool crouched = 5;
   uint32 character = 6;
+  uint64 respawn_epoch = 7;
 }
 
 message PredictionState {
@@ -128,6 +132,7 @@ message PredictionState {
   uint64 acknowledged_jump = 10;
   uint64 scene_tick = 11;
   bool in_zone = 12;
+  uint64 respawn_epoch = 13;
 }
 
 message TileLayer {

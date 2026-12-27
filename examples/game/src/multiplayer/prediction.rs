@@ -20,6 +20,16 @@ pub(crate) struct Prediction {
 
 impl Prediction {
     pub(crate) fn reconcile(&mut self, state: PredictionState, scene: &SceneGeometry) {
+        if self
+            .state
+            .is_some_and(|old| old.respawn_epoch != state.respawn_epoch)
+        {
+            *self = Self {
+                state: Some(state),
+                ..Self::default()
+            };
+            return;
+        }
         let old_position = self.state.as_ref().map(position);
         self.pending
             .retain(|command| command.sequence > state.acknowledged_input);
@@ -329,6 +339,39 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn respawn_discards_pending_input_and_visual_correction() {
+        let scene = test_scene();
+        let initial = PredictionState {
+            grounded: true,
+            y: -0.61,
+            ..Default::default()
+        };
+        let mut predicted = Prediction::default();
+        predicted.reconcile(initial, &scene);
+        predicted.push(
+            InputCommand {
+                sequence: 10,
+                horizontal: 1,
+                ..Default::default()
+            },
+            &scene,
+        );
+        assert_eq!(predicted.pending.len(), 1);
+        assert_ne!(predicted.correction, Vec2::ZERO);
+
+        let spawned = PredictionState {
+            x: 0.6,
+            y: 0.25,
+            respawn_epoch: 1,
+            ..Default::default()
+        };
+        predicted.reconcile(spawned, &scene);
+        assert!(predicted.pending.is_empty());
+        assert_eq!(predicted.correction, Vec2::ZERO);
+        assert_eq!(predicted.position(), Some(position(&spawned)));
     }
 
     #[test]

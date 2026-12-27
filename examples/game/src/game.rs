@@ -442,8 +442,14 @@ impl ExampleGame {
             && let Some(snapshot) = client.snapshots.borrow_and_update().clone()
             && snapshot.membership == membership
         {
+            let previous_respawn = self.multiplayer.own_respawn_epoch();
             self.multiplayer
                 .apply(snapshot.state, now, &mut self.world, texture);
+            if previous_respawn.is_some()
+                && self.multiplayer.own_respawn_epoch() != previous_respawn
+            {
+                self.camera.reset();
+            }
         }
         match client.result.try_recv() {
             Ok(Err(error)) => eprintln!("Network disconnected: {error}"),
@@ -939,7 +945,12 @@ impl Game for ExampleGame {
             (screen.frame(ctx.input()), self.lobby_ui.response)
         } else {
             (
-                self.ui.frame(ctx.input(), &caption, !self.local_mode),
+                self.ui.frame(
+                    ctx.input(),
+                    &caption,
+                    !self.local_mode,
+                    self.lobby_ui.save_code(),
+                ),
                 self.ui.response(),
             )
         };
