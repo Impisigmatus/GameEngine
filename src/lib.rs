@@ -16,6 +16,7 @@ pub use render::render_2d::animation::{
     AnimationClip, AnimationError, AnimationPlayback, Animator, SpriteFrame,
 };
 pub use render::render_2d::camera2d::Camera2d;
+pub use render::render_2d::lighting::{AmbientLight2d, Lighting2d, LightingError, PointLight2d};
 pub use render::render_2d::particles::{ParticleBurst2d, ParticleSystem2d};
 pub use runtime::engine::{Context, Engine, EngineError, Game};
 pub use runtime::input::{
@@ -26,7 +27,7 @@ pub use world::ecs::{Entity, EntityError, Schedule, Velocity, World, movement_sy
 
 pub use math::{Mat4, OrthographicCamera, Quat, Transform, Vec2, Vec3};
 pub use physics::physics_2d::{Aabb2, Collider2d, Physics2d, RayHit2d, RigidBody2d};
-pub use render::render_2d::sprite::Sprite;
+pub use render::render_2d::sprite::{NormalMap2d, Sprite};
 pub use render::render_2d::text::TextRun;
 pub use render::renderer::{DebugLine2d, FrameStatus, Mesh, RenderError, Renderer, Vertex};
 pub use world::scene::{

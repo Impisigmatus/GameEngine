@@ -4,10 +4,10 @@ use std::{
 };
 
 use game_engine::{
-    Aabb2, AssetEvent, AssetId, AssetRequestId, AssetStore, Camera2d, Collider2d, Context,
-    DebugLine2d, Entity, FrameStatus, Game, InputButton, KeyCode, MouseButton, PhysicalSize,
-    Physics2d, Quat, Renderer, RigidBody2d, SceneInstance, Sprite, SpriteFrame, TileSet,
-    TilemapDraw, Transform, Vec2, World, WorldTransform,
+    Aabb2, AmbientLight2d, AssetEvent, AssetId, AssetRequestId, AssetStore, Camera2d, Collider2d,
+    Context, DebugLine2d, Entity, FrameStatus, Game, InputButton, KeyCode, Lighting2d, MouseButton,
+    NormalMap2d, PhysicalSize, Physics2d, PointLight2d, Quat, Renderer, RigidBody2d, SceneInstance,
+    Sprite, SpriteFrame, TileSet, TilemapDraw, Transform, Vec2, World, WorldTransform,
 };
 
 use crate::{
@@ -38,13 +38,15 @@ struct Resources {
     sprite_request: Option<AssetRequestId>,
     sprite: Option<AssetId>,
     tile_request: Option<AssetRequestId>,
+    normal_request: Option<AssetRequestId>,
+    normal: Option<AssetId>,
     tiles: Option<(AssetId, TileSet)>,
     asset_status: &'static str,
     uploaded: bool,
 }
 
 impl Resources {
-    fn request(audio: Option<&mut AudioDemo>, local_mode: bool) -> Self {
+    fn request(audio: Option<&mut AudioDemo>, local_mode: bool, lighting_enabled: bool) -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mut store = AssetStore::new(root);
         let sprite_file = if local_mode {
@@ -68,6 +70,16 @@ impl Resources {
                 })
                 .ok()
         };
+        let normal_request = if lighting_enabled && !local_mode {
+            store
+                .request_load("textures/player-animation-normal.png")
+                .map_err(|error| {
+                    eprintln!("Could not request the sprite normal map: {error}");
+                })
+                .ok()
+        } else {
+            None
+        };
         if let Err(error) = store.request_load("text/window-ready.txt") {
             eprintln!("Could not request the window message: {error}");
         }
@@ -85,6 +97,8 @@ impl Resources {
             sprite_request,
             sprite: None,
             tile_request,
+            normal_request,
+            normal: None,
             tiles: None,
             asset_status,
             uploaded: false,
@@ -107,6 +121,13 @@ impl Resources {
                     if self.upload(renderer, id) {
                         initialized = Some(id);
                     }
+                }
+                AssetEvent::Loaded { request, id } if Some(request) == self.normal_request => {
+                    match renderer.load_normal_map(&self.store, id) {
+                        Ok(()) => self.normal = Some(id),
+                        Err(error) => eprintln!("Normal map upload failed: {error}"),
+                    }
+                    self.store.unload(id);
                 }
                 AssetEvent::Loaded { request, id } if Some(request) == self.tile_request => {
                     match renderer.load_sprite_texture(&self.store, id) {
@@ -194,6 +215,7 @@ pub(crate) struct ExampleGame {
     resources: Option<Resources>,
     graphics: Option<Renderer>,
     audio_enabled: bool,
+    lighting_enabled: bool,
     frame_stats: Option<Vec<Duration>>,
     audio: Option<AudioDemo>,
     ui: DemoUi,
@@ -219,6 +241,7 @@ impl ExampleGame {
         network: Option<NetworkClient>,
         audio_enabled: bool,
         particles_enabled: bool,
+        lighting_enabled: bool,
         frame_stats: bool,
     ) -> Self {
         let mut multiplayer = Multiplayer::default();
@@ -228,6 +251,7 @@ impl ExampleGame {
         Self {
             local_mode: network.is_none(),
             audio_enabled,
+            lighting_enabled,
             frame_stats: frame_stats.then(Vec::new),
             multiplayer,
             network,
@@ -320,6 +344,40 @@ impl ExampleGame {
             }
             Err(error) => eprintln!("Could not load {}: {error:#}", LEVELS[index].0),
         }
+    }
+
+    fn scene_light(&self, now: Instant) -> Option<(PointLight2d, Vec<Aabb2>)> {
+        if !self.lighting_enabled {
+            return None;
+        }
+        let player = self.player.or_else(|| self.multiplayer.own_entity())?;
+        let location = self.world.get::<Transform>(player)?.position.truncate();
+        let occluders = if let Some(scene) = &self.multiplayer.geometry {
+            scene
+                .colliders
+                .iter()
+                .copied()
+                .chain(self.multiplayer.platform_bounds(now))
+                .collect()
+        } else {
+            self.world
+                .query::<Collider2d>()
+                .filter_map(|(entity, collider)| {
+                    if entity == player {
+                        return None;
+                    }
+                    collider.bounds(self.world.get::<Transform>(entity)?)
+                })
+                .collect()
+        };
+        let light = PointLight2d {
+            position: location + Vec2::Y * 0.32,
+            color: [1.0, 0.90, 0.72],
+            intensity: 1.65,
+            radius: 1.5,
+            height: 0.45,
+        };
+        Some((light, occluders))
     }
 
     fn debug_lines(&self, ctx: &Context) -> Vec<DebugLine2d> {
@@ -431,7 +489,11 @@ impl Game for ExampleGame {
                 Err(error) => eprintln!("Audio unavailable: {error:#}"),
             }
         }
-        self.resources = Some(Resources::request(self.audio.as_mut(), self.local_mode));
+        self.resources = Some(Resources::request(
+            self.audio.as_mut(),
+            self.local_mode,
+            self.lighting_enabled,
+        ));
         match pollster::block_on(Renderer::new(ctx.window())) {
             Ok(renderer) => self.graphics = Some(renderer),
             Err(error) => ctx.request_exit_with_error(error.into()),
@@ -651,6 +713,18 @@ impl Game for ExampleGame {
     }
 
     fn render(&mut self, ctx: &mut Context) {
+        let light = self.scene_light(Instant::now());
+        if let (Some(entity), Some(normal)) = (
+            self.multiplayer.own_entity(),
+            self.resources
+                .as_ref()
+                .and_then(|resources| resources.normal),
+        ) && self.world.get::<NormalMap2d>(entity).is_none()
+        {
+            self.world
+                .insert(entity, NormalMap2d(normal))
+                .expect("own player exists");
+        }
         let lines = self.debug_lines(ctx);
         let Some(renderer) = &mut self.graphics else {
             return;
@@ -722,14 +796,30 @@ impl Game for ExampleGame {
                 tileset,
                 texture: *texture,
             });
-        match renderer.render_tilemap_with_particles(
-            color,
-            (&self.world, tilemap),
-            self.camera.projection(),
-            &lines,
-            (&ui, ui_response),
-            &self.multiplayer.particles,
-        ) {
+        let scene = (&self.world, tilemap);
+        let camera = self.camera.projection();
+        let ui = (&ui, ui_response);
+        let particles = &self.multiplayer.particles;
+        let result = if let Some((point, occluders)) = &light {
+            renderer.render_tilemap_with_lighting(
+                color,
+                scene,
+                camera,
+                &lines,
+                ui,
+                (
+                    particles,
+                    Lighting2d {
+                        ambient: AmbientLight2d([0.24, 0.27, 0.35]),
+                        point: Some(*point),
+                        occluders,
+                    },
+                ),
+            )
+        } else {
+            renderer.render_tilemap_with_particles(color, scene, camera, &lines, ui, particles)
+        };
+        match result {
             Ok(FrameStatus::Presented) => {}
             Ok(FrameStatus::Skipped) => return,
             Err(error) => {
@@ -819,6 +909,8 @@ mod scene_tests {
             local_mode: true,
             resources: Some(Resources {
                 tile_request: None,
+                normal_request: None,
+                normal: None,
                 tiles: None,
                 store,
                 window_ready: None,

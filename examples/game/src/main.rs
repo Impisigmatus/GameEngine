@@ -20,8 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut title = None;
     let mut audio_enabled = true;
     let mut particles_enabled = true;
+    let mut lighting_enabled = true;
     let mut frame_stats = false;
-    const USAGE: &str = "usage: game [--server <ip:port>] [--title <title>] [--no-audio] [--no-particles] [--frame-stats]";
+    const USAGE: &str = "usage: game [--server <ip:port>] [--title <title>] [--no-audio] [--no-particles] [--no-lighting] [--frame-stats]";
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--server" if server.is_none() => {
@@ -30,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--title" if title.is_none() => title = Some(args.next().ok_or(USAGE)?),
             "--no-audio" => audio_enabled = false,
             "--no-particles" => particles_enabled = false,
+            "--no-lighting" => lighting_enabled = false,
             "--frame-stats" => frame_stats = true,
             _ => return Err(USAGE.into()),
         }
@@ -61,6 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             client,
             audio_enabled,
             particles_enabled,
+            lighting_enabled,
             frame_stats,
         ));
     if let Some(worker) = worker {

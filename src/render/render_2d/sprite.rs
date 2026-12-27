@@ -51,6 +51,19 @@ struct CachedTexture {
     warned_invalid_frame: Cell<bool>,
 }
 
+/// A normal map in the same pixel layout as the sprite's color texture.
+/// RGB stores tangent-space XYZ with positive Y pointing toward the top.
+#[derive(Clone, Copy, Debug)]
+pub struct NormalMap2d(pub AssetId);
+
+struct NormalTexture {
+    revision: u64,
+    image: wgpu::Texture,
+    group: wgpu::BindGroup,
+}
+
+type SpriteBindings<'a> = (&'a wgpu::BindGroup, &'a wgpu::BindGroup);
+
 /// A textured quad centered on its transform, with a size in world units.
 #[derive(Clone, Copy, Debug)]
 pub struct Sprite {
@@ -66,12 +79,19 @@ struct SpriteVertex {
     position: [f32; 4],
     uv: [f32; 2],
     tint: [f32; 4],
+    world: [f32; 3],
+    normal_uv: [f32; 2],
+    tangent: [f32; 4],
 }
 
 pub(crate) struct SpriteRenderer {
     shader: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
     layout: wgpu::BindGroupLayout,
+    normal_layout: wgpu::BindGroupLayout,
+    flat_normal: NormalTexture,
+    normals: HashMap<AssetId, NormalTexture>,
+    pub(crate) lighting: super::lighting::LightingGpu,
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     textures: HashMap<AssetId, CachedTexture>,
@@ -82,22 +102,25 @@ pub(crate) struct SpriteRenderer {
 pub(crate) struct SpriteDraws<'a> {
     pipeline: &'a wgpu::RenderPipeline,
     buffer: wgpu::Buffer,
-    draws: Vec<(&'a wgpu::BindGroup, Range<u32>)>,
+    draws: Vec<(SpriteBindings<'a>, Range<u32>)>,
+    lighting: &'a wgpu::BindGroup,
 }
 
 impl SpriteDraws<'_> {
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(self.pipeline);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
-        for (texture, range) in &self.draws {
+        pass.set_bind_group(2, self.lighting, &[]);
+        for ((texture, normal), range) in &self.draws {
             pass.set_bind_group(0, *texture, &[]);
+            pass.set_bind_group(1, *normal, &[]);
             pass.draw(range.clone(), 0..1);
         }
     }
 }
 
 impl SpriteRenderer {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/sprite.wgsl"));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nearest sprite sampler"),
@@ -124,15 +147,45 @@ impl SpriteRenderer {
                 },
             ],
         });
+        let normal_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sprite normal texture layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let flat_normal = create_normal_texture(device, &normal_layout, 1, 1, 0);
+        upload_rect(
+            queue,
+            &flat_normal.image,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            &[128, 128, 255, 255],
+        );
+        let lighting = super::lighting::LightingGpu::new(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sprite pipeline layout"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&normal_layout), Some(&lighting.layout)],
             immediate_size: 0,
         });
         Self {
             shader,
             sampler,
             layout,
+            normal_layout,
+            flat_normal,
+            normals: HashMap::new(),
+            lighting,
             pipeline_layout,
             pipeline: None,
             textures: HashMap::new(),
@@ -311,6 +364,51 @@ impl SpriteRenderer {
         }
     }
 
+    pub(crate) fn load_normal_map(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &crate::AssetStore,
+        id: AssetId,
+    ) -> Result<(), RenderError> {
+        let Some(revision) = assets.revision(id) else {
+            return if self.normals.contains_key(&id) {
+                Ok(())
+            } else {
+                Err(RenderError::MissingSpriteAsset(id))
+            };
+        };
+        if self
+            .normals
+            .get(&id)
+            .is_some_and(|texture| texture.revision == revision)
+        {
+            return Ok(());
+        }
+        let bytes = assets.get(id).expect("loaded asset has bytes");
+        let pixels = decode_png(&bytes, device.limits().max_texture_dimension_2d)
+            .map_err(|source| RenderError::SpriteImage { id, source })?;
+        let (width, height) = pixels.dimensions();
+        let texture = create_normal_texture(device, &self.normal_layout, width, height, revision);
+        upload_rect(
+            queue,
+            &texture.image,
+            Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            &pixels,
+        );
+        self.normals.insert(id, texture);
+        Ok(())
+    }
+
+    pub(crate) fn unload_normal_map(&mut self, id: AssetId) -> bool {
+        self.normals.remove(&id).is_some()
+    }
+
     pub(crate) fn configure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self
             .pipeline
@@ -329,7 +427,7 @@ impl SpriteRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<SpriteVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3, 4 => Float32x2, 5 => Float32x4],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -359,12 +457,12 @@ impl SpriteRenderer {
             Option<(crate::TilemapDraw<'_>, &crate::OrthographicCamera)>,
         ),
         view_projection: Mat4,
-        layers: (Overlay<'_>, Option<&ParticleSystem2d>),
+        layers: (Overlay<'_>, Option<&ParticleSystem2d>, bool),
         viewport: PhysicalSize<u32>,
         scale_factor: f64,
     ) -> Result<Option<SpriteDraws<'_>>, RenderError> {
         let (world, tilemap) = scene;
-        let (overlay, particles) = layers;
+        let (overlay, particles, lit) = layers;
         let mut quads = Vec::new();
         if let Some((tiles, camera)) = tilemap {
             if !tiles.map.matches(tiles.tileset) {
@@ -379,6 +477,7 @@ impl SpriteRenderer {
                         tiles.map.tile_size(),
                         Mat4::from_translation(center.extend(0.0)),
                         Some(frame),
+                        None,
                     ))
                 },
             ));
@@ -391,7 +490,14 @@ impl SpriteRenderer {
                         .get::<crate::WorldTransform>(entity)
                         .map_or_else(|| transform.matrix(), |world| world.0);
                     let frame = world.get::<Animator>(entity).map(Animator::frame);
-                    (sprite.layer, sprite.texture, sprite.size, matrix, frame)
+                    (
+                        sprite.layer,
+                        sprite.texture,
+                        sprite.size,
+                        matrix,
+                        frame,
+                        world.get::<NormalMap2d>(entity).map(|normal| normal.0),
+                    )
                 }),
         );
         // Keep row-major map order and entity ID order for equal layers. Tiles
@@ -401,7 +507,7 @@ impl SpriteRenderer {
         let mut draws = Vec::new();
         let vertex_limit = (device.limits().max_buffer_size / size_of::<SpriteVertex>() as u64)
             .min(u64::from(u32::MAX)) as usize;
-        for (_, texture_id, size, matrix, frame) in quads {
+        for (_, texture_id, size, matrix, frame, normal) in quads {
             let texture = self
                 .textures
                 .get(&texture_id)
@@ -420,23 +526,34 @@ impl SpriteRenderer {
                     texture.image.height(),
                 ),
             };
-            let uv = frame.map_or(uv, |frame| {
-                frame.normalized_bounds(width, height).map_or_else(
-                    || {
-                        if !texture.warned_invalid_frame.replace(true) {
-                            tracing::warn!(asset = ?texture_id, "sprite frame outside texture; drawing the complete image");
-                        }
-                        uv
-                    },
-                    |frame| frame_uv(uv, frame),
-                )
-            });
+            let frame = frame.and_then(|frame| {
+                let bounds = frame.normalized_bounds(width, height);
+                if bounds.is_none() && !texture.warned_invalid_frame.replace(true) {
+                    tracing::warn!(asset = ?texture_id, "sprite frame outside texture; drawing the complete image");
+                }
+                bounds
+            }).unwrap_or(FULL_UV);
+            let normal = normal
+                .and_then(|id| self.normals.get(&id))
+                .filter(|texture| {
+                    lit && texture.image.width() == width && texture.image.height() == height
+                })
+                .unwrap_or(&self.flat_normal);
+            let mut quad = quad_vertices(
+                size,
+                view_projection * matrix,
+                frame_uv(uv, frame),
+                [1.0; 4],
+            );
+            if lit {
+                light_quad(&mut quad, matrix, frame);
+            }
             append_quad(
                 &mut vertices,
                 &mut draws,
                 vertex_limit,
-                group,
-                quad_vertices(size, view_projection * matrix, uv, [1.0; 4]),
+                (group, &normal.group),
+                quad,
             )?;
         }
         if let (Some(font), Some(particles)) = (&self.font, particles) {
@@ -445,7 +562,7 @@ impl SpriteRenderer {
                     &mut vertices,
                     &mut draws,
                     vertex_limit,
-                    &font.group,
+                    (&font.group, &self.flat_normal.group),
                     quad_vertices(
                         Vec2::splat(size),
                         view_projection * Mat4::from_translation(position.extend(0.0)),
@@ -473,7 +590,7 @@ impl SpriteRenderer {
                     &mut vertices,
                     &mut draws,
                     vertex_limit,
-                    &font.group,
+                    (&font.group, &self.flat_normal.group),
                     quad_vertices(
                         size,
                         Mat4::from_translation(translation.extend(0.0)),
@@ -525,6 +642,7 @@ impl SpriteRenderer {
             pipeline,
             buffer,
             draws,
+            lighting: self.lighting.group(lit),
         }))
     }
 }
@@ -575,9 +693,9 @@ fn upload_rect(queue: &wgpu::Queue, texture: &wgpu::Texture, rect: Rect, pixels:
 
 fn append_quad<'a>(
     vertices: &mut Vec<SpriteVertex>,
-    draws: &mut Vec<(&'a wgpu::BindGroup, Range<u32>)>,
+    draws: &mut Vec<(SpriteBindings<'a>, Range<u32>)>,
     vertex_limit: usize,
-    group: &'a wgpu::BindGroup,
+    group: SpriteBindings<'a>,
     quad: [SpriteVertex; 6],
 ) -> Result<(), RenderError> {
     if vertices.len().saturating_add(quad.len()) > vertex_limit {
@@ -645,7 +763,67 @@ fn quad_vertices(size: Vec2, matrix: Mat4, uv: [[f32; 2]; 2], tint: [f32; 4]) ->
         position: (matrix * glam::Vec4::new(x, y, 0.0, 1.0)).to_array(),
         uv,
         tint,
+        world: [x, y, 0.0],
+        normal_uv: [0.0; 2],
+        tangent: [1.0, 0.0, 0.0, 1.0],
     })
+}
+
+fn create_normal_texture(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    width: u32,
+    height: u32,
+    revision: u64,
+) -> NormalTexture {
+    let image = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("linear sprite normal texture"),
+        size: extent(width, height),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    });
+    let view = image.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sprite normal texture binding"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    });
+    NormalTexture {
+        image,
+        group,
+        revision,
+    }
+}
+
+fn light_quad(quad: &mut [SpriteVertex; 6], model: Mat4, normal_uv: [[f32; 2]; 2]) {
+    let [[u0, v0], [u1, v1]] = normal_uv;
+    let x = model
+        .x_axis
+        .truncate()
+        .truncate()
+        .try_normalize()
+        .unwrap_or(Vec2::X);
+    let y = model.y_axis.truncate().truncate();
+    let y = (y - x * y.dot(x))
+        .try_normalize()
+        .unwrap_or_else(|| x.perp());
+    let tangent = [x.x, x.y, y.x, y.y];
+    let uv = [[u0, v0], [u0, v1], [u1, v0], [u1, v0], [u0, v1], [u1, v1]];
+    for (vertex, normal_uv) in quad.iter_mut().zip(uv) {
+        let [x, y, _] = vertex.world;
+        let world = model * glam::Vec4::new(x, y, 0.0, 1.0);
+        vertex.world = [world.x, world.y, 1.0];
+        vertex.normal_uv = normal_uv;
+        vertex.tangent = tangent;
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +913,20 @@ mod tests {
             .normalized_bounds(32, 16)
             .is_none()
         );
+    }
+
+    #[test]
+    fn normals_use_frame_uv_and_rotate_with_the_sprite() {
+        let model = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let frame = [[0.25, 0.5], [0.5, 0.75]];
+        let atlas = [[0.125, 0.125], [0.25, 0.25]];
+        let mut quad = quad_vertices(Vec2::ONE, model, frame_uv(atlas, frame), [1.0; 4]);
+        light_quad(&mut quad, model, frame);
+        assert_eq!(quad[0].normal_uv, frame[0]);
+        assert_ne!(quad[0].normal_uv, quad[0].uv);
+        assert!((Vec2::from_slice(&quad[0].tangent) - Vec2::Y).length() < 1e-6);
+        assert!((Vec2::from_slice(&quad[0].tangent[2..]) + Vec2::X).length() < 1e-6);
+        assert_eq!(quad[0].world[2], 1.0);
     }
 
     #[test]

@@ -5,8 +5,8 @@ use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
 use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::{
-    AssetId, AssetStore, Mat4, OrthographicCamera, ParticleSystem2d, TextRun, UiFrame, UiResponse,
-    Vec2, World,
+    AssetId, AssetStore, Lighting2d, LightingError, Mat4, OrthographicCamera, ParticleSystem2d,
+    TextRun, UiFrame, UiResponse, Vec2, World,
 };
 
 use super::render_2d::sprite::{Overlay, SpriteRenderer};
@@ -48,6 +48,8 @@ pub enum FrameStatus {
 /// Errors initializing the renderer, preparing geometry, or drawing a frame.
 #[derive(Debug, Error)]
 pub enum RenderError {
+    #[error(transparent)]
+    Lighting(#[from] LightingError),
     #[error(transparent)]
     Asset(#[from] crate::AssetError),
     #[error(transparent)]
@@ -211,7 +213,7 @@ impl Renderer {
         });
         let renderer = Self {
             window,
-            sprites: SpriteRenderer::new(&device),
+            sprites: SpriteRenderer::new(&device, &queue),
             instance,
             surface,
             adapter,
@@ -305,7 +307,7 @@ impl Renderer {
                     bytemuck::bytes_of(&model_view_projection.to_cols_array()),
                 );
             }
-            renderer.present(frame, clear, |pass| {
+            renderer.present(frame, clear, None, |pass| {
                 if let Some(mesh) = mesh {
                     let (_, pipeline) = renderer.pipeline.as_ref().expect("surface is configured");
                     pass.set_pipeline(pipeline);
@@ -344,6 +346,20 @@ impl Renderer {
     /// Release a GPU texture without changing the source asset store.
     pub fn unload_sprite_texture(&mut self, id: AssetId) -> bool {
         self.sprites.unload(id)
+    }
+
+    /// Upload a sprite normal map as linear PNG data. A loaded revision is reused.
+    /// The map is sampled only when its dimensions match the sprite's color texture.
+    pub fn load_normal_map(&mut self, assets: &AssetStore, id: AssetId) -> Result<(), RenderError> {
+        self.check_gpu()?;
+        self.sprites
+            .load_normal_map(&self.device, &self.queue, assets, id)?;
+        self.check_gpu()
+    }
+
+    /// Release a GPU normal map without changing the source asset store.
+    pub fn unload_normal_map(&mut self, id: AssetId) -> bool {
+        self.sprites.unload_normal_map(id)
     }
 
     /// Clear the window and draw entities with a sprite and a transform.
@@ -385,7 +401,7 @@ impl Renderer {
             camera,
             lines,
             Overlay::Text(text),
-            None,
+            (None, None),
         )
     }
 
@@ -412,7 +428,14 @@ impl Renderer {
         ui: &UiFrame<'_>,
         response: UiResponse,
     ) -> Result<FrameStatus, RenderError> {
-        self.draw_scene(clear, scene, camera, lines, Overlay::Ui(ui, response), None)
+        self.draw_scene(
+            clear,
+            scene,
+            camera,
+            lines,
+            Overlay::Ui(ui, response),
+            (None, None),
+        )
     }
 
     /// Draw a tilemap, sprites, and world-space particles, followed by debug lines and UI.
@@ -431,7 +454,30 @@ impl Renderer {
             camera,
             lines,
             Overlay::Ui(ui.0, ui.1),
-            (!particles.is_empty()).then_some(particles),
+            ((!particles.is_empty()).then_some(particles), None),
+        )
+    }
+
+    /// Draw a lit tilemap and sprites, then unlit particles, lines, and UI.
+    pub fn render_tilemap_with_lighting(
+        &mut self,
+        clear: [f64; 4],
+        scene: (&World, Option<crate::TilemapDraw<'_>>),
+        camera: &OrthographicCamera,
+        lines: &[DebugLine2d],
+        ui: (&UiFrame<'_>, UiResponse),
+        effects: (&ParticleSystem2d, Lighting2d<'_>),
+    ) -> Result<FrameStatus, RenderError> {
+        self.draw_scene(
+            clear,
+            scene,
+            camera,
+            lines,
+            Overlay::Ui(ui.0, ui.1),
+            (
+                (!effects.0.is_empty()).then_some(effects.0),
+                Some(effects.1),
+            ),
         )
     }
 
@@ -442,8 +488,9 @@ impl Renderer {
         camera: &OrthographicCamera,
         lines: &[DebugLine2d],
         overlay: Overlay<'_>,
-        particles: Option<&ParticleSystem2d>,
+        effects: (Option<&ParticleSystem2d>, Option<Lighting2d<'_>>),
     ) -> Result<FrameStatus, RenderError> {
+        let (particles, lighting) = effects;
         self.draw_frame(|renderer, frame, size| {
             let view_projection = camera
                 .view_projection(size)
@@ -464,6 +511,16 @@ impl Renderer {
                     .sprites
                     .ensure_font(&renderer.device, &renderer.queue);
             }
+            let shadows = lighting
+                .map(|lighting| {
+                    renderer.sprites.lighting.prepare(
+                        &renderer.queue,
+                        lighting,
+                        view_projection,
+                        size,
+                    )
+                })
+                .transpose()?;
             let draws = renderer.sprites.prepare(
                 &renderer.device,
                 (scene.0, scene.1.as_ref().map(|tiles| (*tiles, camera))),
@@ -475,6 +532,7 @@ impl Renderer {
                         overlay
                     },
                     particles,
+                    shadows.is_some(),
                 ),
                 size,
                 renderer.window.scale_factor(),
@@ -484,14 +542,14 @@ impl Renderer {
                     &renderer.device,
                     (&World::new(), None),
                     view_projection,
-                    (overlay, None),
+                    (overlay, None, false),
                     size,
                     renderer.window.scale_factor(),
                 )?
             } else {
                 None
             };
-            renderer.present(frame, clear, |pass| {
+            renderer.present(frame, clear, shadows, |pass| {
                 if let Some(draws) = &draws {
                     draws.draw(pass);
                 }
@@ -685,6 +743,7 @@ impl Renderer {
         &self,
         frame: wgpu::SurfaceTexture,
         [r, g, b, a]: [f64; 4],
+        shadows: Option<u32>,
         draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) -> Result<(), RenderError> {
         let view = frame.texture.create_view(&Default::default());
@@ -693,6 +752,9 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("game frame"),
             });
+        if let Some(vertices) = shadows {
+            self.sprites.lighting.draw_mask(&mut encoder, vertices);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("game render pass"),
