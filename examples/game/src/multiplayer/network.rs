@@ -342,6 +342,7 @@ async fn session(
     .await??;
     let echo_deadline = time::Instant::now() + HANDSHAKE_TIMEOUT;
     let mut echo_pending = true;
+    let mut lobby_received = false;
     let mut nonce = 0_u64;
     let mut assembler = SnapshotAssembler::default();
     let mut transition = 0;
@@ -359,6 +360,9 @@ async fn session(
         tokio::select! {
             _ = time::sleep_until(echo_deadline), if echo_pending => {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "server echo timed out"));
+            }
+            _ = time::sleep_until(echo_deadline), if !lobby_received => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "server lobby state timed out"));
             }
             _ = time::sleep_until(pong_deadline), if pending.is_some() => {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "server heartbeat timed out"));
@@ -404,6 +408,7 @@ async fn session(
                         membership = epoch;
                         playing = is_playing;
                     }
+                    lobby_received = true;
                     lobby.view.send_replace(Some(LobbyView { membership, state }));
                 }
                 (epoch, Body::LobbyError(error)) if epoch == membership => {
@@ -740,6 +745,64 @@ mod tests {
         .encode_to_vec();
         peer.write_u32(payload.len() as u32).await.unwrap();
         peer.write_all(&payload).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_lobby_state_times_out_even_with_working_heartbeat() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut connection = TcpConnection::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut peer = listener.accept().await.unwrap().0;
+        let (events, _receiver) = mpsc::sync_channel(16);
+        let fake_server = async {
+            assert!(matches!(read_body(&mut peer).await, Body::Hello(_)));
+            write_body(
+                &mut peer,
+                Body::Welcome(protocol::Welcome {
+                    protocol_version: VERSION,
+                    player_id: 1,
+                }),
+            )
+            .await;
+            loop {
+                match read_body(&mut peer).await {
+                    Body::EchoRequest(request) => {
+                        write_body(
+                            &mut peer,
+                            Body::EchoResponse(protocol::EchoResponse {
+                                payload: request.payload,
+                            }),
+                        )
+                        .await
+                    }
+                    Body::Ping(ping) => {
+                        write_body(&mut peer, Body::Pong(protocol::Pong { nonce: ping.nonce }))
+                            .await
+                    }
+                    _ => panic!("unexpected message before the lobby"),
+                }
+            }
+        };
+        let result = tokio::select! {
+            result = session(
+                &mut connection,
+                events,
+                watch::channel(None).1,
+                watch::channel(None).0,
+                LobbyChannels {
+                    commands: async_mpsc::channel(1).1,
+                    view: watch::channel(None).0,
+                },
+                HEARTBEAT_INTERVAL,
+                Duration::from_secs(2),
+            ) => result,
+            _ = fake_server => unreachable!(),
+            _ = time::sleep(HANDSHAKE_TIMEOUT + Duration::from_secs(1)) => panic!("missing lobby timeout"),
+        };
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "server lobby state timed out");
     }
 
     #[tokio::test]

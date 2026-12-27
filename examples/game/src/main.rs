@@ -36,12 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(USAGE.into()),
         }
     }
-    let (client, worker) = if let Some(address) = server {
-        let (client, worker) = NetworkClient::start(address)?;
-        (Some(client), Some(worker))
-    } else {
-        (None, None)
-    };
+    let client = server.map(NetworkClient::start).transpose()?;
     tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
         .init();
@@ -66,9 +61,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lighting_enabled,
             frame_stats,
         ));
-    if let Some(worker) = worker {
-        worker.join().map_err(|_| "network worker panicked")?;
-    }
     result?;
     Ok(())
 }

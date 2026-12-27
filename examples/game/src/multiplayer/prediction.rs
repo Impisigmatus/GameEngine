@@ -20,7 +20,7 @@ pub(crate) struct Prediction {
 
 impl Prediction {
     pub(crate) fn reconcile(&mut self, state: PredictionState, scene: &SceneGeometry) {
-        let old_position = self.position();
+        let old_position = self.state.as_ref().map(position);
         self.pending
             .retain(|command| command.sequence > state.acknowledged_input);
         let mut state = state;
@@ -29,7 +29,7 @@ impl Prediction {
         }
         let difference = old_position.map_or(Vec2::ZERO, |old| old - position(&state));
         self.correction = if difference.length_squared() <= 0.12_f32.powi(2) {
-            difference
+            self.correction + difference
         } else {
             Vec2::ZERO
         };
@@ -329,6 +329,25 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn matching_server_state_does_not_snap_a_smoothed_position() {
+        let scene = test_scene();
+        let state = PredictionState {
+            y: -0.61,
+            grounded: true,
+            ..Default::default()
+        };
+        let mut predicted = Prediction {
+            state: Some(state),
+            correction: Vec2::new(-0.15, 0.0),
+            ..Prediction::default()
+        };
+
+        let displayed = predicted.position();
+        predicted.reconcile(state, &scene);
+        assert_eq!(predicted.position(), displayed);
     }
 
     #[test]

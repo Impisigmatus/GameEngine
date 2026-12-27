@@ -6,6 +6,7 @@ use game_engine::{
 const RESUME: UiId = UiId(1);
 const QUIT: UiId = UiId(2);
 const LEAVE_ROOM: UiId = UiId(3);
+const CONNECT: UiId = UiId(4);
 const PANEL_COLOR: [f32; 4] = [0.018, 0.035, 0.065, 0.93];
 
 #[derive(Default)]
@@ -19,6 +20,7 @@ pub(crate) struct DemoUi {
 pub(crate) struct MenuUpdate {
     pub(crate) blocks_gameplay: bool,
     pub(crate) quit: bool,
+    pub(crate) connect: bool,
     pub(crate) leave_room: bool,
 }
 
@@ -31,6 +33,7 @@ impl DemoUi {
         }
         let mut quit = false;
         let mut leave_room = false;
+        let mut connect = false;
         self.response = UiResponse::default();
         if self.menu_open {
             let frame = menu(viewport(input), online);
@@ -41,6 +44,10 @@ impl DemoUi {
                     self.state.cancel();
                 }
                 Some(UiEvent::Clicked(QUIT)) => quit = true,
+                Some(UiEvent::Clicked(CONNECT)) => {
+                    self.state.cancel();
+                    connect = true;
+                }
                 Some(UiEvent::Clicked(LEAVE_ROOM)) => {
                     self.menu_open = false;
                     self.state.cancel();
@@ -52,6 +59,7 @@ impl DemoUi {
         MenuUpdate {
             blocks_gameplay: was_open || self.menu_open || self.response.captures_pointer,
             quit,
+            connect,
             leave_room,
         }
     }
@@ -117,8 +125,7 @@ pub(crate) fn centered_label(text: &str, rect: UiRect, max_scale: f32) -> TextRu
 
 fn menu(viewport: Vec2, online: bool) -> UiFrame<'static> {
     let mut frame = UiFrame::default();
-    let size =
-        (viewport - Vec2::splat(16.0)).min(Vec2::new(280.0, if online { 232.0 } else { 184.0 }));
+    let size = (viewport - Vec2::splat(16.0)).min(Vec2::new(280.0, 232.0));
     if !size.cmpgt(Vec2::ZERO).all() {
         return frame;
     }
@@ -127,12 +134,7 @@ fn menu(viewport: Vec2, online: bool) -> UiFrame<'static> {
         size,
     };
     let padding = (size.min_element() / 8.0).min(16.0);
-    let column = UiColumn::new(
-        rect,
-        padding,
-        (padding * 0.65).min(10.0),
-        if online { 4 } else { 3 },
-    );
+    let column = UiColumn::new(rect, padding, (padding * 0.65).min(10.0), 4);
     frame.items.push(UiItem::Panel(UiPanel {
         rect: UiRect {
             position: Vec2::ZERO,
@@ -156,7 +158,7 @@ fn menu(viewport: Vec2, online: bool) -> UiFrame<'static> {
             (QUIT, "QUIT"),
         ]
     } else {
-        &[(RESUME, "RESUME"), (QUIT, "QUIT")]
+        &[(RESUME, "RESUME"), (CONNECT, "CONNECT"), (QUIT, "QUIT")]
     };
     for (index, &(id, text)) in buttons.iter().enumerate() {
         let row = index as u32 + 1;

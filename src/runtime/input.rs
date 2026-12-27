@@ -74,6 +74,7 @@ pub struct InputState {
     focused: bool,
     lost_focus: bool,
     fixed: bool,
+    text: String,
 }
 
 impl InputState {
@@ -94,6 +95,22 @@ impl InputState {
             focused: false,
             lost_focus: false,
             fixed: false,
+            text: String::new(),
+        }
+    }
+
+    /// Text entered in the current variable frame. Backspace is represented
+    /// by U+0008. Fixed updates receive an empty string.
+    pub fn text(&self) -> &str {
+        if self.fixed { "" } else { &self.text }
+    }
+
+    pub(crate) fn push_text(&mut self, text: &str) {
+        for character in text.chars() {
+            if self.text.len() + character.len_utf8() > 256 {
+                break;
+            }
+            self.text.push(character);
         }
     }
 
@@ -166,6 +183,7 @@ impl InputState {
         if !focused {
             self.lost_focus |= self.focused;
             self.reset_buttons();
+            self.text.clear();
         }
         self.focused = focused;
     }
@@ -218,6 +236,7 @@ impl InputState {
     }
 
     pub(crate) fn finish_frame(&mut self) {
+        self.text.clear();
         self.lost_focus = false;
         self.left_press = None;
         self.left_release = None;

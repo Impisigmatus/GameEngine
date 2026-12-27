@@ -1,5 +1,6 @@
 use std::{
     path::Path,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -18,8 +19,11 @@ use crate::{
         protocol::{LobbyCommand, lobby_command::Action},
     },
     scenes::{LEVELS, LocalScene},
-    ui::hud::DemoUi,
     ui::lobby::LobbyUi,
+    ui::{
+        connect::{ConnectAction, ConnectUi},
+        hud::DemoUi,
+    },
 };
 
 pub(crate) const CHANGE_COLOR: &str = "change_color";
@@ -35,6 +39,7 @@ pub(crate) const SCALE_UP: &str = "scale_up";
 struct Resources {
     store: AssetStore,
     window_ready: Option<AssetId>,
+    window_ready_request: Option<AssetRequestId>,
     sprite_request: Option<AssetRequestId>,
     sprite: Option<AssetId>,
     tile_request: Option<AssetRequestId>,
@@ -52,61 +57,63 @@ impl Resources {
             .and_then(|path| path.parent().map(|directory| directory.join("resources")))
             .filter(|directory| directory.is_dir())
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"));
-        let mut store = AssetStore::new(root);
+        let mut resources = Self {
+            store: AssetStore::new(root),
+            window_ready: None,
+            window_ready_request: None,
+            sprite_request: None,
+            sprite: None,
+            tile_request: None,
+            normal_request: None,
+            normal: None,
+            tiles: None,
+            asset_status: "LOADING SPRITES",
+            uploaded: false,
+        };
+        resources.request_visuals(local_mode, lighting_enabled);
+        resources.window_ready_request = resources.request_asset("text/window-ready.txt");
+        if let Some(audio) = audio {
+            audio.request(&mut resources.store);
+        }
+        resources
+    }
+
+    fn request_visuals(&mut self, local_mode: bool, lighting_enabled: bool) {
         let sprite_file = if local_mode {
             "textures/diamond.png"
         } else {
             "textures/player-animation.png"
         };
-        let sprite_request = store
-            .request_load(sprite_file)
-            .map_err(|error| {
-                eprintln!("Could not request the sprite: {error}");
-            })
-            .ok();
-        let tile_request = if local_mode {
-            None
-        } else {
-            store
-                .request_load("textures/terrain.png")
-                .map_err(|error| {
-                    eprintln!("Could not request the tileset: {error}");
-                })
-                .ok()
-        };
-        let normal_request = if lighting_enabled && !local_mode {
-            store
-                .request_load("textures/player-animation-normal.png")
-                .map_err(|error| {
-                    eprintln!("Could not request the sprite normal map: {error}");
-                })
-                .ok()
-        } else {
-            None
-        };
-        if let Err(error) = store.request_load("text/window-ready.txt") {
-            eprintln!("Could not request the window message: {error}");
+        self.sprite_request = self.request_asset(sprite_file);
+        if !local_mode {
+            self.tile_request = self.request_asset("textures/terrain.png");
+            if lighting_enabled {
+                self.normal_request = self.request_asset("textures/player-animation-normal.png");
+            }
         }
-        if let Some(audio) = audio {
-            audio.request(&mut store);
-        }
-        let asset_status = if sprite_request.is_some() {
+        self.asset_status = if self.sprite_request.is_some() {
             "LOADING SPRITES"
         } else {
             "SPRITE LOAD FAILED"
         };
-        Self {
-            store,
-            window_ready: None,
-            sprite_request,
-            sprite: None,
-            tile_request,
-            normal_request,
-            normal: None,
-            tiles: None,
-            asset_status,
-            uploaded: false,
+    }
+
+    fn request_asset(&mut self, path: &str) -> Option<AssetRequestId> {
+        self.store
+            .request_load(path)
+            .map_err(|error| {
+                eprintln!("Could not request {path}: {error}");
+            })
+            .ok()
+    }
+
+    fn enter_network_mode(&mut self, renderer: &mut Renderer, lighting_enabled: bool) {
+        if let Some(sprite) = self.sprite.take() {
+            renderer.unload_sprite_texture(sprite);
+            self.store.unload(sprite);
         }
+        self.uploaded = false;
+        self.request_visuals(false, lighting_enabled);
     }
 
     fn poll(
@@ -158,9 +165,13 @@ impl Resources {
                     {
                         continue;
                     }
-                    self.window_ready = Some(id);
-                    if let Some(message) = self.store.get(id) {
-                        println!("{}", String::from_utf8_lossy(&message).trim_end());
+                    if Some(request) == self.window_ready_request {
+                        self.window_ready = Some(id);
+                        if let Some(message) = self.store.get(id) {
+                            println!("{}", String::from_utf8_lossy(&message).trim_end());
+                        }
+                    } else {
+                        self.store.unload(id);
                     }
                 }
                 AssetEvent::LoadFailed { request, error } => {
@@ -169,7 +180,7 @@ impl Resources {
                     }
                     eprintln!("Asset loading failed: {error}");
                 }
-                AssetEvent::Reloaded { id } => {
+                AssetEvent::Reloaded { id } if Some(id) == self.sprite => {
                     let already_uploaded = self.uploaded;
                     if self.upload(renderer, id) {
                         println!("Sprite reloaded.");
@@ -178,6 +189,7 @@ impl Resources {
                         }
                     }
                 }
+                AssetEvent::Reloaded { .. } => {}
                 AssetEvent::ReloadFailed { error, .. } => {
                     eprintln!("Asset refresh failed: {error}");
                 }
@@ -214,6 +226,9 @@ impl Resources {
 pub(crate) struct ExampleGame {
     local_mode: bool,
     network: Option<NetworkClient>,
+    pending_connection: Option<NetworkClient>,
+    network_workers: Vec<JoinHandle<()>>,
+    connect_ui: Option<ConnectUi>,
     multiplayer: Multiplayer,
     lobby_ui: LobbyUi,
     resources: Option<Resources>,
@@ -242,7 +257,7 @@ pub(crate) struct ExampleGame {
 
 impl ExampleGame {
     pub(crate) fn new(
-        network: Option<NetworkClient>,
+        network: Option<(NetworkClient, JoinHandle<()>)>,
         audio_enabled: bool,
         particles_enabled: bool,
         lighting_enabled: bool,
@@ -252,14 +267,99 @@ impl ExampleGame {
         if !particles_enabled {
             multiplayer.particles = game_engine::ParticleSystem2d::new(0, 1);
         }
+        let (network, worker) = network.unzip();
         Self {
             local_mode: network.is_none(),
+            network_workers: worker.into_iter().collect(),
             audio_enabled,
             lighting_enabled,
             frame_stats: frame_stats.then(Vec::new),
             multiplayer,
             network,
             ..Self::default()
+        }
+    }
+
+    fn reap_workers(&mut self) {
+        let mut index = 0;
+        while index < self.network_workers.len() {
+            if self.network_workers[index].is_finished() {
+                if self.network_workers.swap_remove(index).join().is_err() {
+                    eprintln!("Network worker panicked.");
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn update_connection(&mut self, input: &game_engine::InputState) {
+        let ui = self.connect_ui.as_mut().expect("connection dialog is open");
+        match ui.update(input, self.pending_connection.is_some()) {
+            Some(ConnectAction::Cancel) => {
+                self.pending_connection = None;
+                self.connect_ui = None;
+                return;
+            }
+            Some(ConnectAction::Connect(address)) => match NetworkClient::start(address) {
+                Ok((client, worker)) => {
+                    self.pending_connection = Some(client);
+                    self.network_workers.push(worker);
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("Could not start connection: {error}");
+                    ui.failed("COULD NOT START CONNECTION");
+                    return;
+                }
+            },
+            None => {}
+        }
+
+        let Some(client) = &mut self.pending_connection else {
+            return;
+        };
+        let failure = match client.result.try_recv() {
+            Ok(Err(error)) => {
+                eprintln!("Could not connect: {error}");
+                Some(match error.kind() {
+                    std::io::ErrorKind::ConnectionRefused => "SERVER REFUSED CONNECTION",
+                    std::io::ErrorKind::TimedOut => "CONNECTION TIMED OUT",
+                    std::io::ErrorKind::InvalidData => "INCOMPATIBLE SERVER OR INVALID RESPONSE",
+                    std::io::ErrorKind::ConnectionAborted => "SERVER REJECTED CONNECTION",
+                    _ => "CONNECTION FAILED. TRY AGAIN",
+                })
+            }
+            Ok(Ok(())) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                Some("CONNECTION CLOSED. TRY AGAIN")
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+        };
+        if let Some(message) = failure {
+            ui.failed(message);
+            self.pending_connection = None;
+            return;
+        }
+        if client.lobby.borrow().is_none() {
+            return;
+        }
+        self.enter_network_mode();
+    }
+
+    fn enter_network_mode(&mut self) {
+        self.network = self.pending_connection.take();
+        self.connect_ui = None;
+        self.local_mode = false;
+        self.world = World::new();
+        self.player = None;
+        self.local_bounds = None;
+        self.scene = SceneInstance::default();
+        self.scene_index = None;
+        self.camera.reset();
+        self.camera_target = None;
+        self.ui = DemoUi::default();
+        if let (Some(resources), Some(renderer)) = (&mut self.resources, &mut self.graphics) {
+            resources.enter_network_mode(renderer, self.lighting_enabled);
         }
     }
 
@@ -516,8 +616,9 @@ impl Game for ExampleGame {
         let axis = |positive, negative| {
             i8::from(input.action(positive).held) - i8::from(input.action(negative).held)
         };
-        let menu_blocks =
-            self.ui.menu_open || input.button(InputButton::Key(KeyCode::Escape)).pressed;
+        let menu_blocks = self.connect_ui.is_some()
+            || self.ui.menu_open
+            || input.button(InputButton::Key(KeyCode::Escape)).pressed;
         let horizontal = if menu_blocks {
             0
         } else {
@@ -576,6 +677,7 @@ impl Game for ExampleGame {
     }
 
     fn update(&mut self, ctx: &mut Context) {
+        self.reap_workers();
         if let (Some(resources), Some(renderer)) = (&mut self.resources, &mut self.graphics)
             && resources.poll(renderer, self.audio.as_mut()).is_some()
             && self.local_mode
@@ -586,6 +688,10 @@ impl Game for ExampleGame {
             .advance_animations(ctx.delta_time(), &mut self.world);
         self.poll_network(ctx.frame_time());
         let input = ctx.input();
+        if self.connect_ui.is_some() {
+            self.update_connection(input);
+            return;
+        }
         if let Some(audio) = &mut self.audio {
             if input.button(InputButton::Key(KeyCode::KeyM)).pressed {
                 audio.toggle_mute();
@@ -613,6 +719,10 @@ impl Game for ExampleGame {
         }
         let was_open = self.ui.menu_open;
         let menu = self.ui.update(input, !self.local_mode);
+        if menu.connect {
+            self.connect_ui = Some(ConnectUi::default());
+            return;
+        }
         if menu.leave_room
             && let Some(client) = &self.network
             && !client.lobby_command(
@@ -778,7 +888,12 @@ impl Game for ExampleGame {
         );
         let lobby_screen = (!self.local_mode && !self.lobby_ui.playing())
             .then(|| self.lobby_ui.screen(self.multiplayer.own_id));
-        let (ui, ui_response) = if let Some(screen) = &lobby_screen {
+        let (ui, ui_response) = if let Some(connect) = &self.connect_ui {
+            (
+                connect.frame(ctx.input(), self.pending_connection.is_some()),
+                connect.response,
+            )
+        } else if let Some(screen) = &lobby_screen {
             (screen.frame(ctx.input()), self.lobby_ui.response)
         } else {
             (
@@ -861,6 +976,12 @@ impl Game for ExampleGame {
 
     fn shutdown(&mut self, _ctx: &mut Context) {
         self.network = None;
+        self.pending_connection = None;
+        for worker in self.network_workers.drain(..) {
+            if worker.join().is_err() {
+                eprintln!("Network worker panicked.");
+            }
+        }
         if let Some(audio) = self.audio.take() {
             audio.stop();
         }
@@ -918,6 +1039,7 @@ mod scene_tests {
                 tiles: None,
                 store,
                 window_ready: None,
+                window_ready_request: None,
                 sprite_request: None,
                 sprite: Some(texture),
                 asset_status: "SPRITES READY",

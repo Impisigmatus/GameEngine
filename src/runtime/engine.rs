@@ -8,7 +8,7 @@ use winit::{
     error::{EventLoopError, OsError},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::PhysicalKey,
+    keyboard::{Key, NamedKey, PhysicalKey},
     window::{Theme, Window, WindowId},
 };
 
@@ -370,8 +370,17 @@ impl<G: Game> ApplicationHandler for Application<G> {
                 event,
                 is_synthetic: false,
                 ..
-            } if !event.repeat && !self.suspended => {
-                if let PhysicalKey::Code(key) = event.physical_key {
+            } if !self.suspended => {
+                if event.state.is_pressed() {
+                    if event.logical_key == Key::Named(NamedKey::Backspace) {
+                        self.context.input.push_text("\u{8}");
+                    } else if let Some(text) = &event.text {
+                        self.context.input.push_text(text);
+                    }
+                }
+                if !event.repeat
+                    && let PhysicalKey::Code(key) = event.physical_key
+                {
                     self.context
                         .input
                         .set_button(InputButton::Key(key), event.state.is_pressed());
