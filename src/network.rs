@@ -1,7 +1,10 @@
 use std::{io, net::SocketAddr};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 use tokio_util::{
     bytes::{Buf, BufMut, BytesMut},
     codec::{Decoder, Encoder, Framed},
@@ -12,17 +15,25 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 
 /// A TCP stream carrying length-prefixed messages.
 pub struct TcpConnection {
-    stream: Framed<TcpStream, MessageCodec>,
+    stream: Framed<Box<dyn MessageStream>, MessageCodec>,
 }
+
+trait MessageStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> MessageStream for T {}
 
 impl TcpConnection {
     /// Connect to a TCP peer.
     pub async fn connect(address: SocketAddr) -> io::Result<Self> {
         let stream = TcpStream::connect(address).await?;
         stream.set_nodelay(true)?;
-        Ok(Self {
-            stream: Framed::new(stream, MessageCodec),
-        })
+        Ok(Self::from_stream(stream))
+    }
+
+    /// Frame messages on an established byte stream, including a verified TLS stream.
+    pub fn from_stream(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        Self {
+            stream: Framed::new(Box::new(stream), MessageCodec),
+        }
     }
 
     /// Send a nonempty payload of at most `MAX_MESSAGE_SIZE` bytes.

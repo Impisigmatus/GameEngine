@@ -15,7 +15,7 @@ use crate::{
     audio::AudioDemo,
     multiplayer::Multiplayer,
     multiplayer::network::{
-        NetworkClient, NetworkEvent, TILE_COUNT,
+        NetworkClient, NetworkEvent, ResumeTicket, ServerTls, TILE_COUNT,
         protocol::{LobbyCommand, lobby_command::Action},
     },
     scenes::{LEVELS, LocalScene},
@@ -226,6 +226,8 @@ impl Resources {
 pub(crate) struct ExampleGame {
     local_mode: bool,
     network: Option<NetworkClient>,
+    server_tls: Option<ServerTls>,
+    resume_ticket: Option<ResumeTicket>,
     pending_connection: Option<NetworkClient>,
     network_workers: Vec<JoinHandle<()>>,
     connect_ui: Option<ConnectUi>,
@@ -280,6 +282,11 @@ impl ExampleGame {
         }
     }
 
+    pub(crate) fn with_server_tls(mut self, tls: Option<ServerTls>) -> Self {
+        self.server_tls = tls;
+        self
+    }
+
     fn reap_workers(&mut self) {
         let mut index = 0;
         while index < self.network_workers.len() {
@@ -295,13 +302,24 @@ impl ExampleGame {
 
     fn update_connection(&mut self, input: &game_engine::InputState) {
         let ui = self.connect_ui.as_mut().expect("connection dialog is open");
-        match ui.update(input, self.pending_connection.is_some()) {
+        let attempt = match ui.update(input, self.pending_connection.is_some()) {
             Some(ConnectAction::Cancel) => {
                 self.pending_connection = None;
                 self.connect_ui = None;
+                self.resume_ticket = None;
                 return;
             }
-            Some(ConnectAction::Connect(address)) => match NetworkClient::start(address) {
+            Some(ConnectAction::Connect(address)) => Some(NetworkClient::start_with_tls(
+                address,
+                self.server_tls.clone(),
+            )),
+            Some(ConnectAction::Reconnect) => {
+                self.resume_ticket.as_ref().map(ResumeTicket::reconnect)
+            }
+            None => None,
+        };
+        if let Some(attempt) = attempt {
+            match attempt {
                 Ok((client, worker)) => {
                     self.pending_connection = Some(client);
                     self.network_workers.push(worker);
@@ -312,8 +330,7 @@ impl ExampleGame {
                     ui.failed("COULD NOT START CONNECTION");
                     return;
                 }
-            },
-            None => {}
+            }
         }
 
         let Some(client) = &mut self.pending_connection else {
@@ -326,6 +343,9 @@ impl ExampleGame {
                     std::io::ErrorKind::ConnectionRefused => "SERVER REFUSED CONNECTION",
                     std::io::ErrorKind::TimedOut => "CONNECTION TIMED OUT",
                     std::io::ErrorKind::InvalidData => "INCOMPATIBLE SERVER OR INVALID RESPONSE",
+                    std::io::ErrorKind::ConnectionAborted if self.resume_ticket.is_some() => {
+                        "COULD NOT RESTORE YOUR PLACE"
+                    }
                     std::io::ErrorKind::ConnectionAborted => "SERVER REJECTED CONNECTION",
                     _ => "CONNECTION FAILED. TRY AGAIN",
                 })
@@ -340,15 +360,27 @@ impl ExampleGame {
             self.pending_connection = None;
             return;
         }
-        if client.lobby.borrow().is_none() {
-            return;
+        let ready = client.lobby.borrow().as_ref().is_some_and(|view| {
+            self.resume_ticket.is_none()
+                || (view.state.playing
+                    && client
+                        .snapshots
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.membership == view.membership))
+        });
+        if ready {
+            self.enter_network_mode();
         }
-        self.enter_network_mode();
     }
 
     fn enter_network_mode(&mut self) {
         self.network = self.pending_connection.take();
         self.connect_ui = None;
+        self.resume_ticket = None;
+        if !self.local_mode {
+            return;
+        }
         self.local_mode = false;
         self.world = World::new();
         self.player = None;
@@ -421,8 +453,18 @@ impl ExampleGame {
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
         }
+        self.resume_ticket = self
+            .lobby_ui
+            .playing()
+            .then(|| client.resume_ticket())
+            .flatten();
+        if self.resume_ticket.is_some() {
+            self.connect_ui = Some(ConnectUi::reconnect());
+        }
         self.network = None;
         self.multiplayer.clear(&mut self.world);
+        self.camera.reset();
+        self.camera_target = None;
         self.multiplayer.own_id = None;
         self.lobby_ui.disconnected();
     }

@@ -50,6 +50,10 @@ func (w *world) join() (uint64, <-chan *protocol.Packet, uint64) {
 func (w *world) joinPlayer(id uint64, character uint32) (uint64, <-chan *protocol.Packet, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.joinPlayerLocked(id, character)
+}
+
+func (w *world) joinPlayerLocked(id uint64, character uint32) (uint64, <-chan *protocol.Packet, uint64) {
 	if id != 0 && w.players[id] != nil {
 		return 0, nil, 0
 	}
@@ -90,6 +94,46 @@ func (w *world) leave(id uint64) {
 		w.recordZone(id, false)
 	}
 	delete(w.players, id)
+}
+
+// Detach removes a player from simulation and preserves only data useful to resume.
+func (w *world) detachPlayer(id uint64) (player, uint64, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	p := w.players[id]
+	if p == nil {
+		return player{}, 0, false
+	}
+	if p.inZone {
+		w.recordZone(id, false)
+	}
+	delete(w.players, id)
+	return player{x: p.x, y: p.y, crouched: p.crouched, character: p.character, slot: p.slot}, w.transition, true
+}
+
+func (w *world) restorePlayer(id uint64, saved player, transition uint64) (uint64, <-chan *protocol.Packet, uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.players[id] != nil {
+		return 0, nil, 0
+	}
+	current := w.currentLevel()
+	if transition == w.transition {
+		clear := true
+		bounds := saved.bounds()
+		for _, other := range w.players {
+			if other.slot == saved.slot || bounds.overlaps(other.bounds()) {
+				clear = false
+				break
+			}
+		}
+		if clear && !bounds.overlaps(current.platform(w.sceneTick)) {
+			saved.snapshots = make(chan *protocol.Packet, 1)
+			w.players[id] = &saved
+			return id, saved.snapshots, w.zoneSequence
+		}
+	}
+	return w.joinPlayerLocked(id, saved.character)
 }
 
 func (w *world) input(id uint64, command *protocol.InputCommand, now time.Time) bool {

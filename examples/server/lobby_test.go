@@ -101,3 +101,67 @@ func TestLobbyPlayingRoomsKeepIndependentZonesAndTicks(t *testing.T) {
 		}
 	}
 }
+
+func TestReservedPlayerCanResumeOnCurrentLevel(t *testing.T) {
+	l := newLobby()
+	now := time.Now()
+	first, err := l.connectWithResume(nil, true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := l.connect()
+	apply := func(c *lobbyClient, action protocol.LobbyCommand_Action, id uint64) {
+		t.Helper()
+		if err := l.command(c, c.membership, &protocol.LobbyCommand{
+			Action: action, RoomId: id, Ready: true, Character: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(first, protocol.LobbyCommand_CREATE, 0)
+	room := first.room
+	apply(first, protocol.LobbyCommand_SELECT, 0)
+	apply(second, protocol.LobbyCommand_JOIN, room.id)
+	apply(first, protocol.LobbyCommand_READY, 0)
+	apply(second, protocol.LobbyCommand_READY, 0)
+	apply(first, protocol.LobbyCommand_START, 0)
+	token := first.resumeToken[:]
+	if _, err := l.connectWithResume(token, true, now); err == nil {
+		t.Fatal("an active player was attached twice")
+	}
+
+	previous := room.world.players[first.id]
+	previous.inputSequence, previous.acknowledgedInput, previous.jumpSequence = 12, 12, 3
+	l.closeClient(first, true, now)
+	if room.world.players[first.id] != nil || room.reserved != 1 || room.members[0] != second {
+		t.Fatal("disconnect should reserve the slot, remove the body and transfer host")
+	}
+	if _, err := l.connectWithResume(token, false, now); err == nil {
+		t.Fatal("unprotected transport was allowed to resume")
+	}
+	if !room.world.switchLevel(levels[1], []uint64{second.id}) {
+		t.Fatal("level transition failed")
+	}
+	returning, err := l.connectWithResume(token, true, now.Add(time.Second))
+	if err != nil || returning.id != first.id || returning.room != room ||
+		returning.character != 1 || returning.membership == first.membership || room.reserved != 0 {
+		t.Fatalf("could not restore the player: %v", err)
+	}
+	p := room.world.players[returning.id]
+	x, y := levels[1].spawn(p.slot)
+	if p.x != x || p.y != y || p.inputSequence != 0 || p.acknowledgedInput != 0 || p.jumpSequence != 0 {
+		t.Fatalf("resumed player did not reset at the current level spawn: %+v", p)
+	}
+	l.closeClient(returning, true, now)
+	l.disconnect(second)
+	if l.rooms[room.id] != room {
+		t.Fatal("an empty playing room should survive while a place is reserved")
+	}
+	l.tick(now.Add(resumeWindow))
+	if l.rooms[room.id] != nil {
+		t.Fatal("an expired reservation should remove the empty room")
+	}
+	if _, err := l.connectWithResume(token, true, now.Add(resumeWindow)); err == nil {
+		t.Fatal("an expired reservation was accepted")
+	}
+}

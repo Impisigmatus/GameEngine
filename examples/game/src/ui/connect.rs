@@ -13,6 +13,7 @@ const MAX_ADDRESS_LEN: usize = 64;
 
 pub(crate) struct ConnectUi {
     address: String,
+    reconnect: bool,
     error: Option<&'static str>,
     state: UiState,
     pub(crate) response: UiResponse,
@@ -20,6 +21,7 @@ pub(crate) struct ConnectUi {
 
 pub(crate) enum ConnectAction {
     Connect(SocketAddr),
+    Reconnect,
     Cancel,
 }
 
@@ -27,6 +29,7 @@ impl Default for ConnectUi {
     fn default() -> Self {
         Self {
             address: "127.0.0.1:7777".into(),
+            reconnect: false,
             error: None,
             state: UiState::default(),
             response: UiResponse::default(),
@@ -35,6 +38,13 @@ impl Default for ConnectUi {
 }
 
 impl ConnectUi {
+    pub(crate) fn reconnect() -> Self {
+        Self {
+            reconnect: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn failed(&mut self, message: &'static str) {
         self.error = Some(message);
         self.state.cancel();
@@ -56,7 +66,7 @@ impl ConnectUi {
     }
 
     pub(crate) fn update(&mut self, input: &InputState, connecting: bool) -> Option<ConnectAction> {
-        if !connecting {
+        if !connecting && !self.reconnect {
             self.edit_address(input.text());
         }
         let mut state = std::mem::take(&mut self.state);
@@ -71,6 +81,11 @@ impl ConnectUi {
         if !connecting
             && (pressed(KeyCode::Enter) || response.event == Some(UiEvent::Clicked(CONNECT)))
         {
+            if self.reconnect {
+                self.error = None;
+                self.state.cancel();
+                return Some(ConnectAction::Reconnect);
+            }
             match self.address.parse() {
                 Ok(address) => {
                     self.error = None;
@@ -109,10 +124,19 @@ impl ConnectUi {
             frame.items.push(UiItem::Panel(UiPanel { rect, color }));
         }
         for (row, label) in [
-            (0, "SERVER ADDRESS"),
+            (
+                0,
+                if self.reconnect {
+                    "CONNECTION LOST"
+                } else {
+                    "SERVER ADDRESS"
+                },
+            ),
             (
                 1,
-                if self.address.is_empty() {
+                if self.reconnect {
+                    "RETURN TO THE SAME ROOM"
+                } else if self.address.is_empty() {
                     "IP:PORT"
                 } else {
                     &self.address
@@ -123,7 +147,11 @@ impl ConnectUi {
                 if connecting {
                     "CONNECTING..."
                 } else {
-                    self.error.unwrap_or("ENTER AN IP ADDRESS AND PORT")
+                    self.error.unwrap_or(if self.reconnect {
+                        "CHOOSE RECONNECT OR CANCEL"
+                    } else {
+                        "ENTER AN IP ADDRESS AND PORT"
+                    })
                 },
             ),
         ] {
@@ -139,7 +167,18 @@ impl ConnectUi {
                     .push(UiItem::Text(centered_label(label, rect, 2.0)));
             }
         }
-        for (row, id, label) in [(3, CONNECT, "CONNECT"), (4, CANCEL, "CANCEL")] {
+        for (row, id, label) in [
+            (
+                3,
+                CONNECT,
+                if self.reconnect {
+                    "RECONNECT"
+                } else {
+                    "CONNECT"
+                },
+            ),
+            (4, CANCEL, "CANCEL"),
+        ] {
             if (id == CANCEL || !connecting)
                 && let Some(rect) = column.row(row)
             {

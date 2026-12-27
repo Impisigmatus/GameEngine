@@ -7,7 +7,7 @@ mod ui;
 use game_engine::{Engine, InputButton, KeyCode, MouseButton};
 use winit::window::Theme;
 
-use multiplayer::network::NetworkClient;
+use multiplayer::network::{NetworkClient, ServerTls};
 
 use game::{
     CHANGE_COLOR, ExampleGame, MOVE_DOWN, MOVE_LEFT, MOVE_RIGHT, MOVE_UP, ROTATE_LEFT,
@@ -18,16 +18,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut server = None;
     let mut title = None;
+    let mut tls_ca = None;
+    let mut tls_name = None;
     let mut audio_enabled = true;
     let mut particles_enabled = true;
     let mut lighting_enabled = true;
     let mut frame_stats = false;
-    const USAGE: &str = "usage: game [--server <ip:port>] [--title <title>] [--no-audio] [--no-particles] [--no-lighting] [--frame-stats]";
+    const USAGE: &str = "usage: game [--server <ip:port>] [--tls-ca <pem-path>] [--tls-name <server-name>] [--title <title>] [--no-audio] [--no-particles] [--no-lighting] [--frame-stats]";
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--server" if server.is_none() => {
                 server = Some(args.next().ok_or(USAGE)?.parse()?);
             }
+            "--tls-ca" if tls_ca.is_none() => tls_ca = Some(args.next().ok_or(USAGE)?),
+            "--tls-name" if tls_name.is_none() => tls_name = Some(args.next().ok_or(USAGE)?),
             "--title" if title.is_none() => title = Some(args.next().ok_or(USAGE)?),
             "--no-audio" => audio_enabled = false,
             "--no-particles" => particles_enabled = false,
@@ -36,7 +40,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(USAGE.into()),
         }
     }
-    let client = server.map(NetworkClient::start).transpose()?;
+    if tls_name.is_some() && tls_ca.is_none() {
+        return Err("--tls-name requires --tls-ca".into());
+    }
+    let tls = tls_ca
+        .map(|ca| ServerTls::load(std::path::Path::new(&ca), tls_name))
+        .transpose()?;
+    let client = server
+        .map(|address| NetworkClient::start_with_tls(address, tls.clone()))
+        .transpose()?;
     tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
         .init();
@@ -54,13 +66,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_action_binding(ROTATE_RIGHT, InputButton::Key(KeyCode::KeyE))
         .with_action_binding(SCALE_DOWN, InputButton::Key(KeyCode::KeyZ))
         .with_action_binding(SCALE_UP, InputButton::Key(KeyCode::KeyX))
-        .run(ExampleGame::new(
-            client,
-            audio_enabled,
-            particles_enabled,
-            lighting_enabled,
-            frame_stats,
-        ));
+        .run(
+            ExampleGame::new(
+                client,
+                audio_enabled,
+                particles_enabled,
+                lighting_enabled,
+                frame_stats,
+            )
+            .with_server_tls(tls),
+        );
     result?;
     Ok(())
 }

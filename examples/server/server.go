@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,7 +17,7 @@ import (
 )
 
 const (
-	protocolVersion  = 9
+	protocolVersion  = 10
 	maxMessageSize   = 64 * 1024
 	handshakeTimeout = 5 * time.Second
 	idleTimeout      = 8 * time.Second
@@ -67,7 +68,7 @@ func serve(ctx context.Context, listener net.Listener) error {
 }
 
 func handleClient(conn net.Conn, lobby *lobby) error {
-	if err := conn.SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		return err
 	}
 	packet, err := readPacket(conn)
@@ -77,14 +78,17 @@ func handleClient(conn net.Conn, lobby *lobby) error {
 	if packet.GetHello().GetProtocolVersion() != protocolVersion {
 		return writePacket(conn, disconnectPacket(fmt.Sprintf("expected Hello with protocol version %d", protocolVersion)))
 	}
-	client := lobby.connect()
-	if client == nil {
-		return writePacket(conn, disconnectPacket("server is full"))
+	client, err := lobby.connectWithResume(packet.GetHello().GetResumeToken(), trustedTransport(conn), time.Now())
+	if err != nil {
+		return writePacket(conn, disconnectPacket(err.Error()))
 	}
-	defer lobby.disconnect(client)
-	if err := writePacket(conn, &protocol.Packet{Body: &protocol.Packet_Welcome{
-		Welcome: &protocol.Welcome{ProtocolVersion: protocolVersion, PlayerId: client.id},
-	}}); err != nil {
+	allowResume := true
+	defer func() { lobby.closeClient(client, allowResume, time.Now()) }()
+	welcome := &protocol.Welcome{ProtocolVersion: protocolVersion, PlayerId: client.id}
+	if client.resumeToken != nil {
+		welcome.ResumeToken = client.resumeToken[:]
+	}
+	if err := writePacket(conn, &protocol.Packet{Body: &protocol.Packet_Welcome{Welcome: welcome}}); err != nil {
 		return err
 	}
 
@@ -194,6 +198,7 @@ func handleClient(conn net.Conn, lobby *lobby) error {
 				LobbyError: &protocol.LobbyError{Reason: err.Error()},
 			}}
 		case *protocol.Packet_Disconnect:
+			allowResume = false
 			return nil
 		default:
 			return errors.New("unexpected client message")
@@ -204,6 +209,15 @@ func handleClient(conn net.Conn, lobby *lobby) error {
 			return errors.New("client response queue is full")
 		}
 	}
+}
+
+func trustedTransport(conn net.Conn) bool {
+	if _, ok := conn.(*tls.Conn); ok {
+		return true
+	}
+	local, localOK := conn.LocalAddr().(*net.TCPAddr)
+	remote, remoteOK := conn.RemoteAddr().(*net.TCPAddr)
+	return localOK && remoteOK && local.IP.IsLoopback() && remote.IP.IsLoopback()
 }
 
 func disconnectPacket(reason string) *protocol.Packet {

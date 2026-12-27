@@ -64,11 +64,15 @@ message LobbyState {
 
 message LobbyError { string reason = 1; }
 
-message Hello { uint32 protocol_version = 1; }
+message Hello {
+  uint32 protocol_version = 1;
+  bytes resume_token = 2;
+}
 message Welcome {
   uint32 protocol_version = 1;
   uint64 player_id = 2;
   reserved 3, 4;
+  bytes resume_token = 5;
 }
 message StaticCollider2d {
   float min_x = 1;

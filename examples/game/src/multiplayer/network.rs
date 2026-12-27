@@ -1,6 +1,8 @@
 use std::{
     io,
     net::SocketAddr,
+    path::Path,
+    sync::Arc,
     sync::mpsc::{self, Receiver, SyncSender},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -9,8 +11,17 @@ use std::{
 use game_engine::{Aabb2, TcpConnection, Vec2};
 use prost::Message;
 use tokio::{
+    net::TcpStream,
     sync::{mpsc as async_mpsc, oneshot, watch},
     time,
+};
+
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        ClientConfig, RootCertStore,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    },
 };
 
 pub(crate) mod protocol {
@@ -21,7 +32,8 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
+const RESUME_TOKEN_SIZE: usize = 32;
 pub(crate) const TILE_COUNT: u8 = 4;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
 const INPUT_MAX_AGE: Duration = Duration::from_millis(150);
@@ -195,12 +207,82 @@ pub(crate) struct RoomSnapshot {
     pub(crate) state: WorldSnapshot,
 }
 
+#[derive(Clone)]
+pub(crate) struct ServerTls {
+    connector: TlsConnector,
+    name: Option<ServerName<'static>>,
+}
+
+impl ServerTls {
+    pub(crate) fn load(ca: &Path, name: Option<String>) -> io::Result<Self> {
+        let mut roots = RootCertStore::empty();
+        for certificate in CertificateDer::pem_file_iter(ca).map_err(io::Error::other)? {
+            roots
+                .add(certificate.map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+        }
+        if roots.is_empty() {
+            return Err(invalid("TLS CA file contains no certificates"));
+        }
+        let name = name
+            .map(ServerName::try_from)
+            .transpose()
+            .map_err(io::Error::other)?;
+        #[expect(deprecated, reason = "use the ring provider for the MinGW cross-build")]
+        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Self {
+            connector: TlsConnector::from(Arc::new(config)),
+            name,
+        })
+    }
+
+    async fn connect(&self, address: SocketAddr) -> io::Result<TcpConnection> {
+        let stream = TcpStream::connect(address).await?;
+        stream.set_nodelay(true)?;
+        let name = self
+            .name
+            .clone()
+            .unwrap_or_else(|| ServerName::from(address.ip()));
+        Ok(TcpConnection::from_stream(
+            self.connector.connect(name, stream).await?,
+        ))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ResumeTicket {
+    address: SocketAddr,
+    tls: Option<ServerTls>,
+    token: [u8; RESUME_TOKEN_SIZE],
+}
+
+impl ResumeTicket {
+    pub(crate) fn reconnect(&self) -> io::Result<(NetworkClient, JoinHandle<()>)> {
+        NetworkClient::start_session(self.address, self.tls.clone(), Some(self.token))
+    }
+}
+
+#[derive(Default)]
+struct ResumeHandshake {
+    token: Option<[u8; RESUME_TOKEN_SIZE]>,
+    received: Option<watch::Sender<Option<[u8; RESUME_TOKEN_SIZE]>>>,
+}
+
 struct LobbyChannels {
     commands: async_mpsc::Receiver<(u64, protocol::LobbyCommand)>,
     view: watch::Sender<Option<LobbyView>>,
+    resume: ResumeHandshake,
 }
 
 pub(crate) struct NetworkClient {
+    address: SocketAddr,
+    tls: Option<ServerTls>,
+    resume_token: watch::Receiver<Option<[u8; RESUME_TOKEN_SIZE]>>,
     pub(crate) events: Receiver<NetworkEvent>,
     pub(crate) result: oneshot::Receiver<io::Result<()>>,
     stop: Option<oneshot::Sender<()>>,
@@ -211,7 +293,23 @@ pub(crate) struct NetworkClient {
 }
 
 impl NetworkClient {
+    #[cfg(test)]
     pub(crate) fn start(address: SocketAddr) -> io::Result<(Self, JoinHandle<()>)> {
+        Self::start_with_tls(address, None)
+    }
+
+    pub(crate) fn start_with_tls(
+        address: SocketAddr,
+        tls: Option<ServerTls>,
+    ) -> io::Result<(Self, JoinHandle<()>)> {
+        Self::start_session(address, tls, None)
+    }
+
+    fn start_session(
+        address: SocketAddr,
+        tls: Option<ServerTls>,
+        token: Option<[u8; RESUME_TOKEN_SIZE]>,
+    ) -> io::Result<(Self, JoinHandle<()>)> {
         let (events_tx, events) = mpsc::sync_channel(128);
         let (stop, stop_rx) = oneshot::channel();
         let (result_tx, result) = oneshot::channel();
@@ -219,10 +317,16 @@ impl NetworkClient {
         let (snapshots_tx, snapshots) = watch::channel(None);
         let (lobby_view, lobby) = watch::channel(None);
         let (lobby_commands, commands) = async_mpsc::channel(16);
+        let (received, resume_token) = watch::channel(None);
         let lobby_channels = LobbyChannels {
             commands,
             view: lobby_view,
+            resume: ResumeHandshake {
+                token,
+                received: (tls.is_some() || address.ip().is_loopback()).then_some(received),
+            },
         };
+        let worker_tls = tls.clone();
         let worker = thread::Builder::new()
             .name("example-network".into())
             .spawn(move || {
@@ -231,7 +335,7 @@ impl NetworkClient {
                     .build()
                     .and_then(|runtime| {
                         runtime.block_on(run(
-                            address,
+                            (address, worker_tls),
                             events_tx,
                             stop_rx,
                             input_rx,
@@ -243,6 +347,9 @@ impl NetworkClient {
             })?;
         Ok((
             Self {
+                address,
+                tls,
+                resume_token,
                 events,
                 result,
                 stop: Some(stop),
@@ -253,6 +360,14 @@ impl NetworkClient {
             },
             worker,
         ))
+    }
+
+    pub(crate) fn resume_ticket(&self) -> Option<ResumeTicket> {
+        Some(ResumeTicket {
+            address: self.address,
+            tls: self.tls.clone(),
+            token: (*self.resume_token.borrow())?,
+        })
     }
 
     pub(crate) fn lobby_command(&self, membership: u64, command: protocol::LobbyCommand) -> bool {
@@ -274,17 +389,25 @@ impl Drop for NetworkClient {
 }
 
 async fn run(
-    address: SocketAddr,
+    endpoint: (SocketAddr, Option<ServerTls>),
     events: SyncSender<NetworkEvent>,
     mut stop: oneshot::Receiver<()>,
     input: watch::Receiver<Option<(u64, InputCommand, Instant)>>,
     snapshots: watch::Sender<Option<RoomSnapshot>>,
     lobby: LobbyChannels,
 ) -> io::Result<()> {
+    let (address, tls) = endpoint;
+    let connect = async {
+        if let Some(tls) = tls {
+            tls.connect(address).await
+        } else {
+            TcpConnection::connect(address).await
+        }
+    };
     let mut connection = tokio::select! {
         biased;
         _ = &mut stop => return Ok(()),
-        result = time::timeout(HANDSHAKE_TIMEOUT, TcpConnection::connect(address)) => result??,
+        result = time::timeout(HANDSHAKE_TIMEOUT, connect) => result??,
     };
     tokio::select! {
         biased;
@@ -313,6 +436,10 @@ async fn session(
             connection,
             Body::Hello(Hello {
                 protocol_version: VERSION,
+                resume_token: lobby
+                    .resume
+                    .token
+                    .map_or_else(Vec::new, |token| token.to_vec()),
             }),
         )
         .await?;
@@ -320,6 +447,19 @@ async fn session(
             Body::Welcome(welcome)
                 if welcome.protocol_version == VERSION && welcome.player_id != 0 =>
             {
+                if let Some(received) = &lobby.resume.received {
+                    let token = if welcome.resume_token.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            welcome
+                                .resume_token
+                                .try_into()
+                                .map_err(|_| invalid("invalid reconnect credential"))?,
+                        )
+                    };
+                    received.send_replace(token);
+                }
                 Ok(welcome.player_id)
             }
             _ => Err(invalid(
@@ -343,6 +483,7 @@ async fn session(
     let echo_deadline = time::Instant::now() + HANDSHAKE_TIMEOUT;
     let mut echo_pending = true;
     let mut lobby_received = false;
+    let mut resume_pending = lobby.resume.token.is_some();
     let mut nonce = 0_u64;
     let mut assembler = SnapshotAssembler::default();
     let mut transition = 0;
@@ -361,8 +502,13 @@ async fn session(
             _ = time::sleep_until(echo_deadline), if echo_pending => {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "server echo timed out"));
             }
-            _ = time::sleep_until(echo_deadline), if !lobby_received => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "server lobby state timed out"));
+            _ = time::sleep_until(echo_deadline), if !lobby_received || resume_pending => {
+                let reason = if lobby_received {
+                    "resumed world snapshot timed out"
+                } else {
+                    "server lobby state timed out"
+                };
+                return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
             }
             _ = time::sleep_until(pong_deadline), if pending.is_some() => {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "server heartbeat timed out"));
@@ -417,6 +563,7 @@ async fn session(
                 (epoch, Body::ZoneEvent(event)) if playing && epoch == membership => enqueue_zone(&events, epoch, event)?,
                 (epoch, Body::WorldSnapshot(snapshot)) if playing && epoch == membership => match assembler.apply(*snapshot)? {
                     SnapshotUpdate::Applied => {
+                        resume_pending = false;
                         let snapshot = assembler.latest.as_ref().expect("applied snapshot");
                         transition = snapshot.transition;
                         snapshots.send_replace(Some(RoomSnapshot { membership, state: snapshot.clone() }));
@@ -747,8 +894,7 @@ mod tests {
         peer.write_all(&payload).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn missing_lobby_state_times_out_even_with_working_heartbeat() {
+    async fn assert_handshake_timeout(resuming: bool, reason: &str) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut connection = TcpConnection::connect(listener.local_addr().unwrap())
             .await
@@ -762,9 +908,21 @@ mod tests {
                 Body::Welcome(protocol::Welcome {
                     protocol_version: VERSION,
                     player_id: 1,
+                    resume_token: Vec::new(),
                 }),
             )
             .await;
+            if resuming {
+                write_body(
+                    &mut peer,
+                    Body::LobbyState(protocol::LobbyState {
+                        room_id: 1,
+                        playing: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+            }
             loop {
                 match read_body(&mut peer).await {
                     Body::EchoRequest(request) => {
@@ -780,7 +938,8 @@ mod tests {
                         write_body(&mut peer, Body::Pong(protocol::Pong { nonce: ping.nonce }))
                             .await
                     }
-                    _ => panic!("unexpected message before the lobby"),
+                    Body::InputCommand(_) if resuming => {}
+                    _ => panic!("unexpected message during the handshake"),
                 }
             }
         };
@@ -793,16 +952,30 @@ mod tests {
                 LobbyChannels {
                     commands: async_mpsc::channel(1).1,
                     view: watch::channel(None).0,
+                    resume: ResumeHandshake {
+                        token: resuming.then_some([1; RESUME_TOKEN_SIZE]),
+                        ..ResumeHandshake::default()
+                    },
                 },
                 HEARTBEAT_INTERVAL,
                 Duration::from_secs(2),
             ) => result,
             _ = fake_server => unreachable!(),
-            _ = time::sleep(HANDSHAKE_TIMEOUT + Duration::from_secs(1)) => panic!("missing lobby timeout"),
+            _ = time::sleep(HANDSHAKE_TIMEOUT + Duration::from_secs(1)) => panic!("missing handshake timeout"),
         };
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(error.to_string(), "server lobby state timed out");
+        assert_eq!(error.to_string(), reason);
+    }
+
+    #[tokio::test]
+    async fn missing_lobby_state_times_out_even_with_working_heartbeat() {
+        assert_handshake_timeout(false, "server lobby state timed out").await;
+    }
+
+    #[tokio::test]
+    async fn resumed_session_requires_a_world_snapshot() {
+        assert_handshake_timeout(true, "resumed world snapshot timed out").await;
     }
 
     #[tokio::test]
@@ -820,6 +993,7 @@ mod tests {
                 Body::Welcome(protocol::Welcome {
                     protocol_version: VERSION,
                     player_id: 1,
+                    resume_token: Vec::new(),
                 }),
             )
             .await;
@@ -848,7 +1022,8 @@ mod tests {
                     watch::channel(None).0,
                     LobbyChannels {
                         commands: async_mpsc::channel(1).1,
-                        view: watch::channel(None).0
+                        view: watch::channel(None).0,
+                        resume: ResumeHandshake::default(),
                     },
                     HEARTBEAT_INTERVAL,
                     Duration::from_millis(50)
@@ -1050,6 +1225,81 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a Go server binary at GAME_SERVER_BIN"]
+    async fn rust_and_go_exchange_protobuf_reconnects_to_the_same_player() {
+        let binary = std::env::var_os("GAME_SERVER_BIN").expect("set GAME_SERVER_BIN");
+        let (_server, address) = launch_server(binary);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let (interrupt, interrupted) = oneshot::channel::<()>();
+        let proxy = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(address).await.unwrap();
+            tokio::select! {
+                result = tokio::io::copy_bidirectional(&mut client, &mut server) => {
+                    panic!("first network link closed before interruption: {result:?}");
+                }
+                _ = interrupted => {}
+            }
+            drop((client, server));
+
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(address).await.unwrap();
+            tokio::io::copy_bidirectional(&mut client, &mut server)
+                .await
+                .unwrap();
+        });
+
+        let (mut host, host_worker) = NetworkClient::start(address).unwrap();
+        let room = create_room(&host).await;
+        let (guest, guest_worker) = NetworkClient::start(proxy_address).unwrap();
+        let joined = join_room(&guest, room).await;
+        let guest_id = connected_id(&guest);
+        start_room(&host, Some(&guest)).await;
+        let before =
+            wait_for_snapshot(&mut host, |snapshot| position(snapshot, guest_id).is_some()).await;
+        let ticket = guest.resume_ticket().unwrap();
+
+        interrupt.send(()).unwrap();
+        let detached =
+            wait_for_snapshot(&mut host, |snapshot| position(snapshot, guest_id).is_none()).await;
+        assert!(detached.tick > before.tick);
+        drop(guest);
+        guest_worker.join().unwrap();
+
+        let (mut guest, guest_worker) = ticket.reconnect().unwrap();
+        let resumed = wait_for_lobby(&guest, |view| {
+            view.state.room_id == room && view.state.playing
+        })
+        .await;
+        assert!(resumed.membership > joined.membership);
+        assert_eq!(connected_id(&guest), guest_id);
+        let after = wait_for_snapshot(&mut guest, |snapshot| {
+            position(snapshot, guest_id).is_some()
+        })
+        .await;
+        assert!(after.tick > detached.tick);
+        assert_eq!(after.baseline_tick, 0);
+        assert_eq!(
+            after
+                .players
+                .iter()
+                .filter(|player| player.id == guest_id)
+                .count(),
+            1
+        );
+        assert_eq!(after.prediction.as_ref().unwrap().acknowledged_input, 0);
+
+        // A graceful shutdown ends the reservation even for a resumed player.
+        drop(guest);
+        guest_worker.join().unwrap();
+        proxy.await.unwrap();
+        wait_for_snapshot(&mut host, |snapshot| position(snapshot, guest_id).is_none()).await;
+        drop(host);
+        host_worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go server binary at GAME_SERVER_BIN"]
     async fn rust_and_go_exchange_protobuf_with_jitter_and_missing_update() {
         use std::sync::{Arc, atomic::Ordering::Relaxed};
 
@@ -1147,6 +1397,7 @@ mod tests {
             &mut incompatible,
             Body::Hello(Hello {
                 protocol_version: VERSION + 1,
+                resume_token: Vec::new(),
             }),
         )
         .await

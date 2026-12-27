@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"errors"
 	"sort"
 	"sync"
@@ -10,22 +11,33 @@ import (
 )
 
 const (
-	maxRooms    = 16
-	maxSessions = maxRooms * maxPlayers
+	maxRooms        = 16
+	maxSessions     = maxRooms * maxPlayers
+	resumeWindow    = 30 * time.Second
+	resumeTokenSize = 32
 )
 
 type lobby struct {
-	mu          sync.Mutex
-	sessions    map[uint64]*lobbyClient
-	rooms       map[uint64]*room
-	nextSession uint64
-	nextRoom    uint64
+	mu           sync.Mutex
+	sessions     map[uint64]*lobbyClient
+	rooms        map[uint64]*room
+	nextSession  uint64
+	nextRoom     uint64
+	reservations map[[resumeTokenSize]byte]reservation
 }
 
 type room struct {
-	id      uint64
-	members []*lobbyClient // Join order determines the host.
-	world   *world
+	id       uint64
+	members  []*lobbyClient // Join order determines the host.
+	world    *world
+	reserved int
+}
+
+type reservation struct {
+	client     *lobbyClient
+	player     player
+	transition uint64
+	until      time.Time
 }
 
 type lobbyClient struct {
@@ -37,6 +49,7 @@ type lobbyClient struct {
 	subscription roomSubscription
 	output       chan lobbyUpdate
 	overflow     chan struct{}
+	resumeToken  *[resumeTokenSize]byte
 }
 
 type roomSubscription struct {
@@ -50,37 +63,105 @@ type lobbyUpdate struct {
 }
 
 func newLobby() *lobby {
-	return &lobby{sessions: make(map[uint64]*lobbyClient), rooms: make(map[uint64]*room)}
+	return &lobby{sessions: make(map[uint64]*lobbyClient), rooms: make(map[uint64]*room), reservations: make(map[[resumeTokenSize]byte]reservation)}
 }
 
 func (l *lobby) connect() *lobbyClient {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.sessions) >= maxSessions {
-		return nil
-	}
-	l.nextSession++
-	client := &lobbyClient{
-		id: l.nextSession, output: make(chan lobbyUpdate, 32), overflow: make(chan struct{}),
-	}
-	l.sessions[client.id] = client
-	l.publish(client, l.directory())
+	client, _ := l.connectWithResume(nil, false, time.Now())
 	return client
 }
 
-func (l *lobby) disconnect(client *lobbyClient) {
+func (l *lobby) connectWithResume(token []byte, secure bool, now time.Time) (*lobbyClient, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.sessions, client.id)
-	if client.room != nil {
-		l.leave(client)
+	client := &lobbyClient{output: make(chan lobbyUpdate, 32), overflow: make(chan struct{})}
+	if len(token) != 0 {
+		if !secure || len(token) != resumeTokenSize {
+			return nil, errors.New("reconnect rejected")
+		}
+		key := [resumeTokenSize]byte(token)
+		saved, available := l.reservations[key]
+		if !available || !now.Before(saved.until) {
+			return nil, errors.New("reconnect reservation unavailable")
+		}
+		previous := saved.client
+		destination := previous.room
+		id, snapshots, sequence := destination.world.restorePlayer(previous.id, saved.player, saved.transition)
+		if id == 0 {
+			return nil, errors.New("no safe spawn available; retry reconnect")
+		}
+		delete(l.reservations, key)
+		destination.reserved--
+		client.id, client.character, client.membership = previous.id, previous.character, previous.membership
+		client.resumeToken = &key
+		client.subscription = roomSubscription{snapshots, sequence}
+		l.join(client, destination)
+		l.sessions[id] = client
 		l.publishAll()
+		return client, nil
 	}
+
+	if len(l.sessions)+len(l.reservations) >= maxSessions {
+		return nil, errors.New("server is full")
+	}
+	if secure {
+		client.resumeToken = new([resumeTokenSize]byte)
+		if _, err := rand.Read(client.resumeToken[:]); err != nil {
+			return nil, errors.New("could not create a reconnect credential")
+		}
+	}
+	l.nextSession++
+	client.id = l.nextSession
+	l.sessions[client.id] = client
+	l.publish(client, l.directory())
+	return client, nil
+}
+
+func (l *lobby) disconnect(client *lobbyClient) {
+	l.closeClient(client, false, time.Now())
+}
+
+func (l *lobby) closeClient(client *lobbyClient, allowResume bool, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.sessions[client.id] != client {
+		return
+	}
+	delete(l.sessions, client.id)
+	if client.room == nil {
+		return
+	}
+	room := client.room
+	if allowResume && client.resumeToken != nil && room.world != nil {
+		saved, transition, ok := room.world.detachPlayer(client.id)
+		if ok {
+			room.reserved++
+			l.removeMember(room, client)
+			l.reservations[*client.resumeToken] = reservation{client, saved, transition, now.Add(resumeWindow)}
+			l.publishAll()
+			return
+		}
+	}
+	l.leave(client)
+	l.publishAll()
 }
 
 func (l *lobby) tick(now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	changed := false
+	for token, saved := range l.reservations {
+		if !now.Before(saved.until) {
+			delete(l.reservations, token)
+			room := saved.client.room
+			room.reserved--
+			l.removeEmpty(room)
+			changed = true
+		}
+	}
+	if changed {
+		l.publishAll()
+	}
 	for _, room := range l.rooms {
 		if room.world != nil {
 			room.world.advance(now)
@@ -105,7 +186,7 @@ func (l *lobby) command(client *lobbyClient, membership uint64, command *protoco
 		l.join(client, destination)
 	case protocol.LobbyCommand_JOIN:
 		destination := l.rooms[command.GetRoomId()]
-		if client.room != nil || destination == nil || len(destination.members) >= maxPlayers {
+		if client.room != nil || destination == nil || len(destination.members)+destination.reserved >= maxPlayers {
 			return errors.New("ROOM UNAVAILABLE")
 		}
 		if destination.world != nil {
@@ -191,26 +272,34 @@ func (l *lobby) leave(client *lobbyClient) {
 	if room.world != nil {
 		room.world.leave(client.id)
 	}
-	for i, member := range room.members {
-		if member == client {
-			room.members = append(room.members[:i], room.members[i+1:]...)
-			break
-		}
-	}
-	if len(room.members) == 0 {
-		delete(l.rooms, room.id)
-	}
+	l.removeMember(room, client)
 	client.room = nil
 	client.ready = false
 	client.subscription = roomSubscription{}
 	client.membership++
 }
 
+func (l *lobby) removeMember(room *room, client *lobbyClient) {
+	for i, member := range room.members {
+		if member == client {
+			room.members = append(room.members[:i], room.members[i+1:]...)
+			break
+		}
+	}
+	l.removeEmpty(room)
+}
+
+func (l *lobby) removeEmpty(room *room) {
+	if len(room.members)+room.reserved == 0 {
+		delete(l.rooms, room.id)
+	}
+}
+
 func (l *lobby) directory() []*protocol.RoomInfo {
 	rooms := make([]*protocol.RoomInfo, 0, len(l.rooms))
 	for _, room := range l.rooms {
 		rooms = append(rooms, &protocol.RoomInfo{
-			Id: room.id, PlayerCount: uint32(len(room.members)), Playing: room.world != nil,
+			Id: room.id, PlayerCount: uint32(len(room.members) + room.reserved), Playing: room.world != nil,
 		})
 	}
 	sort.Slice(rooms, func(i, j int) bool { return rooms[i].Id < rooms[j].Id })
