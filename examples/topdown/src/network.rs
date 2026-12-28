@@ -20,7 +20,7 @@ pub(crate) mod protocol {
 
 use protocol::{Hello, Input, Packet, Snapshot, Welcome, packet::Body};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -121,6 +121,13 @@ async fn session(
             packet = receive(&mut connection) => match packet? {
                 Body::Snapshot(snapshot) if snapshot.players.len() <= 32 => {
                     layout.validate_chunks(&snapshot.chunks)?;
+                    let mut npc_ids = std::collections::BTreeSet::new();
+                    if snapshot.npcs.len() > 16 || snapshot.npcs.iter().any(|npc| {
+                        npc.id == 0 || !npc_ids.insert(npc.id)
+                            || !npc.x.is_finite() || !npc.y.is_finite()
+                    }) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid top-down NPC snapshot"));
+                    }
                     deadline = time::Instant::now() + TIMEOUT;
                     snapshots.send_replace(Some(snapshot));
                 }
@@ -218,6 +225,97 @@ mod tests {
             Instant::now(),
         )));
         result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go server binary at TOPDOWN_SERVER_BIN"]
+    async fn two_clients_observe_patrol_wait_and_resume_at_the_door() {
+        let binary = std::env::var_os("TOPDOWN_SERVER_BIN").expect("set TOPDOWN_SERVER_BIN");
+        let (_server, address) = launch(&binary, Path::new("")).await;
+        let (mut first, first_worker) = Network::start(address).unwrap();
+        let first_id = time::timeout(TIMEOUT, &mut first.welcome)
+            .await
+            .unwrap()
+            .unwrap()
+            .player_id;
+        let (mut second, second_worker) = Network::start(address).unwrap();
+        time::timeout(TIMEOUT, &mut second.welcome)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_snapshot(&mut first, |snapshot| snapshot.players.len() == 2).await;
+        let at_door = drive_until(
+            &mut first,
+            Input {
+                x: 1,
+                y: 0,
+                interact: 0,
+            },
+            |snapshot| {
+                snapshot
+                    .players
+                    .iter()
+                    .any(|p| p.id == first_id && p.x >= -0.94)
+            },
+        )
+        .await;
+        let waiting = |snapshot: &Snapshot| {
+            snapshot.tick >= at_door.tick
+                && snapshot
+                    .npcs
+                    .iter()
+                    .any(|npc| npc.id == 1 && npc.waiting && (-1.35..-0.60).contains(&npc.x))
+        };
+        let stalled = wait_for_snapshot(&mut first, waiting).await;
+        wait_for_snapshot(&mut second, waiting).await;
+        let stalled_x = stalled.npcs.iter().find(|npc| npc.id == 1).unwrap().x;
+        drive_until(
+            &mut first,
+            Input {
+                x: -1,
+                y: 0,
+                interact: 0,
+            },
+            |snapshot| {
+                snapshot
+                    .players
+                    .iter()
+                    .any(|p| p.id == first_id && p.x < -1.55)
+            },
+        )
+        .await;
+        let cleared = drive_until(
+            &mut first,
+            Input {
+                x: 0,
+                y: 1,
+                interact: 0,
+            },
+            |snapshot| {
+                snapshot
+                    .players
+                    .iter()
+                    .any(|p| p.id == first_id && p.y > 0.6)
+            },
+        )
+        .await;
+        let crossed = |snapshot: &Snapshot| {
+            snapshot.tick >= cleared.tick
+                && snapshot.npcs.iter().any(|npc| {
+                    npc.id == 1
+                        && if stalled_x < -0.875 {
+                            npc.x > -0.65
+                        } else {
+                            npc.x < -1.1
+                        }
+                })
+        };
+        wait_for_snapshot(&mut first, crossed).await;
+        wait_for_snapshot(&mut second, crossed).await;
+        drop(first);
+        first_worker.join().unwrap();
+        drop(second);
+        second_worker.join().unwrap();
     }
 
     fn chest_open(snapshot: &Snapshot) -> Option<bool> {

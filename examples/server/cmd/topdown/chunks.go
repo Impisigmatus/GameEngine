@@ -110,11 +110,8 @@ func (s *simulation) orderedActors() []*actor {
 	return players
 }
 
-func (s *simulation) movePlayer(player *actor) {
-	center := s.level.chunkAt(player.p)
-	if s.active[center] == nil {
-		return
-	}
+func (s *simulation) collisionAt(position vec) level {
+	center := s.level.chunkAt(position)
 	// Include diagonal neighbors for swept corners. Unavailable chunks are
 	// closed until their collision data is active.
 	scene := s.level
@@ -129,7 +126,13 @@ func (s *simulation) movePlayer(player *actor) {
 			}
 		}
 	}
-	player.p = scene.move(player.p, player.x, player.y, float32(tickInterval.Seconds()))
+	return scene
+}
+
+func (s *simulation) movePlayer(player *actor) {
+	if s.active[s.level.chunkAt(player.p)] != nil {
+		player.p = s.collisionAt(player.p).move(player.p, player.x, player.y, float32(tickInterval.Seconds()))
+	}
 }
 
 func (s *simulation) openNearby(player *actor) {
@@ -184,5 +187,6 @@ func (s *simulation) snapshotFor(player *actor, players []*actor) *protocol.Snap
 			snapshot.Players = append(snapshot.Players, &protocol.Player{Id: peer.id, X: peer.p.x, Y: peer.p.y})
 		}
 	}
+	snapshot.Npcs = s.visibleNPCs(visible)
 	return snapshot
 }

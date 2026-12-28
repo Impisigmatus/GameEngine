@@ -50,4 +50,12 @@ message Snapshot {
   uint64 tick = 1;
   repeated Player players = 2;
   repeated Chunk chunks = 3;
+  repeated Npc npcs = 4;
+}
+
+message Npc {
+  uint64 id = 1;
+  float x = 2;
+  float y = 3;
+  bool waiting = 4;
 }

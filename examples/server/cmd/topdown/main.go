@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	version      = 2
+	version      = 3
 	maxMessage   = 64 * 1024
 	tickInterval = 50 * time.Millisecond
 	inputTimeout = 250 * time.Millisecond
@@ -38,14 +38,16 @@ type actor struct {
 }
 
 type simulation struct {
-	mu     sync.Mutex
-	level  level
-	nextID uint64
-	tick   uint64
-	actors map[uint64]*actor
-	active map[chunkCoord]*mapChunk
-	opened map[string]bool
-	saves  *worldSaves
+	mu                 sync.Mutex
+	level              level
+	nextID             uint64
+	tick               uint64
+	actors             map[uint64]*actor
+	active             map[chunkCoord]*mapChunk
+	opened             map[string]bool
+	saves              *worldSaves
+	npcs               []npc
+	navCursor, navWork int
 }
 
 func (s *simulation) join() *actor {
@@ -79,6 +81,7 @@ func (s *simulation) step(now time.Time) {
 			}
 		}
 	}
+	s.stepNPCs(players)
 	for _, player := range players {
 		packet := &protocol.Packet{Body: &protocol.Packet_Snapshot{Snapshot: s.snapshotFor(player, players)}}
 		// Keep only the most recent snapshot when a connection writes slowly.

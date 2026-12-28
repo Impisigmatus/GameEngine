@@ -3,7 +3,7 @@ use std::{
     io,
 };
 
-use game_engine::Vec2;
+use game_engine::{NavigationGrid, Vec2};
 use serde::Deserialize;
 
 use crate::{
@@ -23,6 +23,14 @@ struct Document {
     rows: Vec<String>,
     #[serde(default)]
     chests: Vec<ChestDefinition>,
+    #[serde(default)]
+    patrols: Vec<Vec<PatrolPoint>>,
+}
+
+#[derive(Deserialize)]
+struct PatrolPoint {
+    column: usize,
+    row: usize,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +43,8 @@ struct ChestDefinition {
 pub(crate) struct Level {
     pub(crate) layout: MapLayout,
     pub(crate) spawns: Vec<Vec2>,
+    pub(crate) navigation: NavigationGrid,
+    pub(crate) patrols: Vec<Vec<usize>>,
     chunks: BTreeMap<ChunkCoord, Chunk>,
     #[cfg(test)]
     walls: Vec<game_engine::Aabb2>,
@@ -51,6 +61,7 @@ impl Level {
         }
 
         let mut spawns = Vec::new();
+        let mut costs = Vec::with_capacity(width * height);
         let mut chunks = BTreeMap::new();
         #[cfg(test)]
         let mut walls = Vec::new();
@@ -65,6 +76,11 @@ impl Level {
                     chests: Vec::new(),
                 });
                 let index = ((row % CHUNK_SIZE) * CHUNK_SIZE + column % CHUNK_SIZE) as usize;
+                costs.push(match cell {
+                    b'#' => 0,
+                    b'~' => 3,
+                    _ => 1,
+                });
                 chunk.cells[index] = match cell {
                     b'#' => {
                         #[cfg(test)]
@@ -81,7 +97,7 @@ impl Level {
                         spawns.push(layout.cell_center(column, row));
                         1
                     }
-                    b'.' => 1,
+                    b'.' | b'~' => 1,
                     _ => return Err(invalid().into()),
                 };
             }
@@ -113,8 +129,32 @@ impl Level {
         {
             return Err(invalid().into());
         }
+        let navigation = NavigationGrid::new(width, height, costs).ok_or_else(invalid)?;
+        if map.patrols.len() > 16 {
+            return Err(invalid().into());
+        }
+        let patrols = map
+            .patrols
+            .into_iter()
+            .map(|route| {
+                if !(2..=16).contains(&route.len()) {
+                    return Err(invalid());
+                }
+                route
+                    .into_iter()
+                    .map(|point| {
+                        navigation
+                            .cell(point.column, point.row)
+                            .filter(|&cell| navigation.is_walkable(cell))
+                            .ok_or_else(invalid)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             layout,
+            navigation,
+            patrols,
             spawns,
             chunks,
             #[cfg(test)]
@@ -188,6 +228,59 @@ mod tests {
             br####"{"version":1,"id":"test","rows":["###","#S#","###"],"chests":[{"id":"a","column":1,"row":1},{"id":"b","column":1,"row":1}]}"####.as_slice(),
         ] {
             assert!(Level::parse(json).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use game_engine::{NavigationGrid, PathSearch, PathStatus};
+    use serde::Deserialize;
+
+    #[test]
+    fn patrol_requires_both_coordinates() {
+        let map = br#"{"version":1,"id":"patrol","rows":["S..","...","..."],"patrols":[[{"row":0},{"column":1,"row":1}]]}"#;
+        assert!(super::Level::parse(map).is_err());
+    }
+
+    #[test]
+    fn shared_paths_respect_costs_corners_chunks_and_budget() {
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            columns: usize,
+            rows: Vec<String>,
+            start: usize,
+            goal: usize,
+            blocked: Option<usize>,
+            path: Vec<usize>,
+        }
+        let cases: Vec<Case> = serde_json::from_slice(include_bytes!(
+            "../../server/cmd/topdown/navigation-cases.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let costs = case
+                .rows
+                .iter()
+                .flat_map(|row| row.bytes().map(|value| value - b'0'))
+                .collect();
+            let grid = NavigationGrid::new(case.columns, case.rows.len(), costs).unwrap();
+            let mut search = PathSearch::new(&grid, case.start, case.goal, case.blocked);
+            let result = (0..100)
+                .find_map(|_| {
+                    let mut budget = 1;
+                    match search.advance(&grid, &mut budget) {
+                        PathStatus::InProgress => {
+                            assert_eq!(budget, 0);
+                            None
+                        }
+                        PathStatus::Found(path) => Some(path),
+                        PathStatus::Unreachable => Some(Vec::new()),
+                    }
+                })
+                .expect("search completes within 100 queue pops");
+            assert_eq!(result, case.path, "{}", case.name);
         }
     }
 }

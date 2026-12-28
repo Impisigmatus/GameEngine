@@ -44,3 +44,5 @@ pub use ui::{
 };
 
 pub use render::render_2d::tilemap::{TileLayer, TileSet, Tilemap, TilemapDraw, TilemapError};
+
+pub use world::navigation::{NavigationGrid, PathSearch, PathStatus};

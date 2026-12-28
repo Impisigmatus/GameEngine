@@ -251,6 +251,10 @@ impl ChunkView {
         self.active.values().flat_map(|chunk| &chunk.data.chests)
     }
 
+    pub(crate) fn is_active(&self, position: Vec2) -> bool {
+        self.active.contains_key(&self.layout.chunk_at(position))
+    }
+
     pub(crate) fn collision(&self, position: Vec2) -> Option<Vec<Aabb2>> {
         let (x, y) = self.layout.chunk_at(position);
         if !self.active.contains_key(&(x, y)) {
