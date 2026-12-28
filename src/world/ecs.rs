@@ -19,12 +19,17 @@ pub struct Entity(u64);
 pub struct EntityError(pub Entity);
 
 trait Storage {
+    fn component_name(&self, entity: Entity) -> Option<&'static str>;
     fn take_entity(&mut self, entity: Entity) -> Option<Box<dyn Any>>;
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
 impl<T: 'static> Storage for HashMap<Entity, T> {
+    fn component_name(&self, entity: Entity) -> Option<&'static str> {
+        self.contains_key(&entity).then(std::any::type_name::<T>)
+    }
+
     fn take_entity(&mut self, entity: Entity) -> Option<Box<dyn Any>> {
         self.remove(&entity)
             .map(|component| Box::new(component) as Box<dyn Any>)
@@ -82,6 +87,18 @@ impl World {
     /// Return whether the entity is alive in this world.
     pub fn contains(&self, entity: Entity) -> bool {
         self.entities.contains(&entity)
+    }
+
+    /// Iterate over live entities in unspecified order.
+    pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.entities.iter().copied()
+    }
+
+    /// Iterate over the installed component type names for an entity.
+    pub fn component_names(&self, entity: Entity) -> impl Iterator<Item = &'static str> + '_ {
+        self.components
+            .values()
+            .filter_map(move |storage| storage.component_name(entity))
     }
 
     /// Insert a component on a live entity, returning its previous value if present.

@@ -55,12 +55,26 @@ pub trait Game {
     fn shutdown(&mut self, _ctx: &mut Context) {}
 }
 
+/// CPU wall-clock timings for the last completed frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameProfile {
+    /// Time between frame starts, zero after a pause.
+    pub interval: Duration,
+    /// Total time spent in fixed updates and their input bookkeeping.
+    pub fixed: Duration,
+    /// Time spent in the variable update callback.
+    pub update: Duration,
+    /// Time spent in the render callback, including CPU-side waits.
+    pub render: Duration,
+}
+
 /// Input, timing and lifecycle controls available to game callbacks.
 pub struct Context {
     input: InputState,
     window: Option<Arc<Window>>,
     fixed_timestep: Duration,
     frame_time: Duration,
+    frame_profile: FrameProfile,
     in_fixed_update: bool,
     exit_requested: bool,
     exit_error: Option<EngineError>,
@@ -97,6 +111,11 @@ impl Context {
     /// Time between the last two frames, zero on the first frame after a pause.
     pub fn frame_time(&self) -> Duration {
         self.frame_time
+    }
+
+    /// Profiling sample from the previous completed frame.
+    pub fn frame_profile(&self) -> FrameProfile {
+        self.frame_profile
     }
 
     /// Instantaneous frames per second, or zero before two frames have elapsed.
@@ -213,6 +232,7 @@ impl Engine {
                 window: None,
                 fixed_timestep: self.fixed_timestep,
                 frame_time: Duration::ZERO,
+                frame_profile: FrameProfile::default(),
                 in_fixed_update: false,
                 exit_requested: false,
                 exit_error: None,
@@ -259,6 +279,7 @@ impl<G: Game> Application<G> {
             self.timing.reset();
             self.context.input.discard_presses();
             self.context.frame_time = Duration::ZERO;
+            self.context.frame_profile = FrameProfile::default();
             self.next_frame = None;
             tracing::debug!(paused = self.paused(), "changed game loop pause state");
         }
@@ -270,6 +291,7 @@ impl<G: Game> Application<G> {
         self.next_frame = Some(now + FRAME_INTERVAL);
         self.context.frame_time = elapsed;
 
+        let fixed_start = Instant::now();
         self.context.in_fixed_update = true;
         self.context.input.set_fixed(true);
         for _ in 0..fixed_steps {
@@ -281,12 +303,20 @@ impl<G: Game> Application<G> {
         }
         self.context.in_fixed_update = false;
         self.context.input.set_fixed(false);
+        let update_start = Instant::now();
         if !self.context.exit_requested {
             self.game.update(&mut self.context);
         }
+        let render_start = Instant::now();
         if !self.context.exit_requested {
             self.game.render(&mut self.context);
         }
+        self.context.frame_profile = FrameProfile {
+            interval: elapsed,
+            fixed: update_start.duration_since(fixed_start),
+            update: render_start.duration_since(update_start),
+            render: render_start.elapsed(),
+        };
         self.context.input.finish_frame();
     }
 }

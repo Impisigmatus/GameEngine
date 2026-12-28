@@ -203,6 +203,7 @@ pub(crate) struct LobbyView {
 
 #[derive(Clone)]
 pub(crate) struct RoomSnapshot {
+    pub(crate) received_at: Instant,
     pub(crate) membership: u64,
     pub(crate) state: WorldSnapshot,
 }
@@ -566,7 +567,7 @@ async fn session(
                         resume_pending = false;
                         let snapshot = assembler.latest.as_ref().expect("applied snapshot");
                         transition = snapshot.transition;
-                        snapshots.send_replace(Some(RoomSnapshot { membership, state: snapshot.clone() }));
+                        snapshots.send_replace(Some(RoomSnapshot { received_at: Instant::now(), membership, state: snapshot.clone() }));
                     }
                     SnapshotUpdate::RequestFull => {
                         time::timeout(

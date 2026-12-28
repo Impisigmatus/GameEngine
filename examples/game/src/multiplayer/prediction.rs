@@ -16,6 +16,7 @@ pub(crate) struct Prediction {
     state: Option<PredictionState>,
     pending: VecDeque<InputCommand>,
     correction: Vec2,
+    pub(crate) last_correction: Option<(f32, bool)>,
 }
 
 impl Prediction {
@@ -38,7 +39,9 @@ impl Prediction {
             step(&mut state, command, scene);
         }
         let difference = old_position.map_or(Vec2::ZERO, |old| old - position(&state));
-        self.correction = if difference.length_squared() <= 0.12_f32.powi(2) {
+        let snapped = difference.length_squared() > 0.12_f32.powi(2);
+        self.last_correction = old_position.map(|_| (difference.length(), snapped));
+        self.correction = if !snapped {
             self.correction + difference
         } else {
             Vec2::ZERO

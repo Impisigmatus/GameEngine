@@ -296,6 +296,10 @@ impl Multiplayer {
         }
     }
 
+    pub(crate) fn last_correction(&self) -> Option<(f32, bool)> {
+        self.prediction.last_correction
+    }
+
     fn blend_at(&self, now: Instant) -> f32 {
         self.last_snapshot.map_or(1.0, |(_, started)| {
             blend_fraction(now.saturating_duration_since(started), self.blend_time)

@@ -22,6 +22,7 @@ use crate::{
     ui::lobby::LobbyUi,
     ui::{
         connect::{ConnectAction, ConnectUi},
+        debug::DebugUi,
         hud::DemoUi,
     },
 };
@@ -240,6 +241,7 @@ pub(crate) struct ExampleGame {
     frame_stats: Option<Vec<Duration>>,
     audio: Option<AudioDemo>,
     ui: DemoUi,
+    debug_ui: DebugUi,
     world: World,
     physics: Physics2d,
     show_physics: bool,
@@ -406,6 +408,7 @@ impl ExampleGame {
                 || view.state.playing != self.lobby_ui.playing()
             {
                 self.multiplayer.clear(&mut self.world);
+                self.debug_ui.clear_network();
                 self.camera.reset();
                 self.camera_target = None;
                 self.ui = DemoUi::default();
@@ -420,7 +423,10 @@ impl ExampleGame {
                     println!("Connected to game server as player {id}.");
                 }
                 NetworkEvent::EchoReceived => println!("Server echo received."),
-                NetworkEvent::RoundTrip(rtt) => println!("Network RTT: {rtt:?}"),
+                NetworkEvent::RoundTrip(rtt) => {
+                    self.debug_ui.rtt = Some(rtt);
+                    println!("Network RTT: {rtt:?}");
+                }
                 NetworkEvent::LobbyError(epoch, reason) if epoch == membership => {
                     self.lobby_ui.error(reason)
                 }
@@ -443,6 +449,10 @@ impl ExampleGame {
             && snapshot.membership == membership
         {
             let previous_respawn = self.multiplayer.own_respawn_epoch();
+            if snapshot.state.transition != self.multiplayer.transition {
+                self.debug_ui.clear_network();
+            }
+            self.debug_ui.snapshot_at = Some(snapshot.received_at);
             self.multiplayer
                 .apply(snapshot.state, now, &mut self.world, texture);
             if previous_respawn.is_some()
@@ -468,6 +478,7 @@ impl ExampleGame {
             self.connect_ui = Some(ConnectUi::reconnect());
         }
         self.network = None;
+        self.debug_ui.clear_network();
         self.multiplayer.clear(&mut self.world);
         self.camera.reset();
         self.camera_target = None;
@@ -560,7 +571,7 @@ impl ExampleGame {
                 )
                 .collect();
         }
-        if !self.show_physics {
+        if !self.show_physics && !self.debug_ui.visible {
             return Vec::new();
         }
         let mut lines = Vec::new();
@@ -736,6 +747,17 @@ impl Game for ExampleGame {
             .advance_animations(ctx.delta_time(), &mut self.world);
         self.poll_network(ctx.frame_time());
         let input = ctx.input();
+        let show_debug = self.connect_ui.is_none()
+            && (self.local_mode || self.lobby_ui.playing())
+            && !self.ui.menu_open
+            && !input.button(InputButton::Key(KeyCode::Escape)).pressed;
+        self.debug_ui.update(
+            input,
+            &self.world,
+            ctx.frame_profile(),
+            self.multiplayer.last_correction(),
+            show_debug,
+        );
         if self.connect_ui.is_some() {
             self.update_connection(input);
             return;
@@ -812,7 +834,10 @@ impl Game for ExampleGame {
         {
             self.show_physics = !self.show_physics;
         }
-        if !menu.blocks_gameplay && input.action(CHANGE_COLOR).pressed {
+        if !menu.blocks_gameplay
+            && !self.debug_ui.response.captures_pointer
+            && input.action(CHANGE_COLOR).pressed
+        {
             self.alternate_color = !self.alternate_color;
             println!("Color changed.");
             if let Some(audio) = &mut self.audio {
@@ -850,6 +875,7 @@ impl Game for ExampleGame {
         );
 
         if !menu.blocks_gameplay
+            && !self.debug_ui.response.captures_pointer
             && input.button(InputButton::Mouse(MouseButton::Left)).pressed
             && let Some(position) = input.cursor_position_physical()
             && let Some(world) = self
@@ -931,12 +957,12 @@ impl Game for ExampleGame {
             "LEFT RIGHT: MOVE  UP: JUMP  DOWN: CROUCH"
         };
         let caption = format!(
-            "{mode}   FPS: {:.0}\n{status}   ESC: MENU   C/V: ZOOM\n{controls}",
+            "{mode}   FPS: {:.0}\n{status}   ESC: MENU   C/V: ZOOM   F2: DEBUG\n{controls}",
             ctx.fps()
         );
         let lobby_screen = (!self.local_mode && !self.lobby_ui.playing())
             .then(|| self.lobby_ui.screen(self.multiplayer.own_id));
-        let (ui, ui_response) = if let Some(connect) = &self.connect_ui {
+        let (mut ui, mut ui_response) = if let Some(connect) = &self.connect_ui {
             (
                 connect.frame(ctx.input(), self.pending_connection.is_some()),
                 connect.response,
@@ -954,6 +980,14 @@ impl Game for ExampleGame {
                 self.ui.response(),
             )
         };
+        if self.debug_ui.visible
+            && self.connect_ui.is_none()
+            && lobby_screen.is_none()
+            && !self.ui.menu_open
+        {
+            self.debug_ui.append(ctx.input(), &mut ui);
+            ui_response = self.debug_ui.response;
+        }
         let tilemap = self
             .multiplayer
             .geometry

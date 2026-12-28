@@ -18,7 +18,7 @@ pub use render::render_2d::animation::{
 pub use render::render_2d::camera2d::Camera2d;
 pub use render::render_2d::lighting::{AmbientLight2d, Lighting2d, LightingError, PointLight2d};
 pub use render::render_2d::particles::{ParticleBurst2d, ParticleSystem2d};
-pub use runtime::engine::{Context, Engine, EngineError, Game};
+pub use runtime::engine::{Context, Engine, EngineError, FrameProfile, Game};
 pub use runtime::input::{
     ButtonState, InputButton, InputState, KeyCode, LogicalPosition, MouseButton, PhysicalPosition,
     PhysicalSize,
