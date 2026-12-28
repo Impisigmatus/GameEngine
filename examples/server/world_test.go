@@ -9,6 +9,7 @@ import (
 )
 
 func TestWorldAppliesHorizontalMovementAndExpiresInput(t *testing.T) {
+	useTestLevels(t)
 	w := world{players: make(map[uint64]*player)}
 	id, snapshots, _ := w.join()
 	now := time.Now()
@@ -53,6 +54,7 @@ func TestWorldJoinAndLeaveAppearInNextSnapshot(t *testing.T) {
 }
 
 func TestPlayerStopsAtFloorWallAndThinPlatform(t *testing.T) {
+	useTestLevels(t)
 	floor := levels[0].colliders[0]
 	wall := levels[0].colliders[2]
 	p := player{x: 1.25, y: 0.55}
@@ -88,6 +90,7 @@ func TestAllSpawnSlotsClearScene(t *testing.T) {
 }
 
 func TestJumpSequenceAndCeiling(t *testing.T) {
+	useTestLevels(t)
 	w := world{players: make(map[uint64]*player)}
 	id, _, _ := w.join()
 	p := w.players[id]
@@ -129,6 +132,7 @@ func TestJumpSequenceAndCeiling(t *testing.T) {
 }
 
 func TestGroupTransitionAndStaleCommands(t *testing.T) {
+	useTestLevels(t)
 	w := world{players: make(map[uint64]*player)}
 	first, firstSnapshots, _ := w.join()
 	second, secondSnapshots, _ := w.join()
@@ -170,9 +174,6 @@ func TestTilemapSolidsMatchMergedColliders(t *testing.T) {
 		if !scene.valid() {
 			t.Fatalf("level %d failed validation", index)
 		}
-		if len(scene.colliders) != 4 {
-			t.Fatalf("level %d did not merge its floor, walls and platform: %v", index, scene.colliders)
-		}
 		wire := scene.geometry(uint32(index + 1)).GetTilemap()
 		for row := range mapRows {
 			for column := range mapColumns {
@@ -189,6 +190,18 @@ func TestTilemapSolidsMatchMergedColliders(t *testing.T) {
 					t.Fatalf("level %d cell (%d,%d) solid=%t covered=%d", index, column, row, solid, covered)
 				}
 			}
+		}
+	}
+}
+
+func TestFixtureMergesAdjacentTiles(t *testing.T) {
+	fixture, err := decodeLevels(testPlatformerExport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, scene := range fixture {
+		if len(scene.colliders) != 4 {
+			t.Fatalf("fixture level %d did not merge its floor, walls and platform: %v", index, scene.colliders)
 		}
 	}
 }
@@ -256,6 +269,7 @@ func TestPlatformCarriesAndJumpDetaches(t *testing.T) {
 }
 
 func TestPlayersStopAtContactAndGroundFrictionSlowsMotion(t *testing.T) {
+	useTestLevels(t)
 	w := world{players: make(map[uint64]*player)}
 	first, _, _ := w.join()
 	second, _, _ := w.join()
@@ -283,6 +297,7 @@ func TestPlayersStopAtContactAndGroundFrictionSlowsMotion(t *testing.T) {
 }
 
 func TestZoneReportsOnlyEdges(t *testing.T) {
+	useTestLevels(t)
 	w := world{players: make(map[uint64]*player)}
 	id, snapshots, _ := w.join()
 	p := w.players[id]
@@ -309,6 +324,7 @@ func TestZoneReportsOnlyEdges(t *testing.T) {
 }
 
 func TestZoneEdgesSurviveGroupTransition(t *testing.T) {
+	useTestLevels(t)
 	w := world{players: make(map[uint64]*player)}
 	rider, snapshots, _ := w.join()
 	traveller, _, _ := w.join()

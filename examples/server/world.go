@@ -12,6 +12,7 @@ const (
 	tickInterval = 50 * time.Millisecond
 	inputTimeout = 250 * time.Millisecond
 	maxPlayers   = 16
+	respawnY     = -1.05
 )
 
 type player struct {
@@ -223,7 +224,7 @@ func (w *world) advance(now time.Time) {
 		p.setCrouch(crouch, append(obstacles, platform))
 		advancePlayer(p, obstacles, tickInterval.Seconds(), horizontal, scene, platform, previousPlatform)
 		p.acknowledgedInput = p.inputSequence
-		if p.y < -1.05 {
+		if p.y < respawnY {
 			w.respawn(id, p)
 		}
 	}

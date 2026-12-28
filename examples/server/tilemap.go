@@ -15,27 +15,6 @@ type tilemap struct {
 	solids     [mapColumns * mapRows]byte
 }
 
-func makeTilemap(platform tileRect, pit bool) tilemap {
-	var m tilemap
-	for row := range mapRows {
-		for column := range mapColumns {
-			if column%8 == 3 && row%8 == 4 {
-				m.background[row*mapColumns+column] = 4
-			}
-		}
-	}
-	floorStart := 0
-	if pit {
-		// Leave an opening between the left wall and the exit platform.
-		floorStart = 10
-	}
-	m.fill(tileRect{floorStart, 31, 64, 33}, 1)
-	m.fill(tileRect{0, 0, 3, 31}, 2)
-	m.fill(tileRect{61, 0, 64, 31}, 2)
-	m.fill(platform, 3)
-	return m
-}
-
 func (m *tilemap) fill(rect tileRect, tile byte) {
 	for row := rect.top; row < rect.bottom; row++ {
 		for column := rect.left; column < rect.right; column++ {

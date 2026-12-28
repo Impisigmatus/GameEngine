@@ -21,51 +21,15 @@ type level struct {
 	colliders []aabb2
 	tiles     *tilemap
 	exit      aabb2
-	spawnSide float64
+	spawns    [maxPlayers][2]float64
 	slope     slope2
 	moving    aabb2
 	travel    float64
 	zone      aabb2
 }
 
-var levels = [...]level{
-	newLevel(tileRect{38, 24, 53, 28}, 0.36, 1.05, -1),
-	newLevel(tileRect{11, 21, 26, 28}, -0.98, -0.36, 1),
-}
-
-func newLevel(platform tileRect, exitLeft, exitRight, spawnSide float64) level {
-	tiles := makeTilemap(platform, spawnSide > 0)
-	platformTop := platform.bounds().maxY
-	slope := slope2{-0.57, -0.39, -0.22, -0.22}
-	moving := aabb2{-0.88, -0.27, -0.58, -0.22}
-	travel := -0.15
-	zone := aabb2{-1.04, -0.22, -0.90, 0.08}
-	if spawnSide > 0 {
-		slope = slope2{-slope.rightX, slope.rightY, -slope.leftX, slope.leftY}
-		moving.minX, moving.maxX = -moving.maxX, -moving.minX
-		zone.minX, zone.maxX = -zone.maxX, -zone.minX
-		travel = -travel
-	}
-	return level{
-		slope: slope, moving: moving, travel: travel, zone: zone,
-		colliders: tiles.colliders(),
-		tiles:     &tiles,
-		exit:      aabb2{exitLeft, platformTop, exitRight, platformTop + 0.39},
-		spawnSide: spawnSide,
-	}
-}
-
 func (l level) spawn(slot int) (float64, float64) {
-	side := l.spawnSide
-	if slot%2 != 0 {
-		side = -side
-	}
-	x, y := side*(1.26-float64(slot/2%4)*0.36), 0.25+float64(slot/8)*0.32
-	if l.spawnSide > 0 && x < -1.1 {
-		// Place the stranded leftmost slots above clear ground on the right.
-		x, y = -x, y+0.64
-	}
-	return x, y
+	return l.spawns[slot][0], l.spawns[slot][1]
 }
 
 // Bring the first players back on the side of the moving-platform checkpoint.
@@ -84,7 +48,7 @@ func (l level) valid() bool {
 		if !(box.minX < box.maxX && box.minY < box.maxY) {
 			return false
 		}
-		if box.maxY == l.exit.minY && box.minX <= l.exit.minX && box.maxX >= l.exit.maxX {
+		if math.Abs(box.maxY-l.exit.minY) <= contactTolerance && box.minX <= l.exit.minX && box.maxX >= l.exit.maxX {
 			supported = true
 		}
 		for slot := range maxPlayers {

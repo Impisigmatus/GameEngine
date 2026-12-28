@@ -46,6 +46,7 @@ func TestSnapshotInterestDeltaAndResync(t *testing.T) {
 }
 
 func TestInputAcknowledgementWaitsForSimulation(t *testing.T) {
+	useTestLevels(t)
 	w := world{players: make(map[uint64]*player)}
 	id, snapshots, _ := w.join()
 	now := time.Now()

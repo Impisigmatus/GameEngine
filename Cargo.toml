@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["examples/game", "examples/topdown"]
+members = ["examples/game", "examples/topdown", "tools/import-platformer"]
 resolver = "3"
 
 [dependencies]

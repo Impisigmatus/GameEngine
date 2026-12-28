@@ -11,6 +11,7 @@ import (
 )
 
 func TestSavedProgressSurvivesRestartAndRestoresGroup(t *testing.T) {
+	useTestLevels(t)
 	dir := t.TempDir()
 	store, err := openSaves(dir)
 	if err != nil {

@@ -395,3 +395,27 @@ RTT отдельного TCP-клиента на loopback между тикам�
 серверного тика p95/p99 и число заменённых снимков. Сетевой тест Rust ↔ Go
 дополнительно пропускает один дельта-снимок через локальный прокси с переменной
 задержкой и проверяет восстановление по полному снимку.
+
+## Редактирование сетевых уровней платформера
+
+Открой `examples/game/resources/maps/level-one.tmj` или `level-two.tmj` в
+[Tiled](https://www.mapeditor.org/). Сохрани изменения и выполни из корня:
+
+```bash
+make import-levels
+(cd examples/server && go run .)
+```
+
+Запусти два клиента с `cargo run --locked -p game -- --server 127.0.0.1:7777`.
+В локальной конфигурации VS Code **Multiplayer: Server + 2 Clients**
+импорт срабатывает перед запуском сервера. Для настройки в другом checkout
+создай задачу `Import platformer levels` с командой
+`cargo run --locked -p import-platformer` и рабочей папкой
+`${workspaceFolder}`. Укажи её как `preLaunchTask` в конфигурациях **Server**
+и **Multiplayer: Server + 2 Clients**. Файлы `.vscode/` локальные.
+
+`make linux` и `make windows` обновляют экспорт перед сборкой. Если меняешь
+карту, включи обновлённый `examples/server/levels/platformer.v1.json` вместе
+с исходной картой. CI проверяет, что их содержимое соответствует друг другу.
+Контракт форматов и ограничения импортёра описаны в
+[документации уровней](docs/level-formats.md).
