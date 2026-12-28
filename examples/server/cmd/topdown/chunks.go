@@ -201,7 +201,7 @@ func (s *simulation) openNearby(player *actor) {
 }
 
 func (s *simulation) snapshotFor(player *actor, players []*actor) *protocol.Snapshot {
-	snapshot := &protocol.Snapshot{Tick: s.tick}
+	snapshot := &protocol.Snapshot{Tick: s.tick, Clock: s.clock.reading()}
 	visible := make(map[chunkCoord]bool)
 	for _, coord := range s.level.area(s.level.chunkAt(player.p)) {
 		chunk := s.active[coord]

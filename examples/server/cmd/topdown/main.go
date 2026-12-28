@@ -20,9 +20,9 @@ import (
 )
 
 const (
-	version      = 3
+	version      = 4
 	maxMessage   = 64 * 1024
-	tickInterval = 50 * time.Millisecond
+	tickInterval = time.Second / wallTicksPerSecond
 	inputTimeout = 250 * time.Millisecond
 	ioTimeout    = 5 * time.Second
 	maxPlayers   = 32
@@ -49,6 +49,9 @@ type simulation struct {
 	saves              *worldSaves
 	npcs               []npc
 	navCursor, navWork int
+	clock              worldClock
+	rates              worldRates
+	night              bool
 }
 
 func (s *simulation) join() *actor {
@@ -69,20 +72,27 @@ func (s *simulation) step(now time.Time) {
 	defer s.mu.Unlock()
 	s.tick++
 	players := s.orderedActors()
+	s.clock.advance(s.rates.clock)
+	night := s.clock.night()
 	s.refreshChunks(players)
-	for _, player := range players {
-		if now.Sub(player.lastInput) >= inputTimeout {
-			player.x, player.y = 0, 0
-		}
-		s.movePlayer(player)
-		if player.pressed {
-			player.pressed = false
-			if now.Sub(player.lastInput) < inputTimeout {
-				s.openNearby(player)
+	s.planNPCs(night)
+	for step := 0; step < max(1, s.rates.simulation); step++ {
+		for _, player := range players {
+			if now.Sub(player.lastInput) >= inputTimeout {
+				player.x, player.y = 0, 0
+			}
+			s.movePlayer(player)
+			if player.pressed {
+				player.pressed = false
+				if now.Sub(player.lastInput) < inputTimeout {
+					s.openNearby(player)
+				}
 			}
 		}
+		for i := range s.npcs {
+			s.moveNPC(i, players)
+		}
 	}
-	s.stepNPCs(players)
 	for _, player := range players {
 		packet := &protocol.Packet{Body: &protocol.Packet_Snapshot{Snapshot: s.snapshotFor(player, players)}}
 		// Keep only the most recent snapshot when a connection writes slowly.
@@ -188,14 +198,14 @@ func (s *simulation) handle(ctx context.Context, conn net.Conn) {
 	}
 }
 
-func serve(ctx context.Context, listener net.Listener, scene level, opened map[string]bool, saves *worldSaves) error {
+func serve(ctx context.Context, listener net.Listener, scene level, opened map[string]bool, saves *worldSaves, rates worldRates) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
-	s := simulation{level: scene, actors: make(map[uint64]*actor), opened: opened, saves: saves}
+	s := simulation{level: scene, actors: make(map[uint64]*actor), opened: opened, saves: saves, rates: rates}
 	workers.Go(func() {
 		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()
@@ -231,6 +241,8 @@ func serve(ctx context.Context, listener net.Listener, scene level, opened map[s
 
 func main() {
 	address := flag.String("listen", "127.0.0.1:7778", "listen address")
+	clockRate := flag.Uint("clock-rate", defaultClockRate, "game seconds per wall second (1–86400)")
+	simRate := flag.Int("sim-rate", 1, "fixed simulation steps per wall tick (1–4)")
 	saveDir := flag.String("save-dir", "topdown-saves", "directory for world changes (empty disables saving)")
 	var seed *uint64
 	flag.Func("seed", "unsigned decimal world seed (optional)", func(value string) error {
@@ -242,6 +254,10 @@ func main() {
 		return nil
 	})
 	flag.Parse()
+	if *clockRate == 0 || *clockRate > maxClockRate || *simRate < 1 || *simRate > maxSimulationRate {
+		log.Fatal("expected -clock-rate 1–86400 and -sim-rate 1–4")
+	}
+	rates := worldRates{clock: uint32(*clockRate), simulation: *simRate}
 	var scene level
 	var err error
 	if seed == nil {
@@ -264,7 +280,7 @@ func main() {
 	}
 	defer listener.Close()
 	fmt.Printf("Listening on %s\n", listener.Addr())
-	err = serve(ctx, listener, scene, opened, saves)
+	err = serve(ctx, listener, scene, opened, saves, rates)
 	if saves != nil {
 		saves.close()
 	}

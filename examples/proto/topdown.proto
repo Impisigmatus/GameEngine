@@ -51,6 +51,12 @@ message Snapshot {
   repeated Player players = 2;
   repeated Chunk chunks = 3;
   repeated Npc npcs = 4;
+  WorldClock clock = 5;
+}
+
+message WorldClock {
+  uint64 day = 1;
+  uint32 second_of_day = 2;
 }
 
 message Npc {
@@ -58,4 +64,5 @@ message Npc {
   float x = 2;
   float y = 3;
   bool waiting = 4;
+  bool resting = 5;
 }

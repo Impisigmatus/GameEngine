@@ -20,7 +20,7 @@ pub(crate) mod protocol {
 
 use protocol::{Hello, Input, Packet, Snapshot, Welcome, packet::Body};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -121,10 +121,13 @@ async fn session(
             packet = receive(&mut connection) => match packet? {
                 Body::Snapshot(snapshot) if snapshot.players.len() <= 32 => {
                     layout.validate_chunks(&snapshot.chunks)?;
+                    if !snapshot.clock.as_ref().is_some_and(crate::clock::valid) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid top-down clock"));
+                    }
                     let mut npc_ids = std::collections::BTreeSet::new();
                     if snapshot.npcs.len() > 16 || snapshot.npcs.iter().any(|npc| {
                         npc.id == 0 || !npc_ids.insert(npc.id)
-                            || !npc.x.is_finite() || !npc.y.is_finite()
+                            || !npc.x.is_finite() || !npc.y.is_finite() || (npc.resting && !npc.waiting)
                     }) {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid top-down NPC snapshot"));
                     }
@@ -184,12 +187,28 @@ mod tests {
         saves: &Path,
         seed: Option<u64>,
     ) -> (Server, SocketAddr) {
+        launch_with_rates(binary, saves, seed, None).await
+    }
+
+    async fn launch_with_rates(
+        binary: &std::ffi::OsStr,
+        saves: &Path,
+        seed: Option<u64>,
+        rates: Option<(u32, u32)>,
+    ) -> (Server, SocketAddr) {
         let mut command = Command::new(binary);
         command
             .args(["-listen", "127.0.0.1:0", "-save-dir"])
             .arg(saves);
         if let Some(seed) = seed {
             command.arg("-seed").arg(seed.to_string());
+        }
+        if let Some((clock_rate, sim_rate)) = rates {
+            command
+                .arg("-clock-rate")
+                .arg(clock_rate.to_string())
+                .arg("-sim-rate")
+                .arg(sim_rate.to_string());
         }
         let mut server = Server(command.stdout(Stdio::piped()).spawn().unwrap());
         let stdout = server.0.stdout.take().unwrap();
@@ -206,6 +225,45 @@ mod tests {
             .parse()
             .unwrap();
         (server, address)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TOPDOWN_SERVER_BIN and localhost sockets"]
+    async fn server_clock_and_npc_schedule_are_shared_with_a_late_join() {
+        const RATE: u32 = 14_400;
+        let binary = std::env::var_os("TOPDOWN_SERVER_BIN").expect("TOPDOWN_SERVER_BIN");
+        let saves = SaveDir::new();
+        let (_server, address) = launch_with_rates(&binary, &saves.0, None, Some((RATE, 4))).await;
+        let (mut first, first_worker) = Network::start(address).unwrap();
+
+        let is_night = |snapshot: &Snapshot| crate::clock::night(snapshot.clock.as_ref().unwrap());
+        let has_resting_patrol =
+            |snapshot: &Snapshot| snapshot.npcs.iter().any(|npc| npc.id == 1 && npc.resting);
+        let first_night = wait_for_snapshot(&mut first, is_night).await;
+        let (mut joined, joined_worker) = Network::start(address).unwrap();
+        let joined_rest = wait_for_snapshot(&mut joined, has_resting_patrol).await;
+        let first_rest = wait_for_snapshot(&mut first, has_resting_patrol).await;
+        assert!(joined_rest.tick >= first_night.tick);
+        for snapshot in [&first_night, &joined_rest, &first_rest] {
+            let time = snapshot.clock.as_ref().unwrap();
+            let seconds = 28_800 + snapshot.tick * u64::from(RATE) / 20;
+            assert_eq!(time.day, seconds / 86_400 + 1);
+            assert_eq!(u64::from(time.second_of_day), seconds % 86_400);
+            assert!(is_night(snapshot));
+        }
+        let at_dawn = wait_for_snapshot(&mut joined, |snapshot| {
+            !is_night(snapshot)
+                && snapshot
+                    .npcs
+                    .iter()
+                    .any(|npc| npc.id == 1 && !npc.resting && !npc.waiting)
+        })
+        .await;
+        assert_eq!(at_dawn.clock.unwrap().day, 2);
+
+        drop((first, joined));
+        first_worker.join().unwrap();
+        joined_worker.join().unwrap();
     }
 
     async fn drive_until(
@@ -414,12 +472,20 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let dir = std::env::temp_dir().join(format!(
-                "topdown-restoration-{}-{nonce}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&dir).unwrap();
-            Self(dir)
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let serial = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "topdown-restoration-{}-{nonce}-{serial}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("could not create test save directory: {error}"),
+                }
+            }
         }
     }
 

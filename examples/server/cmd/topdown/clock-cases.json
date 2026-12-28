@@ -1,0 +1,11 @@
+[
+  {"rate": 60, "ticks": 0, "day": 1, "second_of_day": 28800, "night": false},
+  {"rate": 1, "ticks": 19, "day": 1, "second_of_day": 28800, "night": false},
+  {"rate": 1, "ticks": 20, "day": 1, "second_of_day": 28801, "night": false},
+  {"rate": 3600, "ticks": 199, "day": 1, "second_of_day": 64620, "night": false},
+  {"rate": 3600, "ticks": 200, "day": 1, "second_of_day": 64800, "night": true},
+  {"rate": 3600, "ticks": 320, "day": 2, "second_of_day": 0, "night": true},
+  {"rate": 3600, "ticks": 439, "day": 2, "second_of_day": 21420, "night": true},
+  {"rate": 3600, "ticks": 440, "day": 2, "second_of_day": 21600, "night": false},
+  {"rate": 86400, "ticks": 40, "day": 3, "second_of_day": 28800, "night": false}
+]

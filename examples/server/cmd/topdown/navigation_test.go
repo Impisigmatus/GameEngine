@@ -126,14 +126,32 @@ func TestPatrolSearchesShareBudgetFairly(t *testing.T) {
 }
 
 func BenchmarkPatrolTick(b *testing.B) {
+	for _, scenario := range []struct {
+		name           string
+		simulationRate int
+	}{
+		{"1x", 1},
+		{"4x", 4},
+	} {
+		b.Run(scenario.name, func(b *testing.B) {
+			benchmarkPatrolTick(b, scenario.simulationRate)
+		})
+	}
+}
+
+func benchmarkPatrolTick(b *testing.B, simulationRate int) {
 	l, err := parseLevel(mapJSON)
 	if err != nil {
 		b.Fatal(err)
 	}
-	s := simulation{level: l, actors: make(map[uint64]*actor)}
+	s := simulation{
+		level: l, actors: make(map[uint64]*actor),
+		rates: worldRates{clock: 60, simulation: simulationRate},
+	}
 	first, second := s.join(), s.join()
-	first.p = l.cellCenter(8, 7)
-	second.p = l.cellCenter(16, 10)
+	// Players activate the patrol chunks without occupying the same chunks.
+	first.p = l.cellCenter(6, 10)
+	second.p = l.cellCenter(17, 7)
 	samples := make([]time.Duration, 0, min(b.N, 100000))
 	var work, maxWork int
 	now := time.Unix(0, 0)

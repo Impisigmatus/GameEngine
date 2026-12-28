@@ -22,12 +22,14 @@ struct Patrol {
     blocked_ticks: usize,
     cooldown: usize,
     waiting: bool,
+    resting: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Patrols {
     agents: Vec<Patrol>,
     cursor: usize,
+    night: bool,
 }
 
 impl Patrols {
@@ -46,9 +48,11 @@ impl Patrols {
                     blocked_ticks: 0,
                     cooldown: 0,
                     waiting: true,
+                    resting: false,
                 })
                 .collect(),
             cursor: 0,
+            night: false,
         }
     }
 
@@ -62,14 +66,26 @@ impl Patrols {
                 x: npc.position.x,
                 y: npc.position.y,
                 waiting: npc.waiting,
+                resting: npc.resting,
             })
             .collect()
     }
 
-    pub(crate) fn tick(&mut self, level: &Level, chunks: &ChunkView, player: Vec2, dt: Duration) {
+    pub(crate) fn plan(&mut self, level: &Level, chunks: &ChunkView, night: bool) {
+        if self.night != night {
+            self.night = night;
+            for npc in &mut self.agents {
+                npc.goal = if night { 0 } else { 1 };
+                npc.search = None;
+                npc.path.clear();
+                npc.blocked = None;
+                npc.blocked_ticks = 0;
+                npc.cooldown = 0;
+                npc.resting = false;
+            }
+        }
         for npc in &mut self.agents {
-            npc.waiting = true;
-            if !chunks.is_active(npc.position) {
+            if npc.resting || !chunks.is_active(npc.position) {
                 continue;
             }
             if npc.cooldown > 0 {
@@ -120,10 +136,13 @@ impl Patrols {
             }
             budget -= 1 - work;
         }
+    }
 
-        for index in 0..count {
+    pub(crate) fn step(&mut self, level: &Level, chunks: &ChunkView, player: Vec2, dt: Duration) {
+        for index in 0..self.agents.len() {
             let (before, tail) = self.agents.split_at_mut(index);
             let (npc, after) = tail.split_first_mut().unwrap();
+            npc.waiting = true;
             let Some(&next_cell) = npc.path.front() else {
                 continue;
             };
@@ -132,7 +151,11 @@ impl Patrols {
             if direction.length_squared() <= 1e-10 {
                 npc.path.pop_front();
                 let Some(&next_cell) = npc.path.front() else {
-                    npc.goal = (npc.goal + 1) % npc.route.len();
+                    if self.night {
+                        npc.resting = true;
+                    } else {
+                        npc.goal = (npc.goal + 1) % npc.route.len();
+                    }
                     continue;
                 };
                 target = center(level, next_cell);

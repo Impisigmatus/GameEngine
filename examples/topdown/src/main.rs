@@ -1,4 +1,5 @@
 mod chunks;
+mod clock;
 mod generation;
 mod level;
 mod network;
@@ -11,16 +12,16 @@ use std::{
 };
 
 use game_engine::{
-    AssetId, AssetStore, Camera2d, Context, Engine, Entity, Game, InputButton, KeyCode, Renderer,
-    Sprite, SpriteFrame, TextRun, TileSet, TilemapDraw, Transform, UiFrame, UiItem, UiResponse,
-    Vec2, World, move_top_down,
+    AmbientLight2d, AssetId, AssetStore, Camera2d, Context, Engine, Entity, Game, InputButton,
+    KeyCode, Lighting2d, ParticleSystem2d, Renderer, Sprite, SpriteFrame, TextRun, TileSet,
+    TilemapDraw, Transform, UiFrame, UiItem, UiResponse, Vec2, World, move_top_down,
 };
 
 use chunks::{ChunkCoord, ChunkView, INTERACTION_RADIUS, MapLayout};
 use level::{HALF_SIZE, LOCAL_MAP, Level, SPEED};
 use network::{
     Network, TICK,
-    protocol::{Input, Npc},
+    protocol::{Input, Npc, WorldClock},
 };
 use npc::Patrols;
 
@@ -89,6 +90,11 @@ impl Graphics {
 
 struct TopDown {
     local: Option<Level>,
+    clock: clock::Clock,
+    clock_rate: u32,
+    sim_rate: u32,
+    remote_clock: Option<WorldClock>,
+    resting_npcs: usize,
     local_center: Option<ChunkCoord>,
     chunks: ChunkView,
     opened: BTreeSet<String>,
@@ -103,6 +109,7 @@ struct TopDown {
     graphics: Option<Graphics>,
     camera: Camera2d,
     last_snapshot: Option<(u64, Instant)>,
+    last_local_step: Option<Instant>,
     status: String,
 }
 
@@ -112,24 +119,15 @@ impl TopDown {
         Some(self.world.get::<Transform>(entity)?.position.truncate())
     }
 
-    fn set_position(&mut self, id: u64, position: Vec2) {
-        let (Some(avatar), Some(graphics)) = (self.avatars.get_mut(&id), self.graphics.as_ref())
-        else {
-            return;
-        };
-        self.world
-            .get_mut::<Transform>(avatar.entity)
-            .expect("avatar has a transform")
-            .position = position.extend(0.0);
-        let sprite = self
-            .world
-            .get_mut::<Sprite>(avatar.entity)
-            .expect("avatar has a sprite");
-        sprite.texture = if self.own == Some(id) {
-            graphics.player
-        } else {
-            graphics.peer
-        };
+    fn interpolate_avatars(&mut self, since: Instant, now: Instant) {
+        let alpha = (now.saturating_duration_since(since).as_secs_f32() / TICK.as_secs_f32())
+            .clamp(0.0, 1.0);
+        for avatar in self.avatars.values().chain(self.npcs.values()) {
+            self.world
+                .get_mut::<Transform>(avatar.entity)
+                .expect("avatar has a transform")
+                .position = avatar.from.lerp(avatar.target, alpha).extend(0.0);
+        }
     }
 
     fn ensure_avatar(&mut self, id: u64, position: Vec2) -> &mut Avatar {
@@ -164,10 +162,11 @@ impl TopDown {
         })
     }
 
-    fn show_npcs(&mut self, states: Vec<Npc>, interpolate: bool) {
+    fn show_npcs(&mut self, states: Vec<Npc>, networked: bool) {
         let Some(graphics) = &self.graphics else {
             return;
         };
+        self.resting_npcs = states.iter().filter(|state| state.resting).count();
         let present: BTreeSet<_> = states.iter().map(|state| state.id).collect();
         self.npcs.retain(|id, avatar| {
             if present.contains(id) {
@@ -196,15 +195,16 @@ impl TopDown {
                     target,
                 }
             });
-            let transform = self
-                .world
-                .get_mut::<Transform>(avatar.entity)
-                .expect("NPC transform");
-            avatar.from = transform.position.truncate();
+            avatar.from = if networked {
+                self.world
+                    .get::<Transform>(avatar.entity)
+                    .expect("NPC transform")
+                    .position
+                    .truncate()
+            } else {
+                avatar.target
+            };
             avatar.target = target;
-            if !interpolate {
-                transform.position = target.extend(0.0);
-            }
             self.world
                 .insert(
                     avatar.entity,
@@ -340,15 +340,7 @@ impl TopDown {
             .then(|| network.snapshots.borrow_and_update().clone())
             .flatten();
         if let Some((_, started)) = self.last_snapshot {
-            let alpha = (now.saturating_duration_since(started).as_secs_f32() / TICK.as_secs_f32())
-                .clamp(0.0, 1.0);
-            for avatar in self.avatars.values().chain(self.npcs.values()) {
-                let position = avatar.from.lerp(avatar.target, alpha);
-                self.world
-                    .get_mut::<Transform>(avatar.entity)
-                    .expect("avatar has a transform")
-                    .position = position.extend(0.0);
-            }
+            self.interpolate_avatars(started, now);
         }
         if let Some(snapshot) = snapshot
             && self
@@ -356,6 +348,7 @@ impl TopDown {
                 .is_none_or(|(tick, _)| snapshot.tick > tick)
         {
             self.last_snapshot = Some((snapshot.tick, now));
+            self.remote_clock = snapshot.clock;
             self.chunks.request(snapshot.chunks);
             self.show_npcs(snapshot.npcs, true);
             let mut present = BTreeSet::new();
@@ -418,36 +411,50 @@ impl Game for TopDown {
                 Instant::now(),
             )));
         } else if self.own == Some(0)
-            && let Some(position) = self.position(0)
+            && let Some(avatar) = self.avatars.get_mut(&0)
         {
-            let Some(walls) = self.chunks.collision(position) else {
-                return;
-            };
-            let next = move_top_down(
-                position,
-                Vec2::splat(HALF_SIZE),
-                Vec2::new(x as f32, y as f32),
-                SPEED,
-                ctx.delta_time(),
-                self.chunks.layout.bounds(),
-                &walls,
-            );
-            self.set_position(0, next);
-            if let Some(level) = &self.local {
+            self.clock.advance(self.clock_rate);
+            let level = self.local.as_ref().expect("local map");
+            self.patrols
+                .plan(level, &self.chunks, clock::night(&self.clock.reading()));
+            let mut next = avatar.target;
+            let mut interaction_position = None;
+            for substep in 0..self.sim_rate {
+                if let Some(walls) = self.chunks.collision(next) {
+                    next = move_top_down(
+                        next,
+                        Vec2::splat(HALF_SIZE),
+                        Vec2::new(x as f32, y as f32),
+                        SPEED,
+                        ctx.delta_time(),
+                        self.chunks.layout.bounds(),
+                        &walls,
+                    );
+                }
+                if substep == 0 && interact {
+                    interaction_position = Some(next);
+                }
                 self.patrols
-                    .tick(level, &self.chunks, next, ctx.delta_time());
-                self.show_npcs(self.patrols.visible(&self.chunks), false);
+                    .step(level, &self.chunks, next, ctx.delta_time());
             }
-            if interact {
-                self.open_local_chest(next);
+            avatar.from = avatar.target;
+            avatar.target = next;
+            self.last_local_step = Some(Instant::now());
+            self.show_npcs(self.patrols.visible(&self.chunks), false);
+            if let Some(position) = interaction_position {
+                self.open_local_chest(position);
             }
         }
     }
 
     fn update(&mut self, _ctx: &mut Context) {
-        self.update_network(Instant::now());
-        if let Some(position) = self.position(0) {
-            self.update_local_chunks(position);
+        let now = Instant::now();
+        self.update_network(now);
+        if let Some(avatar) = self.avatars.get(&0) {
+            self.update_local_chunks(avatar.target);
+        }
+        if let Some(started) = self.last_local_step {
+            self.interpolate_avatars(started, now);
         }
         self.update_chunks();
     }
@@ -466,10 +473,32 @@ impl Game for TopDown {
         let Some(graphics) = &mut self.graphics else {
             return;
         };
-        let caption = format!(
-            "{}  /  E OPEN CHEST  /  NPC PURPLE: MOVING  AMBER: WAITING",
-            self.status
+        let local_clock = self.clock.reading();
+        let reading = if self.local.is_some() {
+            Some(&local_clock)
+        } else {
+            self.remote_clock.as_ref()
+        };
+        let time = reading.map_or_else(
+            || "SYNCING CLOCK".into(),
+            |reading| {
+                let minutes = reading.second_of_day / 60;
+                let phase = if clock::night(reading) {
+                    "NIGHT"
+                } else {
+                    "DAY"
+                };
+                format!(
+                    "DAY {} {:02}:{:02} {phase} / NPC RESTING {}",
+                    reading.day,
+                    minutes / 60,
+                    minutes % 60,
+                    self.resting_npcs
+                )
+            },
         );
+        let caption = format!("{}  /  E OPEN CHEST  /  {time}", self.status);
+        let ambient = reading.map_or([1.0; 3], clock::ambient);
         let ui = UiFrame {
             items: vec![UiItem::Text(TextRun {
                 text: &caption,
@@ -483,13 +512,25 @@ impl Game for TopDown {
             tileset: &graphics.tileset,
             texture: graphics.terrain,
         };
-        if let Err(error) = graphics.renderer.render_tilemap_with_ui(
-            [0.018, 0.025, 0.041, 1.0],
+        if let Err(error) = graphics.renderer.render_tilemap_with_lighting(
+            [
+                0.018 * f64::from(ambient[0]),
+                0.025 * f64::from(ambient[1]),
+                0.041 * f64::from(ambient[2]),
+                1.0,
+            ],
             (&self.world, Some(map)),
             self.camera.projection(),
             &[],
-            &ui,
-            UiResponse::default(),
+            (&ui, UiResponse::default()),
+            (
+                &ParticleSystem2d::new(0, 1),
+                Lighting2d {
+                    ambient: AmbientLight2d(ambient),
+                    point: None,
+                    occluders: &[],
+                },
+            ),
         ) {
             ctx.request_exit_with_error(error.into());
         }
@@ -501,21 +542,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = None;
     let mut title = None;
     let mut seed = None;
-    const USAGE: &str = "usage: topdown [--server <ip:port> | --seed <u64>] [--title <title>]";
+    let mut clock_rate = None;
+    let mut sim_rate = None;
+    const USAGE: &str = "usage: topdown [--server <ip:port> | [--seed <u64>] [--clock-rate <1..86400>] [--sim-rate <1..4>]] [--title <title>]";
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--server" if server.is_none() => server = Some(args.next().ok_or(USAGE)?.parse()?),
             "--seed" if seed.is_none() => {
                 seed = Some(generation::parse_seed(&args.next().ok_or(USAGE)?)?);
             }
+            "--clock-rate" if clock_rate.is_none() => {
+                clock_rate = Some(args.next().ok_or(USAGE)?.parse()?);
+            }
+            "--sim-rate" if sim_rate.is_none() => {
+                sim_rate = Some(args.next().ok_or(USAGE)?.parse()?);
+            }
             "--title" if title.is_none() => title = Some(args.next().ok_or(USAGE)?),
             _ => return Err(USAGE.into()),
         }
     }
-    let level = match (server, seed) {
-        (Some(_), Some(_)) => return Err(USAGE.into()),
-        (None, Some(seed)) => generation::generate_level(seed)?,
-        (_, None) => Level::parse(LOCAL_MAP)?,
+    if server.is_some() && (seed.is_some() || clock_rate.is_some() || sim_rate.is_some()) {
+        return Err(USAGE.into());
+    }
+    let clock_rate = clock_rate.unwrap_or(clock::DEFAULT_RATE);
+    let sim_rate = sim_rate.unwrap_or(1);
+    if !(1..=clock::MAX_RATE).contains(&clock_rate)
+        || !(1..=clock::MAX_SIM_RATE).contains(&sim_rate)
+    {
+        return Err(USAGE.into());
+    }
+    let level = match seed {
+        Some(seed) => generation::generate_level(seed)?,
+        None => Level::parse(LOCAL_MAP)?,
     };
     let (network, worker) = server.map(Network::start).transpose()?.unzip();
     let local = network.is_none();
@@ -527,7 +585,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut engine = Engine::new()
         .with_title(title.unwrap_or_else(|| "Top-down".into()))
-        .with_size(1000, 640);
+        .with_size(1000, 640)
+        .with_fixed_timestep(TICK);
     for (action, keys) in [
         ("up", [KeyCode::KeyW, KeyCode::ArrowUp]),
         ("down", [KeyCode::KeyS, KeyCode::ArrowDown]),
@@ -543,6 +602,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     camera.zoom(1.75);
     let result = engine.run(TopDown {
         local: local.then_some(level),
+        clock: clock::Clock::default(),
+        clock_rate,
+        sim_rate,
+        remote_clock: None,
+        resting_npcs: 0,
         local_center: None,
         chunks,
         opened: BTreeSet::new(),
@@ -557,6 +621,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         graphics: None,
         camera,
         last_snapshot: None,
+        last_local_step: None,
         status: if local {
             seed.map_or_else(|| "LOCAL".into(), |seed| format!("LOCAL SEED {seed}"))
         } else {

@@ -136,7 +136,7 @@ type npc struct {
 	search                          *navSearch
 	path                            []int
 	blocked, waitingTicks, cooldown int
-	waiting                         bool
+	waiting, resting                bool
 }
 
 type patrolPoint struct{ Column, Row *int }
@@ -157,14 +157,27 @@ func (s *simulation) initNPCs() {
 	}
 }
 
-func (s *simulation) stepNPCs(players []*actor) {
+func (s *simulation) planNPCs(night bool) {
 	if s.npcs == nil {
 		s.initNPCs()
+	}
+	if night != s.night {
+		s.night = night
+		for i := range s.npcs {
+			n := &s.npcs[i]
+			n.goal = 1
+			if night {
+				n.goal = 0
+			}
+			n.search, n.path = nil, nil
+			n.blocked, n.waitingTicks, n.cooldown = -1, 0, 0
+			n.resting = false
+		}
 	}
 	for i := range s.npcs {
 		n := &s.npcs[i]
 		n.waiting = true
-		if s.active[s.level.chunkAt(n.p)] == nil {
+		if n.resting || s.active[s.level.chunkAt(n.p)] == nil {
 			continue
 		}
 		if n.cooldown > 0 {
@@ -183,7 +196,8 @@ func (s *simulation) stepNPCs(players []*actor) {
 	for remaining := navigationBudget; remaining > 0; {
 		advanced := false
 		for range len(s.npcs) {
-			n := &s.npcs[s.navCursor]
+			index := s.navCursor
+			n := &s.npcs[index]
 			s.navCursor = (s.navCursor + 1) % len(s.npcs)
 			if n.search == nil || s.active[s.level.chunkAt(n.p)] == nil {
 				continue
@@ -207,13 +221,11 @@ func (s *simulation) stepNPCs(players []*actor) {
 			break
 		}
 	}
-	for i := range s.npcs {
-		s.moveNPC(i, players)
-	}
 }
 
 func (s *simulation) moveNPC(index int, players []*actor) {
 	n := &s.npcs[index]
+	n.waiting = true
 	if len(n.path) == 0 || s.active[s.level.chunkAt(n.p)] == nil {
 		return
 	}
@@ -223,7 +235,11 @@ func (s *simulation) moveNPC(index int, players []*actor) {
 	if dist <= 1e-5 {
 		n.path = n.path[1:]
 		if len(n.path) == 0 {
-			n.goal = (n.goal + 1) % len(n.patrol)
+			if s.night {
+				n.resting = true
+			} else {
+				n.goal = (n.goal + 1) % len(n.patrol)
+			}
 			return
 		}
 		target = s.level.navCenter(n.path[0])
@@ -282,7 +298,7 @@ func (s *simulation) visibleNPCs(visible map[chunkCoord]bool) []*protocol.Npc {
 	var result []*protocol.Npc
 	for i, n := range s.npcs {
 		if visible[s.level.chunkAt(n.p)] {
-			result = append(result, &protocol.Npc{Id: uint64(i + 1), X: n.p.x, Y: n.p.y, Waiting: n.waiting})
+			result = append(result, &protocol.Npc{Id: uint64(i + 1), X: n.p.x, Y: n.p.y, Waiting: n.waiting, Resting: n.resting})
 		}
 	}
 	return result
