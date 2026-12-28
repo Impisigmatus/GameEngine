@@ -1,6 +1,8 @@
 mod chunks;
+mod generation;
 mod level;
 mod network;
+mod npc;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,7 +18,11 @@ use game_engine::{
 
 use chunks::{ChunkCoord, ChunkView, INTERACTION_RADIUS, MapLayout};
 use level::{HALF_SIZE, LOCAL_MAP, Level, SPEED};
-use network::{Network, TICK, protocol::Input};
+use network::{
+    Network, TICK,
+    protocol::{Input, Npc},
+};
+use npc::Patrols;
 
 struct Avatar {
     entity: Entity,
@@ -32,6 +38,8 @@ struct Graphics {
     peer: AssetId,
     chest_closed: AssetId,
     chest_open: AssetId,
+    npc: AssetId,
+    npc_waiting: AssetId,
 }
 
 impl Graphics {
@@ -53,6 +61,8 @@ impl Graphics {
         let peer = load("peer.png")?;
         let chest_closed = load("chest-closed.png")?;
         let chest_open = load("chest-open.png")?;
+        let npc = load("npc.png")?;
+        let npc_waiting = load("npc-waiting.png")?;
         let tileset = TileSet::new(
             [0, 16]
                 .map(|x| SpriteFrame {
@@ -71,6 +81,8 @@ impl Graphics {
             peer,
             chest_closed,
             chest_open,
+            npc,
+            npc_waiting,
         })
     }
 }
@@ -84,6 +96,8 @@ struct TopDown {
     interact: u64,
     world: World,
     avatars: BTreeMap<u64, Avatar>,
+    npcs: BTreeMap<u64, Avatar>,
+    patrols: Patrols,
     own: Option<u64>,
     network: Option<Network>,
     graphics: Option<Graphics>,
@@ -148,6 +162,64 @@ impl TopDown {
                 target: position,
             }
         })
+    }
+
+    fn show_npcs(&mut self, states: Vec<Npc>, interpolate: bool) {
+        let Some(graphics) = &self.graphics else {
+            return;
+        };
+        let present: BTreeSet<_> = states.iter().map(|state| state.id).collect();
+        self.npcs.retain(|id, avatar| {
+            if present.contains(id) {
+                true
+            } else {
+                self.world.despawn(avatar.entity);
+                false
+            }
+        });
+        for state in states {
+            let target = Vec2::new(state.x, state.y);
+            let avatar = self.npcs.entry(state.id).or_insert_with(|| {
+                let entity = self.world.spawn();
+                self.world
+                    .insert(
+                        entity,
+                        Transform {
+                            position: target.extend(0.0),
+                            ..Transform::default()
+                        },
+                    )
+                    .expect("just spawned");
+                Avatar {
+                    entity,
+                    from: target,
+                    target,
+                }
+            });
+            let transform = self
+                .world
+                .get_mut::<Transform>(avatar.entity)
+                .expect("NPC transform");
+            avatar.from = transform.position.truncate();
+            avatar.target = target;
+            if !interpolate {
+                transform.position = target.extend(0.0);
+            }
+            self.world
+                .insert(
+                    avatar.entity,
+                    Sprite {
+                        texture: if state.waiting {
+                            graphics.npc_waiting
+                        } else {
+                            graphics.npc
+                        },
+                        size: Vec2::splat(HALF_SIZE * 2.0),
+                        layer: 0,
+                    },
+                )
+                .expect("live NPC");
+        }
     }
 
     fn update_local_chunks(&mut self, position: Vec2) {
@@ -270,7 +342,7 @@ impl TopDown {
         if let Some((_, started)) = self.last_snapshot {
             let alpha = (now.saturating_duration_since(started).as_secs_f32() / TICK.as_secs_f32())
                 .clamp(0.0, 1.0);
-            for avatar in self.avatars.values() {
+            for avatar in self.avatars.values().chain(self.npcs.values()) {
                 let position = avatar.from.lerp(avatar.target, alpha);
                 self.world
                     .get_mut::<Transform>(avatar.entity)
@@ -285,6 +357,7 @@ impl TopDown {
         {
             self.last_snapshot = Some((snapshot.tick, now));
             self.chunks.request(snapshot.chunks);
+            self.show_npcs(snapshot.npcs, true);
             let mut present = BTreeSet::new();
             for state in snapshot.players {
                 let target = Vec2::new(state.x, state.y);
@@ -360,6 +433,11 @@ impl Game for TopDown {
                 &walls,
             );
             self.set_position(0, next);
+            if let Some(level) = &self.local {
+                self.patrols
+                    .tick(level, &self.chunks, next, ctx.delta_time());
+                self.show_npcs(self.patrols.visible(&self.chunks), false);
+            }
             if interact {
                 self.open_local_chest(next);
             }
@@ -388,7 +466,10 @@ impl Game for TopDown {
         let Some(graphics) = &mut self.graphics else {
             return;
         };
-        let caption = format!("{}  /  WASD OR ARROWS  /  E OPEN CHEST", self.status);
+        let caption = format!(
+            "{}  /  E OPEN CHEST  /  NPC PURPLE: MOVING  AMBER: WAITING",
+            self.status
+        );
         let ui = UiFrame {
             items: vec![UiItem::Text(TextRun {
                 text: &caption,
@@ -419,18 +500,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut server = None;
     let mut title = None;
-    const USAGE: &str = "usage: topdown [--server <ip:port>] [--title <title>]";
+    let mut seed = None;
+    const USAGE: &str = "usage: topdown [--server <ip:port> | --seed <u64>] [--title <title>]";
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--server" if server.is_none() => server = Some(args.next().ok_or(USAGE)?.parse()?),
+            "--seed" if seed.is_none() => {
+                seed = Some(generation::parse_seed(&args.next().ok_or(USAGE)?)?);
+            }
             "--title" if title.is_none() => title = Some(args.next().ok_or(USAGE)?),
             _ => return Err(USAGE.into()),
         }
     }
-    let level = Level::parse(LOCAL_MAP)?;
+    let level = match (server, seed) {
+        (Some(_), Some(_)) => return Err(USAGE.into()),
+        (None, Some(seed)) => generation::generate_level(seed)?,
+        (_, None) => Level::parse(LOCAL_MAP)?,
+    };
     let (network, worker) = server.map(Network::start).transpose()?.unzip();
     let local = network.is_none();
     let chunks = ChunkView::new(level.layout);
+    let patrols = if local {
+        Patrols::new(&level)
+    } else {
+        Patrols::default()
+    };
     let mut engine = Engine::new()
         .with_title(title.unwrap_or_else(|| "Top-down".into()))
         .with_size(1000, 640);
@@ -456,13 +550,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         interact: 0,
         world: World::default(),
         avatars: BTreeMap::new(),
+        npcs: BTreeMap::new(),
+        patrols,
         own: local.then_some(0),
         network,
         graphics: None,
         camera,
         last_snapshot: None,
         status: if local {
-            "LOCAL".into()
+            seed.map_or_else(|| "LOCAL".into(), |seed| format!("LOCAL SEED {seed}"))
         } else {
             "CONNECTING".into()
         },

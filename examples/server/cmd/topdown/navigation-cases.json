@@ -1,0 +1,7 @@
+[
+  {"name":"weighted detour","columns":3,"rows":["111","131","111"],"start":3,"goal":5,"path":[3,1,5]},
+  {"name":"blocked diagonal","columns":2,"rows":["10","01"],"start":0,"goal":3,"path":[]},
+  {"name":"chunk boundary","columns":12,"rows":["111111111111"],"start":6,"goal":10,"path":[6,7,8,9,10]},
+  {"name":"occupied middle cell","columns":3,"rows":["111","111","111"],"start":3,"goal":5,"blocked":4,"path":[3,0,1,2,5]},
+  {"name":"map change blocks route","columns":5,"rows":["11011"],"start":0,"goal":4,"path":[]}
+]

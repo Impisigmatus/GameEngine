@@ -75,7 +75,7 @@ impl MapLayout {
             })
     }
 
-    fn contains(self, (column, row): ChunkCoord) -> bool {
+    pub(crate) fn contains(self, (column, row): ChunkCoord) -> bool {
         column < self.width.div_ceil(CHUNK_SIZE) && row < self.height.div_ceil(CHUNK_SIZE)
     }
 
@@ -249,6 +249,10 @@ impl ChunkView {
 
     pub(crate) fn chests(&self) -> impl Iterator<Item = &Chest> {
         self.active.values().flat_map(|chunk| &chunk.data.chests)
+    }
+
+    pub(crate) fn is_active(&self, position: Vec2) -> bool {
+        self.active.contains_key(&self.layout.chunk_at(position))
     }
 
     pub(crate) fn collision(&self, position: Vec2) -> Option<Vec<Aabb2>> {

@@ -1,0 +1,20 @@
+[
+  {
+    "seed": "0",
+    "map_id": "generated-v1-0000000000000000",
+    "navigation": "80873d987ccbc19c",
+    "chunks_and_ids": "d4a7b949ef9e1d6a"
+  },
+  {
+    "seed": "42",
+    "map_id": "generated-v1-000000000000002a",
+    "navigation": "cf89ba3cb708f3f9",
+    "chunks_and_ids": "43d1039f7c79dd89"
+  },
+  {
+    "seed": "18446744073709551615",
+    "map_id": "generated-v1-ffffffffffffffff",
+    "navigation": "42c13f09fb4e82bb",
+    "chunks_and_ids": "7feeaf42f77eea09"
+  }
+]

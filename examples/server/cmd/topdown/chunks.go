@@ -33,6 +33,41 @@ func validID(id string) bool {
 	return true
 }
 
+func (l level) containsChunk(c chunkCoord) bool {
+	return c.column >= 0 && c.column < (l.width+chunkSize-1)/chunkSize &&
+		c.row >= 0 && c.row < (l.height+chunkSize-1)/chunkSize
+}
+
+// Both authored and generated levels use the same immutable navigation data.
+// Materialize wire tiles and collision boxes only when a chunk is activated.
+func (l level) loadChunk(c chunkCoord) *mapChunk {
+	if !l.containsChunk(c) {
+		return nil
+	}
+	chunk := &mapChunk{chests: l.chests[c]}
+	for y := range chunkSize {
+		for x := range chunkSize {
+			column, row := c.column*chunkSize+x, c.row*chunkSize+y
+			index := l.nav.index(navCell{column, row})
+			if index < 0 {
+				continue
+			}
+			tile := y*chunkSize + x
+			chunk.cells[tile] = 1
+			if l.nav.costs[index] == 0 {
+				chunk.cells[tile] = 2
+				center := l.cellCenter(column, row)
+				const half = tileSize / 2
+				chunk.walls = append(chunk.walls, box{
+					vec{center.x - half, center.y - half},
+					vec{center.x + half, center.y + half},
+				})
+			}
+		}
+	}
+	return chunk
+}
+
 func (l level) chunkAt(p vec) chunkCoord {
 	return chunkCoord{
 		int((p.x - l.bounds.min.x) / (tileSize * chunkSize)),
@@ -44,7 +79,7 @@ func (l level) area(center chunkCoord) []chunkCoord {
 	coords := []chunkCoord{center}
 	for _, d := range []chunkCoord{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
 		c := chunkCoord{center.column + d.column, center.row + d.row}
-		if l.chunks[c] != nil {
+		if l.containsChunk(c) {
 			coords = append(coords, c)
 		}
 	}
@@ -74,7 +109,7 @@ func (s *simulation) refreshChunks(players []*actor) {
 	wanted := make(map[chunkCoord]bool)
 	order := make([]chunkCoord, 0)
 	add := func(c chunkCoord) {
-		if s.level.chunks[c] != nil && !wanted[c] {
+		if s.level.containsChunk(c) && !wanted[c] {
 			wanted[c] = true
 			order = append(order, c)
 		}
@@ -95,7 +130,7 @@ func (s *simulation) refreshChunks(players []*actor) {
 	budget := chunkLoadsPerTick
 	for _, c := range order {
 		if s.active[c] == nil && budget > 0 {
-			s.active[c] = s.level.chunks[c]
+			s.active[c] = s.level.loadChunk(c)
 			budget--
 		}
 	}
@@ -110,11 +145,8 @@ func (s *simulation) orderedActors() []*actor {
 	return players
 }
 
-func (s *simulation) movePlayer(player *actor) {
-	center := s.level.chunkAt(player.p)
-	if s.active[center] == nil {
-		return
-	}
+func (s *simulation) collisionAt(position vec) level {
+	center := s.level.chunkAt(position)
 	// Include diagonal neighbors for swept corners. Unavailable chunks are
 	// closed until their collision data is active.
 	scene := s.level
@@ -124,12 +156,18 @@ func (s *simulation) movePlayer(player *actor) {
 			coord := chunkCoord{center.column + dx, center.row + dy}
 			if chunk := s.active[coord]; chunk != nil {
 				scene.walls = append(scene.walls, chunk.walls...)
-			} else if s.level.chunks[coord] != nil {
+			} else if s.level.containsChunk(coord) {
 				scene.walls = append(scene.walls, s.level.chunkBounds(coord))
 			}
 		}
 	}
-	player.p = scene.move(player.p, player.x, player.y, float32(tickInterval.Seconds()))
+	return scene
+}
+
+func (s *simulation) movePlayer(player *actor) {
+	if s.active[s.level.chunkAt(player.p)] != nil {
+		player.p = s.collisionAt(player.p).move(player.p, player.x, player.y, float32(tickInterval.Seconds()))
+	}
 }
 
 func (s *simulation) openNearby(player *actor) {
@@ -184,5 +222,6 @@ func (s *simulation) snapshotFor(player *actor, players []*actor) *protocol.Snap
 			snapshot.Players = append(snapshot.Players, &protocol.Player{Id: peer.id, X: peer.p.x, Y: peer.p.y})
 		}
 	}
+	snapshot.Npcs = s.visibleNPCs(visible)
 	return snapshot
 }

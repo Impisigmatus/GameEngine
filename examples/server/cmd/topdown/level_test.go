@@ -16,6 +16,11 @@ func TestMovementFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for row := range (l.height + chunkSize - 1) / chunkSize {
+		for column := range (l.width + chunkSize - 1) / chunkSize {
+			l.walls = append(l.walls, l.loadChunk(chunkCoord{column, row}).walls...)
+		}
+	}
 	var cases []struct {
 		Name         string
 		Start, End   [2]float32

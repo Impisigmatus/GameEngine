@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -19,7 +20,7 @@ import (
 )
 
 const (
-	version      = 2
+	version      = 3
 	maxMessage   = 64 * 1024
 	tickInterval = 50 * time.Millisecond
 	inputTimeout = 250 * time.Millisecond
@@ -38,14 +39,16 @@ type actor struct {
 }
 
 type simulation struct {
-	mu     sync.Mutex
-	level  level
-	nextID uint64
-	tick   uint64
-	actors map[uint64]*actor
-	active map[chunkCoord]*mapChunk
-	opened map[string]bool
-	saves  *worldSaves
+	mu                 sync.Mutex
+	level              level
+	nextID             uint64
+	tick               uint64
+	actors             map[uint64]*actor
+	active             map[chunkCoord]*mapChunk
+	opened             map[string]bool
+	saves              *worldSaves
+	npcs               []npc
+	navCursor, navWork int
 }
 
 func (s *simulation) join() *actor {
@@ -79,6 +82,7 @@ func (s *simulation) step(now time.Time) {
 			}
 		}
 	}
+	s.stepNPCs(players)
 	for _, player := range players {
 		packet := &protocol.Packet{Body: &protocol.Packet_Snapshot{Snapshot: s.snapshotFor(player, players)}}
 		// Keep only the most recent snapshot when a connection writes slowly.
@@ -228,8 +232,23 @@ func serve(ctx context.Context, listener net.Listener, scene level, opened map[s
 func main() {
 	address := flag.String("listen", "127.0.0.1:7778", "listen address")
 	saveDir := flag.String("save-dir", "topdown-saves", "directory for world changes (empty disables saving)")
+	var seed *uint64
+	flag.Func("seed", "unsigned decimal world seed (optional)", func(value string) error {
+		number, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			return err
+		}
+		seed = &number
+		return nil
+	})
 	flag.Parse()
-	scene, err := parseLevel(mapJSON)
+	var scene level
+	var err error
+	if seed == nil {
+		scene, err = parseLevel(mapJSON)
+	} else {
+		scene, err = generateLevel(*seed)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}

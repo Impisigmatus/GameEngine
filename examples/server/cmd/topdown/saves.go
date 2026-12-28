@@ -15,10 +15,11 @@ import (
 const saveVersion = 1
 
 type worldChanges struct {
-	Version    int      `json:"version"`
-	MapID      string   `json:"map_id"`
-	MapVersion int      `json:"map_version"`
-	Opened     []string `json:"opened"`
+	Version    int            `json:"version"`
+	MapID      string         `json:"map_id"`
+	MapVersion int            `json:"map_version"`
+	Generation *generationKey `json:"generation,omitempty"`
+	Opened     []string       `json:"opened"`
 }
 
 type worldSaves struct {
@@ -32,6 +33,9 @@ func openWorldSaves(dir string, scene level) (*worldSaves, map[string]bool, erro
 	opened := make(map[string]bool)
 	if dir == "" {
 		return nil, opened, nil
+	}
+	if scene.generation != nil {
+		dir = filepath.Join(dir, scene.id)
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, nil, err
@@ -71,12 +75,13 @@ func loadChanges(path string, scene level, opened map[string]bool) error {
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return errors.New("unexpected trailing data in top-down save")
 	}
-	if saved.Version != saveVersion || saved.MapID != scene.id || saved.MapVersion != scene.version {
+	if saved.Version != saveVersion || saved.MapID != scene.id || saved.MapVersion != scene.version ||
+		!sameGeneration(saved.Generation, scene.generation) {
 		return errors.New("top-down save does not match the map version")
 	}
 	known := make(map[string]bool)
-	for _, chunk := range scene.chunks {
-		for _, chest := range chunk.chests {
+	for _, chests := range scene.chests {
+		for _, chest := range chests {
 			known[chest.ID] = true
 		}
 	}
@@ -87,6 +92,13 @@ func loadChanges(path string, scene level, opened map[string]bool) error {
 		opened[id] = true
 	}
 	return nil
+}
+
+func sameGeneration(a, b *generationKey) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 // The simulation is the only sender. Each update supersedes the older state.
@@ -115,7 +127,7 @@ func (s *worldSaves) run() {
 	var pending []string
 	flush := func() {
 		if pending != nil {
-			data := worldChanges{Version: saveVersion, MapID: s.scene.id, MapVersion: s.scene.version, Opened: pending}
+			data := worldChanges{Version: saveVersion, MapID: s.scene.id, MapVersion: s.scene.version, Generation: s.scene.generation, Opened: pending}
 			if err := writeChanges(s.path, data); err != nil {
 				log.Printf("Could not save top-down world: %v", err)
 			} else {
