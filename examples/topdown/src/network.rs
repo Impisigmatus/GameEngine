@@ -6,6 +6,8 @@ use std::{
 };
 
 use game_engine::TcpConnection;
+
+use crate::chunks::MapLayout;
 use prost::Message;
 use tokio::{
     sync::{oneshot, watch},
@@ -18,7 +20,7 @@ pub(crate) mod protocol {
 
 use protocol::{Hello, Input, Packet, Snapshot, Welcome, packet::Body};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -93,9 +95,11 @@ async fn session(
         send(&mut connection, Body::Hello(Hello { version: VERSION })),
     )
     .await??;
-    match time::timeout(TIMEOUT, receive(&mut connection)).await?? {
+    let layout = match time::timeout(TIMEOUT, receive(&mut connection)).await?? {
         Body::Welcome(message) if message.version == VERSION && message.player_id != 0 => {
+            let layout = MapLayout::from_welcome(&message)?;
             let _ = welcome.send(message);
+            layout
         }
         _ => {
             return Err(io::Error::new(
@@ -103,7 +107,7 @@ async fn session(
                 "invalid top-down welcome",
             ));
         }
-    }
+    };
     let mut interval = time::interval(TICK);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut deadline = time::Instant::now() + TIMEOUT;
@@ -116,6 +120,7 @@ async fn session(
             }
             packet = receive(&mut connection) => match packet? {
                 Body::Snapshot(snapshot) if snapshot.players.len() <= 32 => {
+                    layout.validate_chunks(&snapshot.chunks)?;
                     deadline = time::Instant::now() + TIMEOUT;
                     snapshots.send_replace(Some(snapshot));
                 }
@@ -136,7 +141,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::level::LOCAL_MAP;
+    use std::path::Path;
 
     struct Server(Child);
 
@@ -163,13 +168,11 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    #[ignore = "requires a Go top-down binary at TOPDOWN_SERVER_BIN"]
-    async fn two_clients_share_the_doorway_and_disconnect() {
-        let binary = std::env::var_os("TOPDOWN_SERVER_BIN").expect("set TOPDOWN_SERVER_BIN");
+    async fn launch(binary: &std::ffi::OsStr, saves: &Path) -> (Server, SocketAddr) {
         let mut server = Server(
             Command::new(binary)
-                .args(["-listen", "127.0.0.1:0"])
+                .args(["-listen", "127.0.0.1:0", "-save-dir"])
+                .arg(saves)
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -187,20 +190,64 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
+        (server, address)
+    }
 
+    async fn drive_until(
+        net: &mut Network,
+        command: Input,
+        predicate: impl Fn(&Snapshot) -> bool,
+    ) -> Snapshot {
+        let input = net.input.clone();
+        let result = tokio::select! {
+            snapshot = wait_for_snapshot(net, predicate) => snapshot,
+            _ = async {
+                let mut timer = time::interval(TICK);
+                loop {
+                    timer.tick().await;
+                    input.send_replace(Some((command, Instant::now())));
+                }
+            } => unreachable!(),
+        };
+        net.input.send_replace(Some((
+            Input {
+                x: 0,
+                y: 0,
+                ..command
+            },
+            Instant::now(),
+        )));
+        result
+    }
+
+    fn chest_open(snapshot: &Snapshot) -> Option<bool> {
+        snapshot
+            .chunks
+            .iter()
+            .flat_map(|chunk| &chunk.chests)
+            .find(|chest| chest.id == "west-lockbox")
+            .map(|chest| chest.opened)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go top-down binary at TOPDOWN_SERVER_BIN"]
+    async fn two_clients_share_the_doorway_and_disconnect() {
+        let binary = std::env::var_os("TOPDOWN_SERVER_BIN").expect("set TOPDOWN_SERVER_BIN");
+        let (_server, address) = launch(&binary, Path::new("")).await;
         let (mut first, first_worker) = Network::start(address).unwrap();
         let first_welcome = time::timeout(TIMEOUT, &mut first.welcome)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(first_welcome.map_json, LOCAL_MAP);
+        assert_eq!(first_welcome.map_id, "courtyard");
+        assert_eq!(first_welcome.chunk_size, 8);
         let (mut second, second_worker) = Network::start(address).unwrap();
         let second_welcome = time::timeout(TIMEOUT, &mut second.welcome)
             .await
             .unwrap()
             .unwrap();
         assert_ne!(first_welcome.player_id, second_welcome.player_id);
-        assert_eq!(second_welcome.map_json, LOCAL_MAP);
+        assert_eq!(second_welcome.map_id, first_welcome.map_id);
         let initial = wait_for_snapshot(&mut first, |snapshot| snapshot.players.len() == 2).await;
         let start = initial
             .players
@@ -224,7 +271,14 @@ mod tests {
         let drive = async move {
             loop {
                 commands.tick().await;
-                input.send_replace(Some((Input { x: 1, y: 0 }, Instant::now())));
+                input.send_replace(Some((
+                    Input {
+                        x: 1,
+                        y: 0,
+                        interact: 0,
+                    },
+                    Instant::now(),
+                )));
             }
         };
         let observed = tokio::select! {
@@ -244,5 +298,112 @@ mod tests {
         .await;
         drop(second);
         second_worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go top-down binary at TOPDOWN_SERVER_BIN"]
+    async fn opened_chest_survives_chunk_unload_and_restart() {
+        let binary = std::env::var_os("TOPDOWN_SERVER_BIN").expect("set TOPDOWN_SERVER_BIN");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "topdown-restoration-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        struct SaveDir(std::path::PathBuf);
+        impl Drop for SaveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = SaveDir(dir);
+        let (server, address) = launch(&binary, &dir.0).await;
+        let (mut first, first_worker) = Network::start(address).unwrap();
+        let started =
+            wait_for_snapshot(&mut first, |snapshot| chest_open(snapshot) == Some(false)).await;
+        let first_id = started.players[0].id;
+        let (mut second, second_worker) = Network::start(address).unwrap();
+        wait_for_snapshot(&mut second, |snapshot| snapshot.players.len() == 2).await;
+
+        drive_until(
+            &mut first,
+            Input {
+                x: 0,
+                y: 0,
+                interact: 1,
+            },
+            |snapshot| chest_open(snapshot) == Some(true),
+        )
+        .await;
+        wait_for_snapshot(&mut second, |snapshot| chest_open(snapshot) == Some(true)).await;
+        drive_until(
+            &mut first,
+            Input {
+                x: 1,
+                y: 0,
+                interact: 1,
+            },
+            |snapshot| {
+                snapshot
+                    .players
+                    .iter()
+                    .any(|p| p.id == first_id && p.x > -0.65)
+            },
+        )
+        .await;
+        drive_until(
+            &mut first,
+            Input {
+                x: 0,
+                y: -1,
+                interact: 1,
+            },
+            |snapshot| {
+                chest_open(snapshot).is_none()
+                    && snapshot
+                        .players
+                        .iter()
+                        .any(|p| p.id == first_id && p.y < 0.0)
+            },
+        )
+        .await;
+        wait_for_snapshot(&mut second, |snapshot| {
+            chest_open(snapshot) == Some(true) && snapshot.players.iter().all(|p| p.id != first_id)
+        })
+        .await;
+        drive_until(
+            &mut first,
+            Input {
+                x: 0,
+                y: 1,
+                interact: 1,
+            },
+            |snapshot| chest_open(snapshot) == Some(true),
+        )
+        .await;
+
+        time::timeout(TIMEOUT, async {
+            while !std::fs::read_to_string(dir.0.join("world.json"))
+                .is_ok_and(|data| data.contains("west-lockbox"))
+            {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("saved state must reach disk");
+        drop(first);
+        drop(second);
+        first_worker.join().unwrap();
+        second_worker.join().unwrap();
+        drop(server);
+
+        let (_server, address) = launch(&binary, &dir.0).await;
+        let (mut restored, worker) = Network::start(address).unwrap();
+        wait_for_snapshot(&mut restored, |snapshot| chest_open(snapshot) == Some(true)).await;
+        drop(restored);
+        worker.join().unwrap();
     }
 }

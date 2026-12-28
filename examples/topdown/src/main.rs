@@ -1,3 +1,4 @@
+mod chunks;
 mod level;
 mod network;
 
@@ -13,6 +14,7 @@ use game_engine::{
     Vec2, World, move_top_down,
 };
 
+use chunks::{ChunkCoord, ChunkView, INTERACTION_RADIUS, MapLayout};
 use level::{HALF_SIZE, LOCAL_MAP, Level, SPEED};
 use network::{Network, TICK, protocol::Input};
 
@@ -28,6 +30,8 @@ struct Graphics {
     terrain: AssetId,
     player: AssetId,
     peer: AssetId,
+    chest_closed: AssetId,
+    chest_open: AssetId,
 }
 
 impl Graphics {
@@ -47,6 +51,8 @@ impl Graphics {
         let terrain = load("terrain.png")?;
         let player = load("player.png")?;
         let peer = load("peer.png")?;
+        let chest_closed = load("chest-closed.png")?;
+        let chest_open = load("chest-open.png")?;
         let tileset = TileSet::new(
             [0, 16]
                 .map(|x| SpriteFrame {
@@ -63,12 +69,19 @@ impl Graphics {
             terrain,
             player,
             peer,
+            chest_closed,
+            chest_open,
         })
     }
 }
 
 struct TopDown {
-    level: Level,
+    local: Option<Level>,
+    local_center: Option<ChunkCoord>,
+    chunks: ChunkView,
+    opened: BTreeSet<String>,
+    chests: BTreeMap<String, Entity>,
+    interact: u64,
     world: World,
     avatars: BTreeMap<u64, Avatar>,
     own: Option<u64>,
@@ -137,6 +150,85 @@ impl TopDown {
         })
     }
 
+    fn update_local_chunks(&mut self, position: Vec2) {
+        let center = self.chunks.layout.chunk_at(position);
+        if let Some(level) = &self.local
+            && self.local_center != Some(center)
+        {
+            self.local_center = Some(center);
+            self.chunks.request(level.area(center, &self.opened));
+        }
+    }
+
+    fn open_local_chest(&mut self, position: Vec2) {
+        let layout = self.chunks.layout;
+        let nearest = self
+            .chunks
+            .chests()
+            .filter(|chest| !chest.opened && !self.opened.contains(&chest.id))
+            .map(|chest| {
+                (
+                    chest,
+                    layout
+                        .cell_center(chest.column, chest.row)
+                        .distance_squared(position),
+                )
+            })
+            .filter(|(_, distance)| *distance <= INTERACTION_RADIUS.powi(2))
+            .min_by(|(_, a), (_, b)| a.total_cmp(b));
+        if let Some((chest, _)) = nearest {
+            self.opened.insert(chest.id.clone());
+            self.local_center = None;
+        }
+    }
+
+    fn update_chunks(&mut self) {
+        if !self.chunks.advance() {
+            return;
+        }
+        let Some(graphics) = &self.graphics else {
+            return;
+        };
+        let present: BTreeSet<_> = self.chunks.chests().map(|chest| &chest.id).collect();
+        self.chests.retain(|id, entity| {
+            let keep = present.contains(id);
+            if !keep {
+                self.world.despawn(*entity);
+            }
+            keep
+        });
+        for chest in self.chunks.chests() {
+            let entity = *self.chests.entry(chest.id.clone()).or_insert_with(|| {
+                let entity = self.world.spawn();
+                let center = self.chunks.layout.cell_center(chest.column, chest.row);
+                self.world
+                    .insert(
+                        entity,
+                        Transform {
+                            position: center.extend(0.0),
+                            ..Transform::default()
+                        },
+                    )
+                    .expect("just spawned");
+                entity
+            });
+            self.world
+                .insert(
+                    entity,
+                    Sprite {
+                        texture: if chest.opened {
+                            graphics.chest_open
+                        } else {
+                            graphics.chest_closed
+                        },
+                        size: Vec2::splat(0.25),
+                        layer: -1,
+                    },
+                )
+                .expect("live chest entity");
+        }
+    }
+
     fn update_network(&mut self, now: Instant) {
         let Some(network) = &mut self.network else {
             return;
@@ -161,19 +253,10 @@ impl TopDown {
         if self.own.is_none()
             && let Ok(welcome) = network.welcome.try_recv()
         {
-            match Level::parse(&welcome.map_json) {
-                Ok(level) => {
-                    self.level = level;
-                    self.own = Some(welcome.player_id);
-                    self.status = format!("ONLINE PLAYER {}", welcome.player_id);
-                }
-                Err(error) => {
-                    eprintln!("Could not load server map: {error}");
-                    self.status = "INVALID SERVER MAP".into();
-                    self.network = None;
-                    return;
-                }
-            }
+            let layout = MapLayout::from_welcome(&welcome).expect("network validated the welcome");
+            self.chunks = ChunkView::new(layout);
+            self.own = Some(welcome.player_id);
+            self.status = format!("ONLINE PLAYER {}", welcome.player_id);
         }
         if self.own.is_none() {
             return;
@@ -201,6 +284,7 @@ impl TopDown {
                 .is_none_or(|(tick, _)| snapshot.tick > tick)
         {
             self.last_snapshot = Some((snapshot.tick, now));
+            self.chunks.request(snapshot.chunks);
             let mut present = BTreeSet::new();
             for state in snapshot.players {
                 let target = Vec2::new(state.x, state.y);
@@ -234,7 +318,10 @@ impl Game for TopDown {
             }
         }
         if self.own == Some(0) {
-            self.ensure_avatar(0, self.level.spawns[0]);
+            let spawn = self.local.as_ref().expect("local map").spawns[0];
+            self.ensure_avatar(0, spawn);
+            self.update_local_chunks(spawn);
+            self.update_chunks();
         }
     }
 
@@ -244,28 +331,47 @@ impl Game for TopDown {
                 - i32::from(ctx.input().action(negative).held)
         };
         let (x, y) = (axis("right", "left"), axis("up", "down"));
+        let interact = ctx.input().action("interact").pressed;
         if let Some(network) = &self.network {
-            network
-                .input
-                .send_replace(Some((Input { x, y }, Instant::now())));
+            if interact {
+                self.interact = self.interact.saturating_add(1);
+            }
+            network.input.send_replace(Some((
+                Input {
+                    x,
+                    y,
+                    interact: self.interact,
+                },
+                Instant::now(),
+            )));
         } else if self.own == Some(0)
             && let Some(position) = self.position(0)
         {
+            let Some(walls) = self.chunks.collision(position) else {
+                return;
+            };
             let next = move_top_down(
                 position,
                 Vec2::splat(HALF_SIZE),
                 Vec2::new(x as f32, y as f32),
                 SPEED,
                 ctx.delta_time(),
-                self.level.bounds,
-                &self.level.walls,
+                self.chunks.layout.bounds(),
+                &walls,
             );
             self.set_position(0, next);
+            if interact {
+                self.open_local_chest(next);
+            }
         }
     }
 
     fn update(&mut self, _ctx: &mut Context) {
         self.update_network(Instant::now());
+        if let Some(position) = self.position(0) {
+            self.update_local_chunks(position);
+        }
+        self.update_chunks();
     }
 
     fn render(&mut self, ctx: &mut Context) {
@@ -275,14 +381,14 @@ impl Game for TopDown {
             .unwrap_or(Vec2::ZERO);
         self.camera.update(
             target,
-            Some(self.level.bounds),
+            Some(self.chunks.layout.bounds()),
             ctx.input().window_size(),
             ctx.frame_time(),
         );
         let Some(graphics) = &mut self.graphics else {
             return;
         };
-        let caption = format!("{}  /  WASD OR ARROWS", self.status);
+        let caption = format!("{}  /  WASD OR ARROWS  /  E OPEN CHEST", self.status);
         let ui = UiFrame {
             items: vec![UiItem::Text(TextRun {
                 text: &caption,
@@ -292,7 +398,7 @@ impl Game for TopDown {
             })],
         };
         let map = TilemapDraw {
-            map: &self.level.tilemap,
+            map: &self.chunks.tilemap,
             tileset: &graphics.tileset,
             texture: graphics.terrain,
         };
@@ -324,6 +430,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let level = Level::parse(LOCAL_MAP)?;
     let (network, worker) = server.map(Network::start).transpose()?.unzip();
     let local = network.is_none();
+    let chunks = ChunkView::new(level.layout);
     let mut engine = Engine::new()
         .with_title(title.unwrap_or_else(|| "Top-down".into()))
         .with_size(1000, 640);
@@ -337,10 +444,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine = engine.with_action_binding(action, InputButton::Key(key));
         }
     }
+    let engine = engine.with_action_binding("interact", InputButton::Key(KeyCode::KeyE));
     let mut camera = Camera2d::default();
     camera.zoom(1.75);
     let result = engine.run(TopDown {
-        level,
+        local: local.then_some(level),
+        local_center: None,
+        chunks,
+        opened: BTreeSet::new(),
+        chests: BTreeMap::new(),
+        interact: 0,
         world: World::default(),
         avatars: BTreeMap::new(),
         own: local.then_some(0),

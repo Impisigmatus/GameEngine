@@ -59,3 +59,72 @@ func TestSimulationExpiresInputAndKeepsLatestSnapshot(t *testing.T) {
 		t.Fatalf("expected latest complete snapshot, got %v", snapshot)
 	}
 }
+
+func TestChunkUnionBudgetAndChestStateAcrossUnload(t *testing.T) {
+	scene, err := parseLevel(mapJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := simulation{level: scene, actors: make(map[uint64]*actor)}
+	first, second := s.join(), s.join()
+	first.p = scene.cellCenter(3, 6)
+	second.p = scene.cellCenter(20, 9)
+	s.refreshChunks(s.orderedActors())
+	if len(s.active) != chunkLoadsPerTick || s.active[chunkCoord{0, 0}] == nil || s.active[chunkCoord{2, 1}] == nil {
+		t.Fatalf("budget or current chunk priority broken: %v", s.active)
+	}
+	s.refreshChunks(s.orderedActors())
+	if len(s.active) != 6 {
+		t.Fatalf("expected union of distant areas, got %d chunks", len(s.active))
+	}
+	s.openNearby(first)
+	if !s.opened["west-lockbox"] || s.opened["east-lockbox"] {
+		t.Fatalf("unexpected opened chests: %v", s.opened)
+	}
+	first.p = scene.cellCenter(19, 9)
+	s.refreshChunks(s.orderedActors())
+	if s.active[chunkCoord{0, 0}] != nil {
+		t.Fatal("abandoned chunk not released")
+	}
+	first.p = scene.cellCenter(3, 6)
+	s.refreshChunks(s.orderedActors())
+	chests := s.snapshotFor(first, s.orderedActors()).GetChunks()[0].GetChests()
+	if len(chests) != 1 || !chests[0].GetOpened() {
+		t.Fatalf("opened chest did not survive eviction: %v", chests)
+	}
+}
+
+func TestWorldChangesPersistAndRejectWrongMapVersion(t *testing.T) {
+	scene, err := parseLevel(mapJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	saves, opened, err := openWorldSaves(dir, scene)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened["west-lockbox"] = true
+	saves.enqueue(opened)
+	saves.close()
+	saves, restored, err := openWorldSaves(dir, scene)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saves.close()
+	if !restored["west-lockbox"] {
+		t.Fatal("opened chest missing after restart")
+	}
+	scene.version++
+	if saves, _, err := openWorldSaves(dir, scene); err == nil {
+		saves.close()
+		t.Fatal("save from a different map version was accepted")
+	}
+}
+
+func TestMapRejectsTwoChestsOnOneCell(t *testing.T) {
+	document := []byte(`{"version":1,"id":"test","rows":["###","#S#","###"],"chests":[{"id":"a","column":1,"row":1},{"id":"b","column":1,"row":1}]}`)
+	if _, err := parseLevel(document); err == nil {
+		t.Fatal("duplicate chest cell accepted")
+	}
+}

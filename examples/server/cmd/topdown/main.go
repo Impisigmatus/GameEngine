@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"os/signal"
-	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -20,7 +19,7 @@ import (
 )
 
 const (
-	version      = 1
+	version      = 2
 	maxMessage   = 64 * 1024
 	tickInterval = 50 * time.Millisecond
 	inputTimeout = 250 * time.Millisecond
@@ -33,6 +32,8 @@ type actor struct {
 	p         vec
 	x, y      int32
 	lastInput time.Time
+	interact  uint64
+	pressed   bool
 	snapshots chan *protocol.Packet
 }
 
@@ -42,6 +43,9 @@ type simulation struct {
 	nextID uint64
 	tick   uint64
 	actors map[uint64]*actor
+	active map[chunkCoord]*mapChunk
+	opened map[string]bool
+	saves  *worldSaves
 }
 
 func (s *simulation) join() *actor {
@@ -61,17 +65,22 @@ func (s *simulation) step(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tick++
-	snapshot := &protocol.Snapshot{Tick: s.tick}
-	for _, player := range s.actors {
+	players := s.orderedActors()
+	s.refreshChunks(players)
+	for _, player := range players {
 		if now.Sub(player.lastInput) >= inputTimeout {
 			player.x, player.y = 0, 0
 		}
-		player.p = s.level.move(player.p, player.x, player.y, float32(tickInterval.Seconds()))
-		snapshot.Players = append(snapshot.Players, &protocol.Player{Id: player.id, X: player.p.x, Y: player.p.y})
+		s.movePlayer(player)
+		if player.pressed {
+			player.pressed = false
+			if now.Sub(player.lastInput) < inputTimeout {
+				s.openNearby(player)
+			}
+		}
 	}
-	sort.Slice(snapshot.Players, func(i, j int) bool { return snapshot.Players[i].Id < snapshot.Players[j].Id })
-	packet := &protocol.Packet{Body: &protocol.Packet_Snapshot{Snapshot: snapshot}}
-	for _, player := range s.actors {
+	for _, player := range players {
+		packet := &protocol.Packet{Body: &protocol.Packet_Snapshot{Snapshot: s.snapshotFor(player, players)}}
 		// Keep only the most recent snapshot when a connection writes slowly.
 		select {
 		case <-player.snapshots:
@@ -128,7 +137,8 @@ func (s *simulation) handle(ctx context.Context, conn net.Conn) {
 		s.mu.Unlock()
 	}()
 	if err := writePacket(conn, &protocol.Packet{Body: &protocol.Packet_Welcome{Welcome: &protocol.Welcome{
-		Version: version, PlayerId: p.id, MapJson: s.level.encoded,
+		Version: version, PlayerId: p.id, MapId: s.level.id, MapVersion: uint32(s.level.version),
+		Width: uint32(s.level.width), Height: uint32(s.level.height), ChunkSize: chunkSize,
 	}}}); err != nil {
 		return
 	}
@@ -150,6 +160,9 @@ func (s *simulation) handle(ctx context.Context, conn net.Conn) {
 			}
 			s.mu.Lock()
 			p.x, p.y, p.lastInput = input.X, input.Y, time.Now()
+			if input.Interact > p.interact {
+				p.interact, p.pressed = input.Interact, true
+			}
 			s.mu.Unlock()
 		}
 	}()
@@ -171,14 +184,14 @@ func (s *simulation) handle(ctx context.Context, conn net.Conn) {
 	}
 }
 
-func serve(ctx context.Context, listener net.Listener, scene level) error {
+func serve(ctx context.Context, listener net.Listener, scene level, opened map[string]bool, saves *worldSaves) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
-	s := simulation{level: scene, actors: make(map[uint64]*actor)}
+	s := simulation{level: scene, actors: make(map[uint64]*actor), opened: opened, saves: saves}
 	workers.Go(func() {
 		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()
@@ -214,8 +227,13 @@ func serve(ctx context.Context, listener net.Listener, scene level) error {
 
 func main() {
 	address := flag.String("listen", "127.0.0.1:7778", "listen address")
+	saveDir := flag.String("save-dir", "topdown-saves", "directory for world changes (empty disables saving)")
 	flag.Parse()
 	scene, err := parseLevel(mapJSON)
+	if err != nil {
+		log.Fatal(err)
+	}
+	saves, opened, err := openWorldSaves(*saveDir, scene)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -227,7 +245,11 @@ func main() {
 	}
 	defer listener.Close()
 	fmt.Printf("Listening on %s\n", listener.Addr())
-	if err := serve(ctx, listener, scene); err != nil {
+	err = serve(ctx, listener, scene, opened, saves)
+	if saves != nil {
+		saves.close()
+	}
+	if err != nil {
 		log.Fatal(err)
 	}
 }

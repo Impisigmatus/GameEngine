@@ -1,0 +1,158 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+)
+
+const saveVersion = 1
+
+type worldChanges struct {
+	Version    int      `json:"version"`
+	MapID      string   `json:"map_id"`
+	MapVersion int      `json:"map_version"`
+	Opened     []string `json:"opened"`
+}
+
+type worldSaves struct {
+	path    string
+	scene   level
+	updates chan []string
+	done    chan struct{}
+}
+
+func openWorldSaves(dir string, scene level) (*worldSaves, map[string]bool, error) {
+	opened := make(map[string]bool)
+	if dir == "" {
+		return nil, opened, nil
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, nil, err
+	}
+	path := filepath.Join(dir, "world.json")
+	if err := loadChanges(path, scene, opened); err != nil {
+		return nil, nil, err
+	}
+	writer := &worldSaves{path: path, scene: scene, updates: make(chan []string, 1), done: make(chan struct{})}
+	go writer.run()
+	return writer, opened, nil
+}
+
+func loadChanges(path string, scene level, opened map[string]bool) error {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	const maxSaveBytes = 256 * 1024
+	data, err := io.ReadAll(io.LimitReader(file, maxSaveBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxSaveBytes {
+		return errors.New("top-down save exceeds size limit")
+	}
+	var saved worldChanges
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&saved); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return errors.New("unexpected trailing data in top-down save")
+	}
+	if saved.Version != saveVersion || saved.MapID != scene.id || saved.MapVersion != scene.version {
+		return errors.New("top-down save does not match the map version")
+	}
+	known := make(map[string]bool)
+	for _, chunk := range scene.chunks {
+		for _, chest := range chunk.chests {
+			known[chest.ID] = true
+		}
+	}
+	for _, id := range saved.Opened {
+		if !known[id] || opened[id] {
+			return errors.New("unknown or duplicate chest in top-down save")
+		}
+		opened[id] = true
+	}
+	return nil
+}
+
+// The simulation is the only sender. Each update supersedes the older state.
+func (s *worldSaves) enqueue(opened map[string]bool) {
+	ids := make([]string, 0, len(opened))
+	for id := range opened {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	select {
+	case <-s.updates:
+	default:
+	}
+	s.updates <- ids
+}
+
+func (s *worldSaves) close() {
+	close(s.updates)
+	<-s.done
+}
+
+func (s *worldSaves) run() {
+	defer close(s.done)
+	retry := time.NewTicker(2 * time.Second)
+	defer retry.Stop()
+	var pending []string
+	flush := func() {
+		if pending != nil {
+			data := worldChanges{Version: saveVersion, MapID: s.scene.id, MapVersion: s.scene.version, Opened: pending}
+			if err := writeChanges(s.path, data); err != nil {
+				log.Printf("Could not save top-down world: %v", err)
+			} else {
+				pending = nil
+			}
+		}
+	}
+	for {
+		select {
+		case ids, ok := <-s.updates:
+			if !ok {
+				flush()
+				return
+			}
+			pending = ids
+			flush()
+		case <-retry.C:
+			flush()
+		}
+	}
+}
+
+func writeChanges(path string, data worldChanges) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".world-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	defer temp.Close()
+	if err := json.NewEncoder(temp).Encode(data); err != nil {
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), path)
+}

@@ -1,5 +1,10 @@
 {
   "version": 1,
+  "id": "courtyard",
+  "chests": [
+    {"id": "west-lockbox", "column": 4, "row": 6},
+    {"id": "east-lockbox", "column": 20, "row": 9}
+  ],
   "rows": [
     "########################",
     "#.......#.......#......#",
