@@ -27,6 +27,7 @@ pub use world::ecs::{Entity, EntityError, Schedule, Velocity, World, movement_sy
 
 pub use math::{Mat4, OrthographicCamera, Quat, Transform, Vec2, Vec3};
 pub use physics::physics_2d::{Aabb2, Collider2d, Physics2d, RayHit2d, RigidBody2d};
+pub use physics::top_down::move_top_down;
 pub use render::render_2d::sprite::{NormalMap2d, Sprite};
 pub use render::render_2d::text::TextRun;
 pub use render::renderer::{DebugLine2d, FrameStatus, Mesh, RenderError, Renderer, Vertex};

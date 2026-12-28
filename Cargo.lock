@@ -2585,6 +2585,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "topdown"
+version = "0.1.0"
+dependencies = [
+ "game-engine",
+ "pollster",
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "tracing"
 version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"

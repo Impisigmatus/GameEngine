@@ -1,0 +1,7 @@
+[
+  {"name":"axis speed","start":[-2.125,0.375],"input":[1,0],"milliseconds":100,"end":[-1.96,0.375]},
+  {"name":"diagonal speed","start":[-2.125,0.375],"input":[1,1],"milliseconds":100,"end":[-2.0083274,0.4916726]},
+  {"name":"fast sweep","start":[-2.125,0.125],"input":[1,0],"milliseconds":2000,"end":[-1.085,0.125]},
+  {"name":"slide at wall","start":[-1.15,0.125],"input":[1,-1],"milliseconds":100,"end":[-1.085,0.0083274]},
+  {"name":"doorway","start":[-2.125,0.375],"input":[1,0],"milliseconds":1000,"end":[-0.475,0.375]}
+]
