@@ -9,8 +9,8 @@ use std::{
 };
 
 use game_engine::{
-    Aabb2, AnimationClip, AnimationPlayback, Animator, AssetId, Entity, Sprite, SpriteFrame,
-    Transform, Vec2, World,
+    Aabb2, AnimationClip, AnimationPlayback, Animator, AssetId, Entity, SnapshotBuffer, Sprite,
+    SpriteFrame, Transform, Vec2, World,
 };
 
 use self::prediction::Prediction;
@@ -24,26 +24,18 @@ const SERVER_TICK: Duration = Duration::from_millis(50);
 
 struct Player {
     entity: Entity,
-    from: Vec2,
-    target: Vec2,
+    first_tick: u64,
     motion: PlayerMotion,
     authoritative_motion: PlayerMotion,
     character: u32,
     respawn_epoch: u64,
 }
 
-struct MovingPlatform {
-    from: Aabb2,
-    target: Aabb2,
-}
-
-impl MovingPlatform {
-    fn bounds(&self, blend: f32) -> Option<Aabb2> {
-        Aabb2::new(
-            self.from.min().lerp(self.target.min(), blend),
-            self.from.max().lerp(self.target.max(), blend),
-        )
-    }
+#[derive(Default)]
+struct PlaybackFrame {
+    tick: u64,
+    players: HashMap<u64, (Vec2, u64, f32)>,
+    platforms: HashMap<u32, Aabb2>,
 }
 
 #[derive(Default)]
@@ -58,10 +50,9 @@ pub(crate) struct Multiplayer {
     prediction: Prediction,
     pub(crate) geometry: Option<SceneGeometry>,
     players: HashMap<u64, Player>,
-    platforms: HashMap<u32, MovingPlatform>,
+    playback: Option<SnapshotBuffer<PlaybackFrame>>,
     pub(crate) zone_status: Option<bool>,
-    last_snapshot: Option<(u64, Instant)>,
-    blend_time: Duration,
+    last_tick: Option<u64>,
 }
 
 impl Multiplayer {
@@ -113,14 +104,13 @@ impl Multiplayer {
     pub(crate) fn apply(
         &mut self,
         snapshot: WorldSnapshot,
-        now: Instant,
+        received_at: Instant,
         world: &mut World,
         texture: AssetId,
     ) {
         if snapshot.transition < self.transition
-            || self
-                .last_snapshot
-                .is_some_and(|(tick, _)| snapshot.tick <= tick)
+            || (snapshot.transition == self.transition
+                && self.last_tick.is_some_and(|tick| snapshot.tick <= tick))
         {
             return;
         }
@@ -180,21 +170,12 @@ impl Multiplayer {
             self.prediction
                 .reconcile(state, self.geometry.as_ref().expect("validated scene"));
         }
-        let previous_blend = self.blend_at(now);
-        self.platforms
-            .retain(|id, _| platform_bounds.contains_key(id));
-        for (id, target) in platform_bounds {
-            let platform = self.platforms.entry(id).or_insert(MovingPlatform {
-                from: target,
-                target,
-            });
-            platform.from = platform.bounds(previous_blend).unwrap_or(target);
-            platform.target = target;
-        }
-        self.blend_time = self.last_snapshot.map_or(SERVER_TICK, |(tick, _)| {
-            SERVER_TICK * (snapshot.tick.saturating_sub(tick).clamp(1, 2) as u32)
-        });
-        self.last_snapshot = Some((snapshot.tick, now));
+        let mut playback = PlaybackFrame {
+            tick: snapshot.tick,
+            platforms: platform_bounds,
+            ..Default::default()
+        };
+        self.last_tick = Some(snapshot.tick);
         self.players.retain(|id, player| {
             let present = snapshot.players.iter().any(|state| state.id == *id);
             if !present {
@@ -245,8 +226,7 @@ impl Multiplayer {
                     .expect("new entity is alive");
                 Player {
                     entity,
-                    from: target,
-                    target,
+                    first_tick: snapshot.tick,
                     motion,
                     authoritative_motion: motion,
                     character: state.character,
@@ -260,31 +240,38 @@ impl Multiplayer {
                     .emit(target - Vec2::Y * (size.y * 0.5), burst);
             }
             player.authoritative_motion = motion;
-            player.from = world
-                .get::<Transform>(player.entity)
-                .expect("player has a transform")
-                .position
-                .truncate();
-            let sprite = world
-                .get_mut::<Sprite>(player.entity)
-                .expect("player has a sprite");
-            player.from.y += (size.y - sprite.size.y) * 0.5;
-            sprite.size = size;
-            player.target = target;
-            if respawned {
-                player.from = target;
-                world
+            let uses_prediction =
+                self.own_id == Some(state.id) && self.prediction.position().is_some();
+            if respawned || !uses_prediction {
+                let sprite = world
+                    .get_mut::<Sprite>(player.entity)
+                    .expect("player has a sprite");
+                let height_change = (size.y - sprite.size.y) * 0.5;
+                sprite.size = size;
+                let transform = world
                     .get_mut::<Transform>(player.entity)
-                    .expect("player has a transform")
-                    .position = target.extend(0.0);
-                if self.own_id == Some(state.id) {
-                    self.pending_jump = false;
+                    .expect("player has a transform");
+                if respawned {
+                    transform.position = target.extend(0.0);
+                } else {
+                    // Align the newly sized sprite with the feet rendered in
+                    // this frame, even when playback has no bracket yet.
+                    transform.position.y += height_change;
                 }
             }
-            if self.own_id != Some(state.id) || self.prediction.position().is_none() {
+            playback
+                .players
+                .insert(state.id, (target, state.respawn_epoch, size.y * 0.5));
+            if respawned && self.own_id == Some(state.id) {
+                self.pending_jump = false;
+            }
+            if !uses_prediction {
                 set_motion(player, world, motion, state.character);
             }
         }
+        self.playback
+            .get_or_insert_with(|| SnapshotBuffer::new(SERVER_TICK, SERVER_TICK * 2, 8))
+            .push(snapshot.transition, snapshot.tick, received_at, playback);
     }
 
     pub(crate) fn advance_animations(&self, elapsed: Duration, world: &mut World) {
@@ -300,21 +287,25 @@ impl Multiplayer {
         self.prediction.last_correction
     }
 
-    fn blend_at(&self, now: Instant) -> f32 {
-        self.last_snapshot.map_or(1.0, |(_, started)| {
-            blend_fraction(now.saturating_duration_since(started), self.blend_time)
-        })
-    }
-
     pub(crate) fn platform_bounds(&self, now: Instant) -> impl Iterator<Item = Aabb2> + '_ {
-        let blend = self.blend_at(now);
-        self.platforms
-            .values()
-            .filter_map(move |platform| platform.bounds(blend))
+        self.playback
+            .as_ref()
+            .and_then(|buffer| buffer.sample(now))
+            .into_iter()
+            .flat_map(|sample| {
+                sample.next.platforms.iter().map(move |(id, next)| {
+                    let previous = sample.previous.platforms.get(id).unwrap_or(next);
+                    Aabb2::new(
+                        previous.min().lerp(next.min(), sample.blend),
+                        previous.max().lerp(next.max(), sample.blend),
+                    )
+                    .unwrap_or(*next)
+                })
+            })
     }
 
     pub(crate) fn interpolate(&mut self, now: Instant, elapsed: Duration, world: &mut World) {
-        let blend = self.blend_at(now);
+        let sample = self.playback.as_ref().and_then(|buffer| buffer.sample(now));
         self.prediction.smooth(elapsed.as_secs_f32());
         self.particles.update(elapsed);
         for (&id, player) in &mut self.players {
@@ -337,7 +328,41 @@ impl Multiplayer {
                 set_motion(player, world, motion, player.character);
                 position
             } else {
-                player.from.lerp(player.target, blend)
+                sample
+                    .as_ref()
+                    .and_then(|sample| {
+                        let &(next, epoch, next_half) = sample.next.players.get(&id)?;
+                        if sample.next.tick < player.first_tick || epoch != player.respawn_epoch {
+                            return None;
+                        }
+                        let (previous, previous_half) = match sample.previous.players.get(&id) {
+                            Some(&(position, previous_epoch, half))
+                                if sample.previous.tick >= player.first_tick
+                                    && previous_epoch == epoch =>
+                            {
+                                (position, half)
+                            }
+                            _ => (next, next_half),
+                        };
+                        let half = world
+                            .get::<Sprite>(player.entity)
+                            .expect("player has a sprite")
+                            .size
+                            .y
+                            * 0.5;
+                        Some(
+                            (previous - Vec2::Y * previous_half)
+                                .lerp(next - Vec2::Y * next_half, sample.blend)
+                                + Vec2::Y * half,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        world
+                            .get::<Transform>(player.entity)
+                            .expect("player has a transform")
+                            .position
+                            .truncate()
+                    })
             };
             world
                 .get_mut::<Transform>(player.entity)
@@ -439,10 +464,6 @@ fn clip(motion: PlayerMotion, character: u32) -> AnimationClip {
     .clone()
 }
 
-fn blend_fraction(elapsed: Duration, interval: Duration) -> f32 {
-    (elapsed.as_secs_f32() / interval.as_secs_f32()).clamp(0.0, 1.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,13 +541,29 @@ mod tests {
         assert!(world.get::<Animator>(player).is_none());
         multiplayer.apply(snapshot(9, 1, PlayerMotion::Idle), now, &mut world, texture);
         assert!(multiplayer.particles.is_empty());
+        let player = multiplayer.players[&1].entity;
+        let feet = |world: &World| {
+            world.get::<Transform>(player).unwrap().position.y
+                - world.get::<Sprite>(player).unwrap().size.y * 0.5
+        };
+        let original_feet = feet(&world);
+        let mut crouch = snapshot(10, 1, PlayerMotion::Idle);
+        crouch.players[0].crouched = true;
+        crouch.players[0].y = -0.065;
+        multiplayer.apply(crouch, now + SERVER_TICK, &mut world, texture);
+        assert!((feet(&world) - original_feet).abs() < 1e-6);
+        multiplayer.interpolate(now + SERVER_TICK, Duration::ZERO, &mut world);
+        assert!((feet(&world) - original_feet).abs() < 1e-6);
+
+        let mut respawn = snapshot(11, 1, PlayerMotion::Idle);
+        respawn.players[0].y = 0.5;
+        respawn.players[0].respawn_epoch = 1;
+        multiplayer.apply(respawn, now + SERVER_TICK * 2, &mut world, texture);
+        assert_eq!(world.get::<Transform>(player).unwrap().position.y, 0.5);
+        multiplayer.interpolate(now + SERVER_TICK * 2, Duration::ZERO, &mut world);
+        assert_eq!(world.get::<Transform>(player).unwrap().position.y, 0.5);
+
         multiplayer.clear(&mut world);
         assert_eq!(multiplayer.player_count(), 0);
-    }
-
-    #[test]
-    fn halfway_between_snapshots_and_no_extrapolation() {
-        assert_eq!(blend_fraction(Duration::from_millis(25), SERVER_TICK), 0.5);
-        assert_eq!(blend_fraction(Duration::from_millis(75), SERVER_TICK), 1.0);
     }
 }

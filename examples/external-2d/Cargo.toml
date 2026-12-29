@@ -1,0 +1,18 @@
+[package]
+name = "external-2d"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+game-engine = { path = "../.." }
+pollster = "0.4"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros"] }
+
+[build-dependencies]
+prost-build = "0.14"
+protoc-bin-vendored = "3"

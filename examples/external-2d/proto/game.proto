@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package external2d.v1;
+
+message Hello {
+  uint32 version = 1;
+}
+
+message Welcome {
+  uint32 version = 1;
+}
+
+message Ping {
+  uint32 nonce = 1;
+}
+
+message Pong {
+  uint32 nonce = 1;
+}
+
+message Marker {
+  float x = 1;
+  float y = 2;
+}
+
+message Packet {
+  oneof body {
+    Hello hello = 1;
+    Welcome welcome = 2;
+    Ping ping = 3;
+    Pong pong = 4;
+    Marker marker = 5;
+  }
+}

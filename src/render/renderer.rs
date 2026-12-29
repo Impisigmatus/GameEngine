@@ -1,3 +1,4 @@
+use super::gpu_timer::{GpuFrameProfile, GpuTimer};
 use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
@@ -96,14 +97,14 @@ enum SurfaceRecovery {
     Recreate,
 }
 
-enum FrameAction {
-    Present(wgpu::SurfaceTexture, Option<SurfaceRecovery>),
+enum FrameAction<T> {
+    Present(T, Option<SurfaceRecovery>),
     Retry(SurfaceRecovery),
     Skip,
     Invalid,
 }
 
-impl From<CurrentSurfaceTexture> for FrameAction {
+impl From<CurrentSurfaceTexture> for FrameAction<wgpu::SurfaceTexture> {
     fn from(texture: CurrentSurfaceTexture) -> Self {
         match texture {
             CurrentSurfaceTexture::Success(frame) => Self::Present(frame, None),
@@ -118,8 +119,41 @@ impl From<CurrentSurfaceTexture> for FrameAction {
     }
 }
 
+/// Drive one acquisition cycle, spending at most one recovery per redraw.
+fn acquire_frame<T>(
+    pending: &mut Option<SurfaceRecovery>,
+    mut acquire: impl FnMut(Option<SurfaceRecovery>) -> Result<FrameAction<T>, RenderError>,
+) -> Result<Option<T>, RenderError> {
+    let mut recovered = false;
+    loop {
+        let recovery = pending.take();
+        recovered |= recovery.is_some();
+        match acquire(recovery)? {
+            FrameAction::Present(frame, recovery) => {
+                *pending = recovery;
+                return Ok(Some(frame));
+            }
+            FrameAction::Retry(recovery) => {
+                *pending = Some(recovery);
+                if recovered {
+                    return Ok(None);
+                }
+            }
+            FrameAction::Skip => return Ok(None),
+            FrameAction::Invalid => return Err(RenderError::InvalidSurfaceFrame),
+        }
+    }
+}
+
+/// Optional renderer features. Unsupported profiling leaves rendering enabled.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RendererOptions {
+    pub gpu_profiling: bool,
+}
+
 /// Draws colored, indexed triangles into one desktop window.
 pub struct Renderer {
+    timer: Mutex<Option<GpuTimer>>,
     window: Arc<Window>,
     sprites: SpriteRenderer,
     instance: wgpu::Instance,
@@ -141,6 +175,13 @@ pub struct Renderer {
 impl Renderer {
     /// Select a GPU and prepare rendering for the given window.
     pub async fn new(window: Arc<Window>) -> Result<Self, RenderError> {
+        Self::with_options(window, RendererOptions::default()).await
+    }
+
+    pub async fn with_options(
+        window: Arc<Window>,
+        options: RendererOptions,
+    ) -> Result<Self, RenderError> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
                 Box::new(Arc::clone(&window)),
@@ -152,9 +193,16 @@ impl Renderer {
                 ..Default::default()
             })
             .await?;
+        let timestamp_queries =
+            options.gpu_profiling && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("GameEngine device"),
+                required_features: if timestamp_queries {
+                    wgpu::Features::TIMESTAMP_QUERY
+                } else {
+                    wgpu::Features::empty()
+                },
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_resolution(adapter.limits()),
                 ..Default::default()
@@ -212,6 +260,7 @@ impl Renderer {
             immediate_size: 0,
         });
         let renderer = Self {
+            timer: Mutex::new(timestamp_queries.then(|| GpuTimer::new(&device))),
             window,
             sprites: SpriteRenderer::new(&device, &queue),
             instance,
@@ -231,6 +280,23 @@ impl Renderer {
         };
         renderer.check_gpu()?;
         Ok(renderer)
+    }
+
+    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.adapter.get_info()
+    }
+
+    pub fn gpu_profiling_enabled(&self) -> bool {
+        self.timer.lock().expect("GPU timer lock").is_some()
+    }
+
+    /// Take completed samples without waiting for the GPU.
+    pub fn take_gpu_profiles(&mut self) -> Vec<GpuFrameProfile> {
+        let Some(timer) = self.timer.get_mut().expect("GPU timer lock") else {
+            return Vec::new();
+        };
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        timer.samples(self.queue.get_timestamp_period())
     }
 
     /// Upload vertices and indices for an indexed triangle list.
@@ -628,39 +694,32 @@ impl Renderer {
             return Ok(FrameStatus::Skipped);
         }
 
-        // At most one recovery per frame, even when it was queued earlier.
-        let mut recovered = false;
-        loop {
-            if let Some(recovery) = self.pending_recovery.take() {
+        let mut pending = self.pending_recovery.take();
+        let acquired = acquire_frame(&mut pending, |recovery| {
+            if let Some(recovery) = recovery {
                 if recovery == SurfaceRecovery::Recreate {
                     self.surface = self.instance.create_surface(Arc::clone(&self.window))?;
                 }
                 self.configuration = None;
-                recovered = true;
             }
             self.configure(size)?;
-            match FrameAction::from(self.surface.get_current_texture()) {
-                FrameAction::Present(frame, recovery) => {
-                    self.pending_recovery = recovery;
-                    draw(self, frame, size)?;
-                    return Ok(FrameStatus::Presented);
-                }
-                FrameAction::Retry(recovery) => {
-                    self.pending_recovery = Some(recovery);
-                    if recovered {
-                        self.check_gpu()?;
-                        return Ok(FrameStatus::Skipped);
-                    }
-                }
-                FrameAction::Skip => {
-                    self.check_gpu()?;
-                    return Ok(FrameStatus::Skipped);
-                }
-                FrameAction::Invalid => {
-                    self.check_gpu()?;
-                    return Err(RenderError::InvalidSurfaceFrame);
-                }
+            Ok(FrameAction::from(self.surface.get_current_texture()))
+        });
+        self.pending_recovery = pending;
+        match acquired {
+            Ok(Some(frame)) => {
+                draw(self, frame, size)?;
+                Ok(FrameStatus::Presented)
             }
+            Ok(None) => {
+                self.check_gpu()?;
+                Ok(FrameStatus::Skipped)
+            }
+            Err(RenderError::InvalidSurfaceFrame) => {
+                self.check_gpu()?;
+                Err(RenderError::InvalidSurfaceFrame)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -752,12 +811,23 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("game frame"),
             });
+        let mut timer = self.timer.lock().expect("GPU timer lock");
+        let probe = timer.as_ref().and_then(GpuTimer::available_slot);
+        let writes = |first| {
+            timer
+                .as_ref()
+                .filter(|_| probe.is_some())
+                .map(|timer| timer.writes(first))
+        };
         if let Some(vertices) = shadows {
-            self.sprites.lighting.draw_mask(&mut encoder, vertices);
+            self.sprites
+                .lighting
+                .draw_mask(&mut encoder, vertices, writes(2));
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("game render pass"),
+                timestamp_writes: writes(0),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -771,7 +841,13 @@ impl Renderer {
             });
             draw(&mut pass);
         }
+        if let (Some(probe), Some(timer)) = (probe, timer.as_ref()) {
+            timer.resolve(&mut encoder, probe, shadows.is_some());
+        }
         self.queue.submit([encoder.finish()]);
+        if let (Some(probe), Some(timer)) = (probe, timer.as_mut()) {
+            timer.map(probe, shadows.is_some());
+        }
         self.check_gpu()?;
         self.window.pre_present_notify();
         self.queue.present(frame);
@@ -855,6 +931,61 @@ mod tests {
             FrameAction::from(Validation),
             FrameAction::Invalid
         ));
+    }
+
+    #[test]
+    fn lost_surface_recovers_then_presents() {
+        let mut pending = None;
+        let mut steps = [
+            (None, FrameAction::Retry(SurfaceRecovery::Recreate)),
+            (
+                Some(SurfaceRecovery::Recreate),
+                FrameAction::Present(7, None),
+            ),
+        ]
+        .into_iter();
+        let frame = acquire_frame(&mut pending, |requested| {
+            let (expected, result) = steps.next().unwrap();
+            assert_eq!(requested, expected);
+            Ok(result)
+        })
+        .unwrap();
+        assert_eq!(frame, Some(7));
+        assert_eq!(pending, None);
+        assert!(steps.next().is_none());
+    }
+
+    #[test]
+    fn repeated_loss_retries_next_redraw_and_suboptimal_queues_reconfigure() {
+        let mut pending = None;
+        let mut steps = [None, Some(SurfaceRecovery::Recreate)].into_iter();
+        assert_eq!(
+            acquire_frame(&mut pending, |requested| {
+                assert_eq!(requested, steps.next().unwrap());
+                Ok(FrameAction::<()>::Retry(SurfaceRecovery::Recreate))
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(pending, Some(SurfaceRecovery::Recreate));
+        assert_eq!(
+            acquire_frame(&mut pending, |requested| {
+                assert_eq!(requested, Some(SurfaceRecovery::Recreate));
+                Ok(FrameAction::Present((), Some(SurfaceRecovery::Reconfigure)))
+            })
+            .unwrap(),
+            Some(())
+        );
+        assert_eq!(pending, Some(SurfaceRecovery::Reconfigure));
+        assert_eq!(
+            acquire_frame(&mut pending, |requested| {
+                assert_eq!(requested, Some(SurfaceRecovery::Reconfigure));
+                Ok(FrameAction::<()>::Skip)
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(pending, None);
     }
 
     #[test]

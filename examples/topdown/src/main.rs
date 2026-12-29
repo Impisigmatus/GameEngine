@@ -305,7 +305,7 @@ impl TopDown {
         let Some(network) = &mut self.network else {
             return;
         };
-        match network.result.try_recv() {
+        match network.worker.try_result() {
             Ok(result) => {
                 self.status = result.err().map_or_else(
                     || "DISCONNECTED".into(),

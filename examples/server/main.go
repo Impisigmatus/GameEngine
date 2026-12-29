@@ -17,7 +17,36 @@ func main() {
 	certificate := flag.String("tls-cert", "", "TLS certificate chain in PEM format")
 	key := flag.String("tls-key", "", "TLS private key in PEM format")
 	saveDir := flag.String("save-dir", "saves", "directory for saved progress")
+	hz := flag.Uint64("simulation-hz", 20, "simulation frequency (60 is an experimental client profile)")
+	tracePath := flag.String("trace", "", "record simulation checkpoints to a new NDJSON file")
+	replayPath := flag.String("replay", "", "reproduce a recorded simulation trace and exit")
 	flag.Parse()
+	if *replayPath != "" {
+		input, err := os.Open(*replayPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		count, err := replay(input)
+		_ = input.Close()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("Replayed %d player steps\n", count)
+		return
+	}
+	if *hz != 20 && *hz != 60 {
+		log.Fatal("-simulation-hz must be 20 or 60")
+	}
+	var trace *traceWriter
+	var output *os.File
+	if *tracePath != "" {
+		var err error
+		output, err = os.OpenFile(*tracePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			log.Fatal(err)
+		}
+		trace = &traceWriter{hz: *hz}
+	}
 	if (*certificate == "") != (*key == "") {
 		log.Fatal("-tls-cert and -tls-key must be provided together")
 	}
@@ -44,8 +73,18 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Printf("Listening on %s\n", listener.Addr())
-	err = serve(ctx, listener, saves)
+	err = serveTimed(ctx, listener, saves, *hz, trace)
 	saves.close()
+	if trace != nil {
+		traceErr := trace.write(output)
+		closeErr := output.Close()
+		if traceErr != nil {
+			log.Fatal(traceErr)
+		}
+		if closeErr != nil {
+			log.Fatal(closeErr)
+		}
+	}
 	if err != nil {
 		log.Fatal(err)
 	}

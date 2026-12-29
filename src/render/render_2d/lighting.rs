@@ -296,9 +296,15 @@ impl LightingGpu {
         }
     }
 
-    pub(crate) fn draw_mask(&self, encoder: &mut wgpu::CommandEncoder, vertices: u32) {
+    pub(crate) fn draw_mask(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        vertices: u32,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("2D shadow mask pass"),
+            timestamp_writes,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &self.view,
                 depth_slice: None,

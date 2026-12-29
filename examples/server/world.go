@@ -32,6 +32,7 @@ type player struct {
 	character             uint32
 	snapshots             chan *protocol.Packet
 	respawnEpoch          uint64
+	traceReset            bool
 }
 
 type world struct {
@@ -69,7 +70,7 @@ func (w *world) joinPlayerLocked(id uint64, character uint32) (uint64, <-chan *p
 			continue
 		}
 		x, y := w.spawn(slot)
-		p := &player{x: x, y: y, slot: slot, character: character, snapshots: make(chan *protocol.Packet, 1)}
+		p := &player{x: x, y: y, slot: slot, character: character, snapshots: make(chan *protocol.Packet, 1), traceReset: true}
 		blocked := false
 		for _, other := range w.players {
 			if p.bounds().overlaps(other.bounds()) {
@@ -132,6 +133,7 @@ func (w *world) restorePlayer(id uint64, saved player, transition uint64) (uint6
 		}
 		if clear && !bounds.overlaps(current.platform(w.sceneTick)) {
 			saved.snapshots = make(chan *protocol.Packet, 1)
+			saved.traceReset = true
 			w.players[id] = &saved
 			return id, saved.snapshots, w.zoneSequence
 		}
@@ -192,13 +194,17 @@ func (w *world) switchLevel(next level, ids []uint64) bool {
 }
 
 func (w *world) advance(now time.Time) {
+	w.advanceTimed(now, 20, nil, 0)
+}
+
+func (w *world) advanceTimed(now time.Time, hz uint64, trace *traceWriter, roomID uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.tick++
 	scene := w.currentLevel()
-	previousPlatform := scene.platform(w.sceneTick)
+	previousPlatform := scene.platformAt(w.sceneTick, hz)
 	w.sceneTick++
-	platform := scene.platform(w.sceneTick)
+	platform := scene.platformAt(w.sceneTick, hz)
 	ids := make([]uint64, 0, len(w.players))
 	for id := range w.players {
 		ids = append(ids, id)
@@ -221,11 +227,18 @@ func (w *world) advance(now time.Time) {
 			}
 		}
 		// Standing through the underside of a one-way platform is forbidden too.
+		var sample traceStep
+		if trace != nil {
+			sample = trace.capture(w, roomID, id, now, horizontal, crouch, p, obstacles)
+		}
 		p.setCrouch(crouch, append(obstacles, platform))
-		advancePlayer(p, obstacles, tickInterval.Seconds(), horizontal, scene, platform, previousPlatform)
+		advancePlayer(p, obstacles, 1/float64(hz), horizontal, scene, platform, previousPlatform)
 		p.acknowledgedInput = p.inputSequence
 		if p.y < respawnY {
 			w.respawn(id, p)
+		}
+		if trace != nil {
+			trace.complete(sample, p)
 		}
 	}
 
@@ -253,6 +266,9 @@ func (w *world) advance(now time.Time) {
 		}
 	}
 
+	if w.tick%(hz/20) != 0 {
+		return
+	}
 	states := make([]*protocol.PlayerState, 0, len(w.players))
 	for _, id := range ids {
 		p := w.players[id]
@@ -335,23 +351,28 @@ func (w *world) respawn(id uint64, p *player) {
 		w.recordZone(id, false)
 	}
 	x, y := w.spawn(p.slot)
-	for {
-		body := (&player{x: x, y: y}).bounds()
-		occupied := false
+	y = respawnHeight(x, y, func(body aabb2) bool {
 		for otherID, other := range w.players {
 			if otherID != id && body.overlaps(other.bounds()) {
-				occupied = true
-				break
+				return true
 			}
 		}
-		if !occupied {
-			break
-		}
-		y += 0.32
-	}
+		return false
+	})
+	p.resetRespawnPosition(x, y)
+}
+
+func (p *player) resetRespawnPosition(x, y float64) {
 	*p = player{
 		x: x, y: y, slot: p.slot, character: p.character, snapshots: p.snapshots,
 		inputSequence: p.inputSequence, acknowledgedInput: p.acknowledgedInput,
 		jumpSequence: p.jumpSequence, respawnEpoch: p.respawnEpoch + 1,
 	}
+}
+
+func respawnHeight(x, y float64, occupied func(aabb2) bool) float64 {
+	for occupied((&player{x: x, y: y}).bounds()) {
+		y += 0.32
+	}
+	return y
 }

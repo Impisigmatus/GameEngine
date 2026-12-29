@@ -25,20 +25,28 @@ const (
 )
 
 func serve(ctx context.Context, listener net.Listener, saves *saveStore) error {
+	return serveTimed(ctx, listener, saves, 20, nil)
+}
+
+func serveTimed(ctx context.Context, listener net.Listener, saves *saveStore, hz uint64, trace *traceWriter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stopListener := context.AfterFunc(ctx, func() { listener.Close() })
 	var clients sync.WaitGroup
 	lobby := newLobby()
 	lobby.saves = saves
 	clients.Go(func() {
-		ticker := time.NewTicker(tickInterval)
+		ticker := time.NewTicker(time.Second / time.Duration(hz))
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				lobby.tick(time.Now())
+				now := time.Now()
+				lobby.tickTimed(now, hz, trace)
+				if trace != nil {
+					trace.tick(now, time.Since(now))
+				}
 			}
 		}
 	})
@@ -61,7 +69,7 @@ func serve(ctx context.Context, listener net.Listener, saves *saveStore) error {
 			stopConnection := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stopConnection()
 			defer conn.Close()
-			if err := handleClient(conn, lobby); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
+			if err := handleClientTimed(conn, lobby, hz); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
 				log.Printf("Client %s disconnected: %v", conn.RemoteAddr(), err)
 			}
 		})
@@ -69,6 +77,14 @@ func serve(ctx context.Context, listener net.Listener, saves *saveStore) error {
 }
 
 func handleClient(conn net.Conn, lobby *lobby) error {
+	return handleClientTimed(conn, lobby, 20)
+}
+
+func handleClientTimed(conn net.Conn, lobby *lobby, hz uint64) error {
+	version := uint32(protocolVersion)
+	if hz == 60 {
+		version = 60_011
+	} // Reserved profile for the local timing experiment.
 	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		return err
 	}
@@ -76,8 +92,8 @@ func handleClient(conn net.Conn, lobby *lobby) error {
 	if err != nil {
 		return err
 	}
-	if packet.GetHello().GetProtocolVersion() != protocolVersion {
-		return writePacket(conn, disconnectPacket(fmt.Sprintf("expected Hello with protocol version %d", protocolVersion)))
+	if packet.GetHello().GetProtocolVersion() != version {
+		return writePacket(conn, disconnectPacket(fmt.Sprintf("expected Hello with protocol version %d", version)))
 	}
 	client, err := lobby.connectWithResume(packet.GetHello().GetResumeToken(), trustedTransport(conn), time.Now())
 	if err != nil {
@@ -85,7 +101,7 @@ func handleClient(conn net.Conn, lobby *lobby) error {
 	}
 	allowResume := true
 	defer func() { lobby.closeClient(client, allowResume, time.Now()) }()
-	welcome := &protocol.Welcome{ProtocolVersion: protocolVersion, PlayerId: client.id}
+	welcome := &protocol.Welcome{ProtocolVersion: version, PlayerId: client.id}
 	if client.resumeToken != nil {
 		welcome.ResumeToken = client.resumeToken[:]
 	}
@@ -99,7 +115,7 @@ func handleClient(conn net.Conn, lobby *lobby) error {
 	go func() {
 		defer close(writerDone)
 		defer conn.Close()
-		var stream snapshotStream
+		stream := snapshotStream{simulationHz: hz}
 		var membership uint64
 		var snapshots <-chan *protocol.Packet
 		forceFull := false
@@ -119,7 +135,7 @@ func handleClient(conn net.Conn, lobby *lobby) error {
 				if membership != update.packet.GetMembership() || snapshots != update.subscription.snapshots {
 					membership = update.packet.GetMembership()
 					snapshots = update.subscription.snapshots
-					stream = snapshotStream{zoneSequence: update.subscription.zoneSequence}
+					stream = snapshotStream{simulationHz: hz, zoneSequence: update.subscription.zoneSequence}
 					forceFull = false
 				}
 			case request := <-resync:

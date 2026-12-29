@@ -85,6 +85,19 @@ impl Context {
     pub fn input(&self) -> &InputState {
         &self.input
     }
+    /// Update the input action map from a game callback.
+    pub fn input_mut(&mut self) -> &mut InputState {
+        &mut self.input
+    }
+
+    /// Toggle borderless fullscreen on the current monitor.
+    pub fn set_fullscreen(&self, enabled: bool) {
+        let window = self.window();
+        window.set_fullscreen(
+            enabled.then(|| winit::window::Fullscreen::Borderless(window.current_monitor())),
+        );
+    }
+
     /// Window for presenting frames, available in every game callback.
     pub fn window(&self) -> Arc<Window> {
         Arc::clone(
@@ -213,7 +226,7 @@ impl Engine {
     }
 
     /// Run the desktop event loop. Call this from the application's main thread.
-    pub fn run(mut self, game: impl Game) -> Result<(), EngineError> {
+    pub fn run(self, game: impl Game) -> Result<(), EngineError> {
         if self.width == 0 || self.height == 0 {
             return Err(EngineError::InvalidWindowSize);
         }
@@ -225,26 +238,7 @@ impl Engine {
         }
 
         let event_loop = EventLoop::new().map_err(EngineError::CreateEventLoop)?;
-        let mut app = Application {
-            timing: Timing::new(self.fixed_timestep, self.max_fixed_steps),
-            context: Context {
-                input: InputState::new(std::mem::take(&mut self.bindings)),
-                window: None,
-                fixed_timestep: self.fixed_timestep,
-                frame_time: Duration::ZERO,
-                frame_profile: FrameProfile::default(),
-                in_fixed_update: false,
-                exit_requested: false,
-                exit_error: None,
-            },
-            config: self,
-            game,
-            suspended: true,
-            occluded: false,
-            zero_size: false,
-            next_frame: None,
-            error: None,
-        };
+        let mut app = Application::new(self, game);
         let result = event_loop.run_app(&mut app);
         if app.context.window.is_some() {
             app.game.shutdown(&mut app.context);
@@ -270,6 +264,29 @@ struct Application<G> {
 }
 
 impl<G: Game> Application<G> {
+    fn new(mut config: Engine, game: G) -> Self {
+        Self {
+            timing: Timing::new(config.fixed_timestep, config.max_fixed_steps),
+            context: Context {
+                input: InputState::new(std::mem::take(&mut config.bindings)),
+                window: None,
+                fixed_timestep: config.fixed_timestep,
+                frame_time: Duration::ZERO,
+                frame_profile: FrameProfile::default(),
+                in_fixed_update: false,
+                exit_requested: false,
+                exit_error: None,
+            },
+            config,
+            game,
+            suspended: true,
+            occluded: false,
+            zero_size: false,
+            next_frame: None,
+            error: None,
+        }
+    }
+
     fn paused(&self) -> bool {
         self.suspended || self.occluded || self.zero_size
     }
@@ -448,5 +465,39 @@ impl<G: Game> ApplicationHandler for Application<G> {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EmptyGame;
+    impl Game for EmptyGame {}
+
+    #[test]
+    fn pause_reasons_reset_clock_only_after_the_window_is_ready() {
+        let mut app = Application::new(Engine::new(), EmptyGame);
+        let start = Instant::now();
+        app.suspended = false;
+        app.update_pause(true);
+        assert_eq!(app.timing.advance(start), (Duration::ZERO, 0));
+        app.occluded = true;
+        app.update_pause(false);
+        app.suspended = true;
+        app.zero_size = true;
+        app.occluded = false;
+        app.update_pause(true);
+        assert!(app.paused());
+        app.suspended = false;
+        app.update_pause(true);
+        assert!(app.paused());
+        app.zero_size = false;
+        app.update_pause(true);
+        assert!(!app.paused());
+        assert_eq!(
+            app.timing.advance(start + Duration::from_secs(30)),
+            (Duration::ZERO, 0)
+        );
     }
 }

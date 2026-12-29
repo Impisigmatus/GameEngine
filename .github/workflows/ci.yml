@@ -26,6 +26,13 @@ jobs:
       - run: cargo +stable test --workspace --locked
       - run: GAME_SERVER_BIN="$RUNNER_TEMP/game-server" cargo +stable test --locked -p game rust_and_go_exchange_protobuf -- --ignored
 
+      - name: Check external 2D client with Python peer
+        run: |
+          sudo apt-get install -y protobuf-compiler
+          python3 -m venv "$RUNNER_TEMP/external-2d-python"
+          "$RUNNER_TEMP/external-2d-python/bin/pip" install -r examples/external-2d/requirements.txt
+          "$RUNNER_TEMP/external-2d-python/bin/python" examples/external-2d/check-peer.py
+
   go:
     runs-on: ubuntu-latest
     defaults:

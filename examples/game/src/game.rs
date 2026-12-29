@@ -239,6 +239,9 @@ pub(crate) struct ExampleGame {
     audio_enabled: bool,
     lighting_enabled: bool,
     frame_stats: Option<Vec<Duration>>,
+    settings: crate::settings::GameSettings,
+    settings_path: Option<std::path::PathBuf>,
+    settings_ui: crate::ui::settings::SettingsUi,
     audio: Option<AudioDemo>,
     ui: DemoUi,
     debug_ui: DebugUi,
@@ -286,6 +289,16 @@ impl ExampleGame {
 
     pub(crate) fn with_server_tls(mut self, tls: Option<ServerTls>) -> Self {
         self.server_tls = tls;
+        self
+    }
+
+    pub(crate) fn with_settings(
+        mut self,
+        settings: crate::settings::GameSettings,
+        path: std::path::PathBuf,
+    ) -> Self {
+        self.settings = settings;
+        self.settings_path = Some(path);
         self
     }
 
@@ -338,7 +351,7 @@ impl ExampleGame {
         let Some(client) = &mut self.pending_connection else {
             return;
         };
-        let failure = match client.result.try_recv() {
+        let failure = match client.worker.try_result() {
             Ok(Err(error)) => {
                 eprintln!("Could not connect: {error}");
                 Some(match error.kind() {
@@ -453,15 +466,19 @@ impl ExampleGame {
                 self.debug_ui.clear_network();
             }
             self.debug_ui.snapshot_at = Some(snapshot.received_at);
-            self.multiplayer
-                .apply(snapshot.state, now, &mut self.world, texture);
+            self.multiplayer.apply(
+                snapshot.state,
+                snapshot.received_at,
+                &mut self.world,
+                texture,
+            );
             if previous_respawn.is_some()
                 && self.multiplayer.own_respawn_epoch() != previous_respawn
             {
                 self.camera.reset();
             }
         }
-        match client.result.try_recv() {
+        match client.worker.try_result() {
             Ok(Err(error)) => eprintln!("Network disconnected: {error}"),
             Ok(Ok(())) => println!("Network disconnected."),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -646,6 +663,8 @@ fn collider_lines(min: Vec2, max: Vec2, color: [f32; 3]) -> [DebugLine2d; 4] {
 
 impl Game for ExampleGame {
     fn start(&mut self, ctx: &mut Context) {
+        self.settings.apply_controls(ctx);
+        ctx.set_fullscreen(self.settings.fullscreen);
         if self.audio_enabled {
             match AudioDemo::new() {
                 Ok(audio) => self.audio = Some(audio),
@@ -675,7 +694,8 @@ impl Game for ExampleGame {
         let axis = |positive, negative| {
             i8::from(input.action(positive).held) - i8::from(input.action(negative).held)
         };
-        let menu_blocks = self.connect_ui.is_some()
+        let menu_blocks = self.settings_ui.blocks_input(input)
+            || self.connect_ui.is_some()
             || self.ui.menu_open
             || input.button(InputButton::Key(KeyCode::Escape)).pressed;
         let horizontal = if menu_blocks {
@@ -746,6 +766,17 @@ impl Game for ExampleGame {
         self.multiplayer
             .advance_animations(ctx.delta_time(), &mut self.world);
         self.poll_network(ctx.frame_time());
+        let blocked_settings = self.settings_ui.blocks_input(ctx.input());
+        if self.connect_ui.is_none()
+            && self.settings_ui.update(ctx, &mut self.settings)
+            && let Some(path) = &self.settings_path
+            && let Err(error) = self.settings.save(path)
+        {
+            eprintln!("Could not save settings: {error}");
+        }
+        if blocked_settings || self.settings_ui.open {
+            return;
+        }
         let input = ctx.input();
         let show_debug = self.connect_ui.is_none()
             && (self.local_mode || self.lobby_ui.playing())
@@ -951,18 +982,25 @@ impl Game for ExampleGame {
         } else {
             "DISCONNECTED".to_owned()
         };
+        let [left, right, jump, crouch] = &self.settings.keys;
         let controls = if self.local_mode {
-            "ARROWS: MOVE  R: RESET  F1: COLLIDERS  TAB: LEVEL"
+            format!("{left}/{right}/{jump}/{crouch}: MOVE  TAB: LEVEL  F1: COLLIDERS")
         } else {
-            "LEFT RIGHT: MOVE  UP: JUMP  DOWN: CROUCH"
+            format!("{left}/{right}: MOVE  {jump}: JUMP  {crouch}: CROUCH")
         };
         let caption = format!(
-            "{mode}   FPS: {:.0}\n{status}   ESC: MENU   C/V: ZOOM   F2: DEBUG\n{controls}",
+            "{mode}   FPS: {:.0}\n{status}   ESC: MENU   F2: DEBUG   F3: SETTINGS\n{controls}",
             ctx.fps()
         );
         let lobby_screen = (!self.local_mode && !self.lobby_ui.playing())
             .then(|| self.lobby_ui.screen(self.multiplayer.own_id));
-        let (mut ui, mut ui_response) = if let Some(connect) = &self.connect_ui {
+        let settings_labels = self.settings_ui.labels(&self.settings);
+        let (mut ui, mut ui_response) = if self.settings_ui.open {
+            (
+                crate::ui::settings::SettingsUi::frame(ctx.input(), &settings_labels),
+                self.settings_ui.response,
+            )
+        } else if let Some(connect) = &self.connect_ui {
             (
                 connect.frame(ctx.input(), self.pending_connection.is_some()),
                 connect.response,
@@ -981,6 +1019,7 @@ impl Game for ExampleGame {
             )
         };
         if self.debug_ui.visible
+            && !self.settings_ui.open
             && self.connect_ui.is_none()
             && lobby_screen.is_none()
             && !self.ui.menu_open

@@ -1,11 +1,11 @@
 use std::{
     io,
     net::SocketAddr,
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use game_engine::TcpConnection;
+use game_engine::{SessionWorker, TcpConnection};
 
 use crate::chunks::MapLayout;
 use prost::Message;
@@ -27,43 +27,30 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Network {
     pub(crate) welcome: oneshot::Receiver<Welcome>,
     pub(crate) snapshots: watch::Receiver<Option<Snapshot>>,
-    pub(crate) result: oneshot::Receiver<io::Result<()>>,
+    pub(crate) worker: SessionWorker,
     pub(crate) input: watch::Sender<Option<(Input, Instant)>>,
-    _cancel: oneshot::Sender<()>,
 }
 
 impl Network {
     pub(crate) fn start(address: SocketAddr) -> io::Result<(Self, JoinHandle<()>)> {
         let (welcomed, welcome) = oneshot::channel();
         let (updated, snapshots) = watch::channel(None);
-        let (finished, result) = oneshot::channel();
         let (input, commands) = watch::channel(None);
-        let (cancel, stopped) = oneshot::channel();
-        let worker = thread::Builder::new()
-            .name("topdown-network".into())
-            .spawn(move || {
-                let result = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .and_then(|runtime| {
-                        runtime.block_on(async {
-                            tokio::select! {
-                                result = session(address, welcomed, updated, commands) => result,
-                                _ = stopped => Ok(()),
-                            }
-                        })
-                    });
-                let _ = finished.send(result);
+        let (worker, thread) =
+            SessionWorker::spawn("topdown-network", move |stopped| async move {
+                tokio::select! {
+                    result = session(address, welcomed, updated, commands) => result,
+                    _ = stopped => Ok(()),
+                }
             })?;
         Ok((
             Self {
                 welcome,
                 snapshots,
-                result,
+                worker,
                 input,
-                _cancel: cancel,
             },
-            worker,
+            thread,
         ))
     }
 }
@@ -213,7 +200,7 @@ mod tests {
         let mut server = Server(command.stdout(Stdio::piped()).spawn().unwrap());
         let stdout = server.0.stdout.take().unwrap();
         let (ready, listening) = oneshot::channel();
-        thread::spawn(move || {
+        std::thread::spawn(move || {
             let _ = ready.send(BufReader::new(stdout).lines().next().unwrap().unwrap());
         });
         let address = time::timeout(TIMEOUT, listening)

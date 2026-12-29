@@ -151,6 +151,10 @@ func (l *lobby) closeClient(client *lobbyClient, allowResume bool, now time.Time
 }
 
 func (l *lobby) tick(now time.Time) {
+	l.tickTimed(now, 20, nil)
+}
+
+func (l *lobby) tickTimed(now time.Time, hz uint64, trace *traceWriter) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	changed := false
@@ -166,10 +170,12 @@ func (l *lobby) tick(now time.Time) {
 	if changed {
 		l.publishAll()
 	}
-	for _, room := range l.rooms {
+	for roomID, room := range l.rooms {
 		if room.world != nil {
-			room.world.advance(now)
-			l.saveProgress(room)
+			room.world.advanceTimed(now, hz, trace, roomID)
+			if room.world.tick%(hz/20) == 0 {
+				l.saveProgress(room)
+			}
 		}
 	}
 }

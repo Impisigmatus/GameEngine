@@ -125,8 +125,12 @@ func (s slope2) height(x float64) (float64, bool) {
 }
 
 func (l level) platform(tick uint64) aabb2 {
+	return l.platformAt(tick, 20)
+}
+
+func (l level) platformAt(tick, hz uint64) aabb2 {
 	// A two-second trip in each direction, based entirely on the scene tick.
-	phase := float64(tick%80) / 40
+	phase := float64(tick%(hz*4)) / float64(hz*2)
 	delta := l.travel * (1 - math.Abs(phase-1))
 	box := l.moving
 	box.minX += delta

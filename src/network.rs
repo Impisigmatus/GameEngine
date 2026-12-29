@@ -1,3 +1,5 @@
+pub(crate) mod session;
+pub(crate) mod snapshot;
 use std::{io, net::SocketAddr};
 
 use futures_util::{SinkExt, StreamExt};

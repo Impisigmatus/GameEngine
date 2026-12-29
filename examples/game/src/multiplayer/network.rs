@@ -1,10 +1,11 @@
+use game_engine::{Reconnect, SessionWorker};
 use std::{
     io,
     net::SocketAddr,
     path::Path,
     sync::Arc,
     sync::mpsc::{self, Receiver, SyncSender},
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -256,15 +257,20 @@ impl ServerTls {
 }
 
 #[derive(Clone)]
-pub(crate) struct ResumeTicket {
+struct ResumeProfile {
     address: SocketAddr,
     tls: Option<ServerTls>,
     token: [u8; RESUME_TOKEN_SIZE],
 }
 
+#[derive(Clone)]
+pub(crate) struct ResumeTicket(Reconnect<ResumeProfile>);
+
 impl ResumeTicket {
     pub(crate) fn reconnect(&self) -> io::Result<(NetworkClient, JoinHandle<()>)> {
-        NetworkClient::start_session(self.address, self.tls.clone(), Some(self.token))
+        self.0.connect(|profile| {
+            NetworkClient::start_session(profile.address, profile.tls.clone(), Some(profile.token))
+        })
     }
 }
 
@@ -285,8 +291,7 @@ pub(crate) struct NetworkClient {
     tls: Option<ServerTls>,
     resume_token: watch::Receiver<Option<[u8; RESUME_TOKEN_SIZE]>>,
     pub(crate) events: Receiver<NetworkEvent>,
-    pub(crate) result: oneshot::Receiver<io::Result<()>>,
-    stop: Option<oneshot::Sender<()>>,
+    pub(crate) worker: SessionWorker,
     input: watch::Sender<Option<(u64, InputCommand, Instant)>>,
     pub(crate) snapshots: watch::Receiver<Option<RoomSnapshot>>,
     pub(crate) lobby: watch::Receiver<Option<LobbyView>>,
@@ -312,8 +317,6 @@ impl NetworkClient {
         token: Option<[u8; RESUME_TOKEN_SIZE]>,
     ) -> io::Result<(Self, JoinHandle<()>)> {
         let (events_tx, events) = mpsc::sync_channel(128);
-        let (stop, stop_rx) = oneshot::channel();
-        let (result_tx, result) = oneshot::channel();
         let (input, input_rx) = watch::channel(None);
         let (snapshots_tx, snapshots) = watch::channel(None);
         let (lobby_view, lobby) = watch::channel(None);
@@ -328,32 +331,23 @@ impl NetworkClient {
             },
         };
         let worker_tls = tls.clone();
-        let worker = thread::Builder::new()
-            .name("example-network".into())
-            .spawn(move || {
-                let result = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .and_then(|runtime| {
-                        runtime.block_on(run(
-                            (address, worker_tls),
-                            events_tx,
-                            stop_rx,
-                            input_rx,
-                            snapshots_tx,
-                            lobby_channels,
-                        ))
-                    });
-                let _ = result_tx.send(result);
-            })?;
+        let (session, worker) = SessionWorker::spawn("example-network", move |stop| {
+            run(
+                (address, worker_tls),
+                events_tx,
+                stop,
+                input_rx,
+                snapshots_tx,
+                lobby_channels,
+            )
+        })?;
         Ok((
             Self {
                 address,
                 tls,
                 resume_token,
                 events,
-                result,
-                stop: Some(stop),
+                worker: session,
                 input,
                 snapshots,
                 lobby,
@@ -364,11 +358,11 @@ impl NetworkClient {
     }
 
     pub(crate) fn resume_ticket(&self) -> Option<ResumeTicket> {
-        Some(ResumeTicket {
+        Some(ResumeTicket(Reconnect::new(ResumeProfile {
             address: self.address,
             tls: self.tls.clone(),
             token: (*self.resume_token.borrow())?,
-        })
+        })))
     }
 
     pub(crate) fn lobby_command(&self, membership: u64, command: protocol::LobbyCommand) -> bool {
@@ -378,14 +372,6 @@ impl NetworkClient {
     pub(crate) fn set_input(&self, membership: u64, command: InputCommand) {
         self.input
             .send_replace(Some((membership, command, Instant::now())));
-    }
-}
-
-impl Drop for NetworkClient {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
     }
 }
 
@@ -1091,7 +1077,7 @@ mod tests {
         );
         let stdout = server.0.stdout.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
+        std::thread::spawn(move || {
             let line = BufReader::new(stdout).lines().next();
             let _ = tx.send(line);
         });
@@ -1910,7 +1896,7 @@ mod tests {
         other_host_worker.join().unwrap();
         other_guest_worker.join().unwrap();
         server.0.kill().unwrap();
-        let error = time::timeout(HANDSHAKE_TIMEOUT, &mut client.result)
+        let error = time::timeout(HANDSHAKE_TIMEOUT, client.worker.result())
             .await
             .unwrap()
             .unwrap()
@@ -1922,3 +1908,7 @@ mod tests {
         worker.join().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "network_scenario.rs"]
+mod network_scenario;

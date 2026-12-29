@@ -1,6 +1,7 @@
 use game_engine::{
-    AssetId, AssetStore, Collider2d, Entity, PrefabDocument, RigidBody2d, SceneDocument,
-    SceneInstance, SceneNodeComponents, Sprite, Transform, Vec2, World,
+    AssetId, AssetStore, BodyNode2d, Collider2d, Entity, PrefabDocument, RigidBody2d,
+    SceneDocument, SceneInstance, SceneNodeComponents, SpriteNode2d, Transform, Vec2, World,
+    bind_2d_components,
 };
 use serde::Deserialize;
 
@@ -59,32 +60,35 @@ impl LocalScene {
             }
         }
 
-        let populate = |components: &mut SceneNodeComponents<'_>, data: &NodeData| {
-            if let Some(size) = data.size.map(Vec2::from_array) {
-                components
-                    .insert(Sprite {
-                        texture,
-                        size,
-                        layer: data.layer,
-                    })
-                    .unwrap();
-                if let Some(body) = data.body {
-                    let body = match body {
-                        Body::Static => RigidBody2d::static_body(),
-                        Body::Dynamic => RigidBody2d::dynamic(),
-                    };
-                    components
-                        .insert(Collider2d::new(size * 0.5).unwrap())
-                        .unwrap();
-                    components.insert(body).unwrap();
-                }
-            }
+        let bind = |components: &mut SceneNodeComponents<'_>, data: &NodeData| {
+            let size = data.size.map(Vec2::from_array);
+            let sprite = size.map(|size| SpriteNode2d {
+                texture,
+                size,
+                layer: data.layer,
+            });
+            let body = data.body.zip(size).map(|(body, size)| BodyNode2d {
+                body: match body {
+                    Body::Static => RigidBody2d::static_body(),
+                    Body::Dynamic => RigidBody2d::dynamic(),
+                },
+                collider: Collider2d::new(size * 0.5).expect("validated collider size"),
+            });
+            bind_2d_components(components, store, sprite, body)
         };
 
-        let (mut world, mut instance) = scene.instantiate(populate)?;
+        let (mut world, mut instance) = scene.try_instantiate(bind)?;
         for anchor in ["beacon-left", "beacon-right"] {
             let parent = instance.entity(anchor).ok_or("missing beacon anchor")?;
-            instance.instantiate_prefab(&mut world, &prefab, Some(parent), populate)?;
+            instance.instantiate_prefab(
+                &mut world,
+                &prefab,
+                Some(parent),
+                |components, data| {
+                    bind(components, data)
+                        .expect("scene checked the shared texture and prefab sizes");
+                },
+            )?;
         }
         let player = instance.entity("player").expect("validated player");
         Ok(Self {

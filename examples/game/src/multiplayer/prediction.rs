@@ -7,7 +7,6 @@ use crate::multiplayer::network::{
     protocol::{InputCommand, PlayerMotion, PredictionState},
 };
 
-const DT: f64 = 0.05;
 const CONTACT_TOLERANCE: f64 = 1e-6;
 const MAX_PENDING: usize = 12;
 
@@ -21,6 +20,15 @@ pub(crate) struct Prediction {
 
 impl Prediction {
     pub(crate) fn reconcile(&mut self, state: PredictionState, scene: &SceneGeometry) {
+        self.reconcile_at_hz(state, scene, 20);
+    }
+
+    pub(crate) fn reconcile_at_hz(
+        &mut self,
+        state: PredictionState,
+        scene: &SceneGeometry,
+        hz: u64,
+    ) {
         if self
             .state
             .is_some_and(|old| old.respawn_epoch != state.respawn_epoch)
@@ -36,7 +44,7 @@ impl Prediction {
             .retain(|command| command.sequence > state.acknowledged_input);
         let mut state = state;
         for command in &self.pending {
-            step(&mut state, command, scene);
+            step_input_interval(&mut state, command, scene, hz);
         }
         let difference = old_position.map_or(Vec2::ZERO, |old| old - position(&state));
         let snapped = difference.length_squared() > 0.12_f32.powi(2);
@@ -50,11 +58,15 @@ impl Prediction {
     }
 
     pub(crate) fn push(&mut self, command: InputCommand, scene: &SceneGeometry) {
+        self.push_at_hz(command, scene, 20);
+    }
+
+    pub(crate) fn push_at_hz(&mut self, command: InputCommand, scene: &SceneGeometry, hz: u64) {
         if let Some(state) = &mut self.state
             && self.pending.len() < MAX_PENDING
         {
             let previous = position(state);
-            step(state, &command, scene);
+            step_input_interval(state, &command, scene, hz);
             // Keep the displayed position continuous across prediction ticks.
             self.correction += previous - position(state);
             self.pending.push_back(command);
@@ -111,9 +123,9 @@ impl From<Aabb2> for Bounds {
     }
 }
 
-fn platform_at(scene: &SceneGeometry, tick: u64) -> Option<Bounds> {
+fn platform_at(scene: &SceneGeometry, tick: u64, hz: u64) -> Option<Bounds> {
     let (origin, travel) = scene.platform_motion?;
-    let phase = (tick % 80) as f64 / 40.0;
+    let phase = (tick % (4 * hz)) as f64 / (2 * hz) as f64;
     let delta = f64::from(travel) * (1.0 - (phase - 1.0).abs());
     let mut bounds = Bounds::from(origin);
     bounds.min_x += delta;
@@ -178,7 +190,19 @@ fn slope_height(scene: &SceneGeometry, x: f64) -> Option<f64> {
     })
 }
 
-fn step(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry) {
+fn step_input_interval(
+    state: &mut PredictionState,
+    input: &InputCommand,
+    scene: &SceneGeometry,
+    hz: u64,
+) {
+    for _ in 0..hz / 20 {
+        step_at_hz(state, input, scene, hz);
+    }
+}
+
+fn step_at_hz(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry, hz: u64) {
+    let dt = 1.0 / hz as f64;
     let width = f64::from(scene.player_half_extent);
     let crouched_height = f64::from(scene.crouched_half_height);
     let mut height = if state.crouched {
@@ -186,9 +210,9 @@ fn step(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry
     } else {
         width
     };
-    let previous_platform = platform_at(scene, state.scene_tick);
+    let previous_platform = platform_at(scene, state.scene_tick, hz);
     state.scene_tick = state.scene_tick.wrapping_add(1);
-    let platform = platform_at(scene, state.scene_tick);
+    let platform = platform_at(scene, state.scene_tick, hz);
     let obstacles = &scene.colliders;
     if input.crouch != state.crouched {
         let new_height = if input.crouch { crouched_height } else { width };
@@ -239,12 +263,12 @@ fn step(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry
     } else {
         20.0
     };
-    state.vx += (desired - state.vx).clamp(-acceleration * DT, acceleration * DT);
+    state.vx += (desired - state.vx).clamp(-acceleration * dt, acceleration * dt);
     let start_x = state.x;
     let (mut x, blocked_x) = sweep(
         state.x,
         state.y,
-        state.vx * DT,
+        state.vx * dt,
         obstacles,
         width,
         height,
@@ -281,11 +305,11 @@ fn step(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry
     }
     state.x = x;
 
-    state.vy -= 3.0 * DT;
+    state.vy -= 3.0 * dt;
     let (mut y, blocked_y) = sweep(
         state.y,
         state.x,
-        state.vy * DT,
+        state.vy * dt,
         obstacles,
         width,
         height,
@@ -318,6 +342,11 @@ fn step(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry
     if blocked_y || state.grounded {
         state.vy = 0.0;
     }
+}
+
+#[cfg(test)]
+fn step(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry) {
+    step_at_hz(state, input, scene, 20);
 }
 
 #[cfg(test)]
@@ -467,7 +496,7 @@ mod tests {
                 crouched: flag(9),
                 ..Default::default()
             };
-            step(
+            step_at_hz(
                 &mut state,
                 &InputCommand {
                     horizontal: fields[10].parse().unwrap(),
@@ -476,6 +505,7 @@ mod tests {
                     ..Default::default()
                 },
                 &scene,
+                20,
             );
             let actual = [state.x, state.y, state.vx, state.vy];
             for (index, value) in actual.into_iter().enumerate() {
@@ -490,3 +520,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "prediction_long.rs"]
+mod prediction_long;

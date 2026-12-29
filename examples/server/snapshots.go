@@ -17,6 +17,7 @@ const (
 )
 
 type snapshotStream struct {
+	simulationHz uint64
 	baseline     *protocol.WorldSnapshot
 	fullTick     uint64
 	zoneSequence uint64
@@ -45,7 +46,7 @@ func (stream *snapshotStream) encode(id uint64, state *protocol.WorldSnapshot, f
 		}
 	}
 	if forceFull || previous == nil || previous.GetTransition() != next.GetTransition() ||
-		next.GetTick()-stream.fullTick >= fullSnapshotInterval {
+		next.GetTick()-stream.fullTick >= max(fullSnapshotInterval, stream.simulationHz) {
 		return next, next
 	}
 	delta := &protocol.WorldSnapshot{

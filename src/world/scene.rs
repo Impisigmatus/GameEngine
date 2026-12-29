@@ -104,6 +104,18 @@ impl<T> SceneDocument<T> {
         &self,
         populate: impl FnMut(&mut SceneNodeComponents<'_>, &T),
     ) -> Result<(World, SceneInstance), SceneError> {
+        let mut populate = populate;
+        self.try_instantiate(|components, data| {
+            populate(components, data);
+            Ok(())
+        })
+    }
+
+    /// Build a separate scene and discard it if component binding fails.
+    pub fn try_instantiate<E: From<SceneError>>(
+        &self,
+        populate: impl FnMut(&mut SceneNodeComponents<'_>, &T) -> Result<(), E>,
+    ) -> Result<(World, SceneInstance), E> {
         let mut world = World::new();
         let mut scene = SceneInstance::default();
         scene.nodes = scene.append(&mut world, self.version, &self.nodes, None, populate)?;
@@ -128,6 +140,37 @@ impl<T> PrefabDocument<T> {
     {
         validate(self.version, &self.nodes)?;
         Ok(serde_json::to_vec_pretty(self)?)
+    }
+}
+
+/// An active scene key and the state prepared for that key.
+pub struct SceneSlot<K, T> {
+    active: Option<(K, T)>,
+}
+
+impl<K, T> Default for SceneSlot<K, T> {
+    fn default() -> Self {
+        Self { active: None }
+    }
+}
+
+impl<K, T> SceneSlot<K, T> {
+    pub fn active(&self) -> Option<(&K, &T)> {
+        self.active.as_ref().map(|(key, content)| (key, content))
+    }
+
+    pub fn active_mut(&mut self) -> Option<(&K, &mut T)> {
+        self.active.as_mut().map(|(key, content)| (&*key, content))
+    }
+
+    /// Replace the active scene only after the new scene has loaded successfully.
+    pub fn try_switch<E>(
+        &mut self,
+        key: K,
+        load: impl FnOnce(&K) -> Result<T, E>,
+    ) -> Result<&mut T, E> {
+        let content = load(&key)?;
+        Ok(&mut self.active.insert((key, content)).1)
     }
 }
 
@@ -168,7 +211,17 @@ impl SceneInstance {
             return Err(SceneError::Attachment);
         }
 
-        let nodes = self.append(world, prefab.version, &prefab.nodes, parent, populate)?;
+        let mut populate = populate;
+        let nodes = self.append(
+            world,
+            prefab.version,
+            &prefab.nodes,
+            parent,
+            |components, data| {
+                populate(components, data);
+                Ok::<_, SceneError>(())
+            },
+        )?;
         self.update_transforms(world)?;
         Ok(nodes)
     }
@@ -207,14 +260,14 @@ impl SceneInstance {
         Ok(matrices)
     }
 
-    fn append<T>(
+    fn append<T, E: From<SceneError>>(
         &mut self,
         world: &mut World,
         version: u32,
         nodes: &[SceneNode<T>],
         parent: Option<Entity>,
-        populate: impl FnMut(&mut SceneNodeComponents<'_>, &T),
-    ) -> Result<HashMap<String, Entity>, SceneError> {
+        populate: impl FnMut(&mut SceneNodeComponents<'_>, &T) -> Result<(), E>,
+    ) -> Result<HashMap<String, Entity>, E> {
         let order = validate(version, nodes)?;
         if let Some(parent) = parent {
             let parent_matrix = self
@@ -232,7 +285,7 @@ impl SceneInstance {
             let node = &nodes[index];
             let entity = world.spawn();
             world.insert(entity, node.local).expect("new scene node");
-            populate(&mut SceneNodeComponents { world, entity }, &node.data);
+            populate(&mut SceneNodeComponents { world, entity }, &node.data)?;
             let parent = node.parent.as_ref().map(|id| mapping[id]).or(parent);
             mapping.insert(node.id.clone(), entity);
             self.hierarchy.push((entity, parent));

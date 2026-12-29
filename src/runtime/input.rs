@@ -132,6 +132,32 @@ impl InputState {
             })
     }
 
+    /// Physical buttons pressed during the current update.
+    pub fn pressed_buttons(&self) -> impl Iterator<Item = InputButton> + '_ {
+        self.buttons
+            .keys()
+            .copied()
+            .filter(|button| self.button(*button).pressed)
+    }
+
+    /// Replace an action's bindings without synthesizing press or release edges.
+    pub fn replace_action_bindings(
+        &mut self,
+        action: impl Into<String>,
+        buttons: impl IntoIterator<Item = InputButton>,
+    ) {
+        let bindings: HashSet<_> = buttons.into_iter().collect();
+        let held_count = self.held.intersection(&bindings).count();
+        self.actions.insert(
+            action.into(),
+            Action {
+                bindings,
+                held_count,
+                transitions: Transitions::default(),
+            },
+        );
+    }
+
     /// Position relative to the window in physical pixels, if the cursor is inside.
     pub fn cursor_position_physical(&self) -> Option<PhysicalPosition<f64>> {
         self.cursor
@@ -285,6 +311,25 @@ mod tests {
 
     const KEY: InputButton = InputButton::Key(KeyCode::Space);
     const MOUSE: InputButton = InputButton::Mouse(MouseButton::Left);
+
+    #[test]
+    fn changing_bindings_tracks_held_keys_without_creating_edges() {
+        let mut input = InputState::new(vec![("move".into(), MOUSE)]);
+        input.set_button(KEY, true);
+        input.set_button(MOUSE, true);
+        input.replace_action_bindings("move", [KEY, KEY]);
+        for fixed in [false, true] {
+            input.set_fixed(fixed);
+            assert!(input.action("move").held);
+            assert!(!input.action("move").pressed);
+            assert!(!input.action("move").released);
+        }
+        input.set_button(MOUSE, false);
+        assert!(input.action("move").held);
+        input.set_focus(false);
+        assert!(!input.action("move").held);
+        assert!(input.action("move").released);
+    }
 
     #[test]
     fn short_click_preserves_both_edges_and_ignores_duplicate_events() {

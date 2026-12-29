@@ -1,7 +1,9 @@
 mod audio;
 mod game;
+mod gpu_profile;
 mod multiplayer;
 mod scenes;
+mod settings;
 mod ui;
 
 use game_engine::{Engine, InputButton, KeyCode, MouseButton};
@@ -24,7 +26,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut particles_enabled = true;
     let mut lighting_enabled = true;
     let mut frame_stats = false;
-    const USAGE: &str = "usage: game [--server <ip:port>] [--tls-ca <pem-path>] [--tls-name <server-name>] [--title <title>] [--no-audio] [--no-particles] [--no-lighting] [--frame-stats]";
+    let mut gpu_profile = false;
+    let mut settings_path = settings::GameSettings::default_path();
+    const USAGE: &str = "usage: game [--server <ip:port>] [--tls-ca <pem-path>] [--tls-name <server-name>] [--title <title>] [--no-audio] [--no-particles] [--no-lighting] [--frame-stats] [--gpu-profile] [--settings <path>]";
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--server" if server.is_none() => {
@@ -36,6 +40,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--no-audio" => audio_enabled = false,
             "--no-particles" => particles_enabled = false,
             "--no-lighting" => lighting_enabled = false,
+            "--settings" => settings_path = args.next().ok_or(USAGE)?.into(),
+            "--gpu-profile" => gpu_profile = true,
             "--frame-stats" => frame_stats = true,
             _ => return Err(USAGE.into()),
         }
@@ -52,6 +58,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
         .init();
+    if gpu_profile {
+        return gpu_profile::run(lighting_enabled, particles_enabled);
+    }
+    let settings = settings::GameSettings::load(&settings_path)?;
     let result = Engine::new()
         .with_title(title.unwrap_or_else(|| "Example Game".into()))
         .with_theme(Theme::Dark)
@@ -74,7 +84,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 lighting_enabled,
                 frame_stats,
             )
-            .with_server_tls(tls),
+            .with_server_tls(tls)
+            .with_settings(settings, settings_path),
         );
     result?;
     Ok(())
