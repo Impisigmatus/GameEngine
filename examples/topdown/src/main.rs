@@ -3,6 +3,7 @@ mod clock;
 mod generation;
 mod inventory;
 mod level;
+mod minimap;
 mod network;
 mod npc;
 mod tls;
@@ -100,6 +101,7 @@ struct TopDown {
     resting_npcs: usize,
     local_center: Option<ChunkCoord>,
     chunks: ChunkView,
+    minimap: minimap::Minimap,
     opened: BTreeSet<String>,
     inventory: Inventory,
     inventory_ui: inventory::InventoryUi,
@@ -345,6 +347,7 @@ impl TopDown {
         if !self.chunks.advance() {
             return;
         }
+        self.minimap.update(&self.chunks);
         let Some(graphics) = &self.graphics else {
             return;
         };
@@ -400,6 +403,7 @@ impl TopDown {
                 );
                 eprintln!("{}", self.status);
                 self.network = None;
+                self.minimap = minimap::Minimap::default();
                 self.pending_inventory = None;
                 self.inventory_ui.status = "DISCONNECTED";
                 return;
@@ -407,6 +411,7 @@ impl TopDown {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 self.status = "DISCONNECTED".into();
                 self.network = None;
+                self.minimap = minimap::Minimap::default();
                 self.pending_inventory = None;
                 self.inventory_ui.status = "DISCONNECTED";
                 return;
@@ -418,6 +423,7 @@ impl TopDown {
         {
             let layout = MapLayout::from_welcome(&welcome).expect("network validated the welcome");
             self.chunks = ChunkView::new(layout);
+            self.minimap = minimap::Minimap::default();
             self.own = Some(welcome.player_id);
             self.status = format!("ONLINE PLAYER {}", welcome.player_id);
         }
@@ -462,6 +468,11 @@ impl TopDown {
                     continue;
                 }
                 let previous = self.position(state.id).unwrap_or(target);
+                if self.own == Some(state.id)
+                    && let Some(avatar) = self.avatars.get(&state.id)
+                {
+                    self.minimap.track(target - avatar.target);
+                }
                 let avatar = self.ensure_avatar(state.id, target);
                 avatar.from = previous;
                 avatar.target = target;
@@ -547,6 +558,7 @@ impl Game for TopDown {
                 self.patrols
                     .step(level, &self.chunks, next, ctx.delta_time());
             }
+            self.minimap.track(next - avatar.target);
             avatar.from = avatar.target;
             avatar.target = next;
             self.last_local_step = Some(Instant::now());
@@ -621,10 +633,48 @@ impl Game for TopDown {
                 color: [1.0; 4],
             })],
         };
+        let input = ctx.input();
+        let viewport = logical_viewport(input.window_size(), input.scale_factor());
+        let markers = self
+            .avatars
+            .iter()
+            .map(|(&id, avatar)| {
+                let own = self.own == Some(id);
+                (
+                    avatar,
+                    own,
+                    if own {
+                        [0.30, 0.95, 1.0, 1.0]
+                    } else {
+                        [1.0, 0.55, 0.27, 1.0]
+                    },
+                )
+            })
+            .chain(
+                self.npcs
+                    .values()
+                    .map(|avatar| (avatar, false, [0.80, 0.83, 0.55, 1.0])),
+            )
+            .filter_map(|(avatar, own, color)| {
+                let position = self
+                    .world
+                    .get::<Transform>(avatar.entity)?
+                    .position
+                    .truncate();
+                // The latest authoritative target must still be in the loaded area.
+                self.chunks
+                    .is_active(avatar.target)
+                    .then_some(game_engine::MinimapMarker {
+                        position,
+                        color,
+                        heading: if own { self.minimap.heading } else { None },
+                        size: if own { 6.0 } else { 4.0 },
+                        layer: i32::from(own),
+                    })
+            });
+        self.minimap.draw(&mut ui, &self.chunks, viewport, markers);
         let labels = inventory::InventoryUi::labels(&self.inventory);
         let inventory_response = if self.inventory_ui.open {
-            let input = ctx.input();
-            let viewport = logical_viewport(input.window_size(), input.scale_factor());
             self.inventory_ui.draw(&mut ui, viewport, &labels);
             self.inventory_ui.response
         } else {
@@ -763,6 +813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         resting_npcs: 0,
         local_center: None,
         chunks,
+        minimap: minimap::Minimap::default(),
         opened,
         inventory,
         inventory_ui: inventory::InventoryUi::default(),

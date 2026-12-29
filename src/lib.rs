@@ -45,8 +45,8 @@ pub use network::snapshot::{SnapshotBuffer, SnapshotPair};
 pub use network::{MAX_MESSAGE_SIZE, TcpConnection};
 
 pub use ui::{
-    InventoryGrid, UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel, UiRect, UiResponse,
-    UiState, logical_viewport,
+    InventoryGrid, MinimapArea, MinimapMarker, MinimapView, UiButton, UiColumn, UiEvent, UiFrame,
+    UiId, UiItem, UiPanel, UiRect, UiResponse, UiState, logical_viewport,
 };
 
 pub use render::render_2d::tilemap::{TileLayer, TileSet, Tilemap, TilemapDraw, TilemapError};

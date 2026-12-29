@@ -1,5 +1,7 @@
 mod inventory;
+mod minimap;
 pub use inventory::InventoryGrid;
+pub use minimap::{MinimapArea, MinimapMarker, MinimapView};
 
 use crate::{InputButton, InputState, MouseButton, PhysicalSize, TextRun, Vec2};
 

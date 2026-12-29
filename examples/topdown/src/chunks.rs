@@ -83,7 +83,7 @@ impl MapLayout {
         self.origin() + TILE * Vec2::new(column as f32, -(row as f32))
     }
 
-    fn cell_bounds(self, column: u32, row: u32) -> Aabb2 {
+    pub(crate) fn cell_bounds(self, column: u32, row: u32) -> Aabb2 {
         let top_left = self.top_left(column, row);
         Aabb2::new(top_left - Vec2::Y * TILE, top_left + Vec2::X * TILE)
             .expect("map dimensions checked")
@@ -245,6 +245,14 @@ impl ChunkView {
                 Self::tilemap(self.layout, self.active.values().map(|chunk| &chunk.data));
         }
         changed
+    }
+
+    pub(crate) fn active_cells(&self) -> impl Iterator<Item = (u32, u32, u8)> + '_ {
+        self.active.values().flat_map(|chunk| {
+            self.layout
+                .cells(&chunk.data)
+                .filter(|&(_, _, tile)| tile != 0)
+        })
     }
 
     pub(crate) fn chests(&self) -> impl Iterator<Item = &Chest> {
