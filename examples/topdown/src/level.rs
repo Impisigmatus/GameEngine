@@ -41,6 +41,8 @@ pub(crate) struct ChestDefinition {
 }
 
 pub(crate) struct Level {
+    pub(crate) id: String,
+    pub(crate) version: u32,
     pub(crate) layout: MapLayout,
     pub(crate) spawns: Vec<Vec2>,
     pub(crate) navigation: NavigationGrid,
@@ -146,6 +148,8 @@ impl Level {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            id: map.id,
+            version: map.version,
             layout,
             navigation,
             patrols,

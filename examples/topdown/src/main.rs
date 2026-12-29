@@ -107,7 +107,7 @@ struct TopDown {
     inventory_ui: inventory::InventoryUi,
     inventory_sequence: u64,
     pending_inventory: Option<u64>,
-    local_save: Option<(PathBuf, String)>,
+    local_save: Option<inventory::SaveFile>,
     chests: BTreeMap<String, Entity>,
     interact: u64,
     world: World,
@@ -280,8 +280,8 @@ impl TopDown {
     }
 
     fn persist_inventory(&mut self, opened: &BTreeSet<String>, inventory: &Inventory) -> bool {
-        if let Some((path, map)) = &self.local_save
-            && let Err(error) = inventory::save_local(path, map, opened, inventory)
+        if let Some(save) = &self.local_save
+            && let Err(error) = save.save(opened, inventory)
         {
             eprintln!("Could not save top-down inventory: {error}");
             self.inventory_ui.status = "COULD NOT SAVE INVENTORY";
@@ -769,17 +769,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unzip();
     let local = network.is_none();
     let chunks = ChunkView::new(level.layout);
-    let local_save = local.then(|| {
-        let map = seed.map_or_else(
-            || "courtyard-v1".into(),
-            |seed| format!("generated-v1-{seed:016x}"),
-        );
+    let local_save = if local {
+        let map = inventory::save_key(&level, seed.is_some());
         let path = save
             .unwrap_or_else(|| inventory::config_dir().join(format!("topdown-local-{map}.json")));
-        (path, map)
-    });
+        Some(inventory::SaveFile::open(&path, map)?)
+    } else {
+        None
+    };
     let (opened, inventory) = match &local_save {
-        Some((path, map)) => inventory::load_local(path, map, &level)?,
+        Some(save) => save.load(&level)?,
         None => (BTreeSet::new(), Inventory::new(inventory::SLOTS)),
     };
     let patrols = if local {

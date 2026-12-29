@@ -89,6 +89,7 @@ IP-адрес с портом. Поддерживаются IPv4 (`127.0.0.1:777
 окне. При ошибке можно исправить адрес и повторить попытку. **Cancel** или
 **Esc** возвращает в меню, откуда можно продолжить текущий уровень.
 
+Установи [шаблоны запуска VS Code](../../tools/vscode/README.md).
 В VS Code выбери **Multiplayer: Server + 2 Clients** в панели запуска и отладки и нажми **F5**.
 Когда Go-сервер начнёт слушать порт, откроются окна **Player 1** и **Player 2**.
 В обоих окнах появится лобби. В первом нажми **Create Room**, во втором выбери **Join Room**.
@@ -224,11 +225,8 @@ make import-levels
 
 Запусти два клиента с `cargo run --locked -p game -- --server 127.0.0.1:7777`.
 В локальной конфигурации VS Code **Multiplayer: Server + 2 Clients**
-импорт срабатывает перед запуском сервера. Для настройки в другом checkout
-создай задачу `Import platformer levels` с командой
-`cargo run --locked -p import-platformer` и рабочей папкой
-`${workspaceFolder}`. Укажи её как `preLaunchTask` в конфигурациях **Server**
-и **Multiplayer: Server + 2 Clients**. Файлы `.vscode/` локальные.
+импорт срабатывает перед запуском сервера. Задача импорта входит в
+[шаблон VS Code](../../tools/vscode/README.md).
 
 `make linux` и `make windows` обновляют экспорт перед сборкой. Если меняешь
 карту, включи обновлённый `examples/server/levels/platformer.v1.json` вместе

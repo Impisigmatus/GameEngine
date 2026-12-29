@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -205,7 +205,77 @@ pub fn config_dir() -> PathBuf {
         .join("GameEngine")
 }
 
-pub fn save_local(
+/// Keep the same sidecar inode so competing processes always lock the same file.
+pub(crate) struct SaveFile {
+    path: PathBuf,
+    map: String,
+    _lock: File,
+}
+
+impl SaveFile {
+    pub(crate) fn open(path: &Path, map: String) -> io::Result<Self> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a top-down save filename",
+            )
+        })?;
+        fs::create_dir_all(parent)?;
+        let path = fs::canonicalize(parent)?.join(name);
+        let path = match fs::canonicalize(&path) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => path,
+            Err(error) => return Err(error),
+        };
+        let mut lock_path = path.clone().into_os_string();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "top-down save is already in use")
+            }
+            TryLockError::Error(error) => error,
+        })?;
+        Ok(Self {
+            path,
+            map,
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn load(&self, level: &Level) -> Result<(BTreeSet<String>, Inventory), Error> {
+        load_local(&self.path, &self.map, level)
+    }
+
+    pub(crate) fn save(
+        &self,
+        opened: &BTreeSet<String>,
+        inventory: &Inventory,
+    ) -> Result<(), Error> {
+        save_local(&self.path, &self.map, opened, inventory)
+    }
+}
+
+/// Generated IDs already encode the generator version and seed. Map version 1
+/// preserves the existing keys for both authored and generated worlds.
+pub(crate) fn save_key(level: &Level, generated: bool) -> String {
+    if generated && level.version == 1 {
+        level.id.clone()
+    } else {
+        format!("{}-v{}", level.id, level.version)
+    }
+}
+
+fn save_local(
     path: &Path,
     map: &str,
     opened: &BTreeSet<String>,
@@ -225,7 +295,7 @@ pub fn save_local(
     Ok(())
 }
 
-pub fn load_local(
+fn load_local(
     path: &Path,
     map: &str,
     level: &Level,
@@ -365,17 +435,42 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("topdown-local-test-{}-{nonce}", std::process::id()));
         let path = directory.join("local.json");
-        let level = Level::parse(crate::level::LOCAL_MAP).unwrap();
-        let (opened, mut inventory) = load_local(&path, "courtyard-v1", &level).unwrap();
-        assert!(opened.is_empty());
-        inventory.try_add(COIN, LOOT, limit).unwrap();
-        let opened = BTreeSet::from(["west-lockbox".into()]);
-        save_local(&path, "courtyard-v1", &opened, &inventory).unwrap();
+        let mut level = Level::parse(crate::level::LOCAL_MAP).unwrap();
+        let key = save_key(&level, false);
+        assert_eq!(key, "courtyard-v1");
+        // Seed an existing v1 save without depending on the current serializer.
+        fs::create_dir_all(&directory).unwrap();
+        let inventory_json = r#"{"version":1,"slots":[{"id":"coin","quantity":3},null,null,null,null,null,null,null]}"#;
+        fs::write(&path, format!(
+            r#"{{"version":1,"map":"courtyard-v1","opened":["west-lockbox"],"inventory":{inventory_json}}}"#
+        )).unwrap();
+        let save = SaveFile::open(&path, key.clone()).unwrap();
         assert_eq!(
-            load_local(&path, "courtyard-v1", &level).unwrap(),
+            SaveFile::open(&directory.join(".").join("local.json"), key.clone())
+                .err()
+                .expect("second writer should be rejected")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let (opened, mut inventory) = save.load(&level).unwrap();
+        assert!(opened.contains("west-lockbox"));
+        assert_eq!(inventory.slots()[0].as_ref().unwrap().quantity, LOOT);
+        inventory.try_add(COIN, LOOT, limit).unwrap();
+        save.save(&opened, &inventory).unwrap();
+        drop(save);
+        assert_eq!(
+            SaveFile::open(&path, key).unwrap().load(&level).unwrap(),
             (opened, inventory)
         );
-        assert!(load_local(&path, "another-map", &level).is_err());
+        level.version += 1;
+        assert!(
+            SaveFile::open(&path, save_key(&level, false))
+                .unwrap()
+                .load(&level)
+                .is_err()
+        );
+        let generated = crate::generation::generate_level(42).unwrap();
+        assert_eq!(save_key(&generated, true), "generated-v1-000000000000002a");
         let profile = directory.join("profile");
         write_profile(&profile, "first token").unwrap();
         assert_eq!(

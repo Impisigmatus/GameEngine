@@ -196,6 +196,19 @@ impl SceneInstance {
             .filter_map(move |&(child, parent)| (parent == Some(entity)).then_some(child))
     }
 
+    /// Forget entities removed from the world and detach surviving children
+    /// of removed parents. Surviving nodes keep their local transforms.
+    /// Call [Self::update_transforms] to publish the detached world matrices.
+    pub fn prune_despawned(&mut self, world: &World) {
+        self.nodes.retain(|_, entity| world.contains(*entity));
+        self.hierarchy.retain(|(entity, _)| world.contains(*entity));
+        for (_, parent) in &mut self.hierarchy {
+            if parent.is_some_and(|entity| !world.contains(entity)) {
+                *parent = None;
+            }
+        }
+    }
+
     /// Spawn a fresh instance and return its independent document ID mapping.
     /// The callback can only add game components to the new node.
     pub fn instantiate_prefab<T>(
@@ -405,6 +418,44 @@ mod tests {
         assert_eq!(
             world.get::<WorldTransform>(child),
             Some(&WorldTransform(expected))
+        );
+    }
+
+    #[test]
+    fn pruning_despawned_nodes_preserves_live_children() {
+        let document = SceneDocument::<u8>::from_json(
+            br#"{"version":1,"nodes":[
+                {"id":"root","local":{"position":[4,0,0]},"data":0},
+                {"id":"child","parent":"root","local":{"position":[1,0,0]},"data":0}
+            ]}"#,
+        )
+        .unwrap();
+        let prefab =
+            PrefabDocument::<u8>::from_json(br#"{"version":1,"nodes":[{"id":"prop","data":0}]}"#)
+                .unwrap();
+        let (mut world, mut scene) = document.instantiate(|_, _| {}).unwrap();
+        let root = scene.entity("root").unwrap();
+        let child = scene.entity("child").unwrap();
+        for _ in 0..8 {
+            let prop = scene
+                .instantiate_prefab(&mut world, &prefab, Some(child), |_, _| {})
+                .unwrap()["prop"];
+            assert!(world.despawn(prop));
+            scene.prune_despawned(&world);
+            assert_eq!(scene.hierarchy.len(), 2);
+            assert_eq!(scene.children(child).count(), 0);
+        }
+
+        assert!(world.despawn(root));
+        scene.prune_despawned(&world);
+        scene.update_transforms(&mut world).unwrap();
+        assert_eq!(scene.entity("root"), None);
+        assert_eq!(scene.parent(child), None);
+        assert_eq!(scene.children(root).count(), 0);
+        assert_eq!(scene.entity("child"), Some(child));
+        assert_eq!(
+            world.get::<WorldTransform>(child),
+            Some(&WorldTransform(Mat4::from_translation(Vec3::X)))
         );
     }
 

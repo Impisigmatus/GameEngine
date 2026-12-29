@@ -23,4 +23,4 @@ cargo build --locked -p game-engine
 cargo doc --locked -p game-engine --no-deps --open
 ```
 
-[Дорожная карта](ROADMAP.md)
+[Границы стабильного API](docs/stable-api.md) · [Дорожная карта](ROADMAP.md)

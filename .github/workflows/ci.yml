@@ -11,7 +11,10 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo +stable build --workspace --locked
+      - run: cargo +stable build --workspace --all-targets --locked
+      - run: cargo +stable doc --workspace --locked --no-deps
+      - name: Run headless examples
+        run: bash tools/ci/check-headless-examples.sh
       - name: Check platformer level export
         run: cargo +stable run --locked --package import-platformer -- --check
       - uses: actions/setup-go@v5
@@ -26,7 +29,7 @@ jobs:
           go build -o "$RUNNER_TEMP/topdown-server" ./cmd/topdown
       - run: cargo +stable test --workspace --locked
       - run: GAME_SERVER_BIN="$RUNNER_TEMP/game-server" cargo +stable test --locked -p game rust_and_go_exchange_protobuf -- --ignored
-      - run: TOPDOWN_SERVER_BIN="$RUNNER_TEMP/topdown-server" cargo +stable test --locked -p topdown two_clients_restore_private_inventory -- --ignored
+      - run: TOPDOWN_SERVER_BIN="$RUNNER_TEMP/topdown-server" cargo +stable test --locked -p topdown -- --ignored
 
       - name: Check external 2D client with Python peer
         run: |
@@ -34,6 +37,19 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/external-2d-python"
           "$RUNNER_TEMP/external-2d-python/bin/pip" install -r examples/external-2d/requirements.txt
           "$RUNNER_TEMP/external-2d-python/bin/python" examples/external-2d/check-peer.py
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --workspace --all-targets --locked
+      - run: cargo +stable build --locked --manifest-path examples/external-2d/Cargo.toml
+      - name: Run headless examples
+        shell: bash
+        run: bash tools/ci/check-headless-examples.sh
+      - name: Check platformer level export
+        run: cargo +stable run --locked --package import-platformer -- --check
 
   go:
     runs-on: ubuntu-latest

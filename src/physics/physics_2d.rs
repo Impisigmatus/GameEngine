@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::{Entity, Transform, Vec2, World};
+use crate::{Entity, Transform, Vec2, World, WorldTransform};
 
 /// An axis-aligned rectangle in world coordinates with positive area.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,7 +28,7 @@ impl Aabb2 {
     }
 }
 
-/// A centered box with positive local half-extents. Rotation is ignored.
+/// A centered box with positive local half-extents.
 #[derive(Clone, Copy, Debug)]
 pub struct Collider2d {
     half_extents: Vec2,
@@ -40,6 +40,7 @@ impl Collider2d {
             .then_some(Self { half_extents })
     }
 
+    /// Bounds for a local transform. Rotation is ignored.
     pub fn bounds(self, transform: &Transform) -> Option<Aabb2> {
         Self::bounds_at(
             transform.position.truncate(),
@@ -105,6 +106,9 @@ impl Default for Physics2d {
 impl Physics2d {
     /// Integrate one step. Entities need a transform, collider, and rigid body.
     /// Invalid or degenerate body geometry is skipped.
+    /// Static scene bodies use the axis-aligned enclosure of their composed
+    /// transform. Publish scene transforms before stepping. Dynamic bodies use
+    /// their local transform and should be simulated in world space.
     pub fn step(&self, world: &mut World, dt: Duration) {
         if dt.is_zero() {
             return;
@@ -119,12 +123,11 @@ impl Physics2d {
             ) else {
                 continue;
             };
-            let Some(bounds) = collider.bounds(transform) else {
-                continue;
-            };
             if body.dynamic {
-                dynamics.push((entity, *body, *transform, *collider));
-            } else {
+                if collider.bounds(transform).is_some() {
+                    dynamics.push((entity, *body, *transform, *collider));
+                }
+            } else if let Some(bounds) = static_bounds(world, entity, *collider, transform) {
                 statics.push((entity, bounds));
             }
         }
@@ -152,6 +155,8 @@ impl Physics2d {
 
     /// Cast a ray in world units against all valid colliders, including those
     /// with no rigid body. Distance is independent of direction magnitude.
+    /// Static and collider-only scene entities use their published world
+    /// transforms. Dynamic bodies use the same local bounds as the simulation.
     pub fn raycast(
         &self,
         world: &World,
@@ -174,7 +179,15 @@ impl Physics2d {
         world
             .query::<Collider2d>()
             .filter_map(|(entity, collider)| {
-                let bounds = collider.bounds(world.get::<Transform>(entity)?)?;
+                let transform = world.get::<Transform>(entity)?;
+                let bounds = if world
+                    .get::<RigidBody2d>(entity)
+                    .is_some_and(|body| body.dynamic)
+                {
+                    collider.bounds(transform)?
+                } else {
+                    static_bounds(world, entity, *collider, transform)?
+                };
                 let (distance, normal) = intersect_ray(bounds, origin, direction, max_distance)?;
                 let point = origin + direction * distance;
                 point.is_finite().then_some(RayHit2d {
@@ -190,6 +203,35 @@ impl Physics2d {
                     .then(a.entity.cmp(&b.entity))
             })
     }
+}
+
+fn static_bounds(
+    world: &World,
+    entity: Entity,
+    collider: Collider2d,
+    transform: &Transform,
+) -> Option<Aabb2> {
+    let Some(WorldTransform(matrix)) = world.get::<WorldTransform>(entity) else {
+        return collider.bounds(transform);
+    };
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for sign in [
+        Vec2::ONE,
+        -Vec2::ONE,
+        Vec2::new(1.0, -1.0),
+        Vec2::new(-1.0, 1.0),
+    ] {
+        let corner = matrix
+            .transform_point3((collider.half_extents * sign).extend(0.0))
+            .truncate();
+        if !corner.is_finite() {
+            return None;
+        }
+        min = min.min(corner);
+        max = max.max(corner);
+    }
+    Aabb2::new(min, max)
 }
 
 fn advance(
@@ -357,6 +399,46 @@ mod tests {
         assert!(Aabb2::new(Vec2::ZERO, Vec2::Y).is_none());
         assert!(Collider2d::new(Vec2::NAN).is_none());
         assert!(!bounds.overlaps(Aabb2::new(Vec2::new(5.0, 2.0), Vec2::new(6.0, 3.0)).unwrap()));
+    }
+
+    #[test]
+    fn static_child_uses_composed_bounds_for_rays_and_collisions() {
+        let scene = crate::SceneDocument::<bool>::from_json(
+            br#"{"version":1,"nodes":[
+                {"id":"root","local":{"position":[4,-1,0],"scale":[2,3,1]},"data":false},
+                {"id":"floor","parent":"root","local":{"position":[1,0,0]},"data":true}
+            ]}"#,
+        )
+        .unwrap();
+        let (mut world, instance) = scene
+            .instantiate(|components, &floor| {
+                if floor {
+                    components.insert(RigidBody2d::static_body()).unwrap();
+                    components
+                        .insert(Collider2d::new(Vec2::new(0.5, 0.25)).unwrap())
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        let origin = Vec2::new(6.75, 2.0);
+        let physics = Physics2d::default();
+        let hit = physics.raycast(&world, origin, -Vec2::Y, 8.0).unwrap();
+        assert_eq!(Some(hit.entity), instance.entity("floor"));
+        assert_near(hit.point, Vec2::new(origin.x, -0.25));
+        assert!(physics.raycast(&world, Vec2::Y, -Vec2::Y, 8.0).is_none());
+
+        let id = spawn(
+            &mut world,
+            origin,
+            Vec2::splat(0.25),
+            RigidBody2d::dynamic(),
+        );
+        physics.step(&mut world, Duration::from_secs(1));
+        assert_near(
+            world.get::<Transform>(id).unwrap().position.truncate(),
+            Vec2::new(origin.x, 0.0),
+        );
+        assert_eq!(world.get::<RigidBody2d>(id).unwrap().velocity, Vec2::ZERO);
     }
 
     #[test]

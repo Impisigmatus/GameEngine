@@ -351,6 +351,9 @@ func main() {
 	defer stop()
 	listener, err := net.Listen("tcp", *address)
 	if err != nil {
+		if saves != nil {
+			err = errors.Join(err, saves.close())
+		}
 		log.Fatal(err)
 	}
 	if tlsConfig != nil {
@@ -360,7 +363,7 @@ func main() {
 	fmt.Printf("Listening on %s\n", listener.Addr())
 	err = serve(ctx, listener, scene, opened, saves, rates)
 	if saves != nil {
-		saves.close()
+		err = errors.Join(err, saves.close())
 	}
 	if err != nil {
 		log.Fatal(err)

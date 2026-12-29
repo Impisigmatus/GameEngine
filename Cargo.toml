@@ -1,7 +1,10 @@
 [package]
 name = "game-engine"
-version = "0.1.0"
+version = "1.0.1"
 edition = "2024"
+description = "A desktop 2D game engine with ECS, rendering, audio, and networking"
+repository = "https://github.com/Impisigmatus/GameEngine"
+readme = "README.md"
 
 [workspace]
 members = ["examples/game", "examples/topdown", "tools/import-platformer"]

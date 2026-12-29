@@ -1,0 +1,15 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Import platformer levels",
+            "type": "process",
+            "command": "cargo",
+            "args": ["run", "--locked", "--package", "import-platformer"],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": ["$rustc"]
+        }
+    ]
+}

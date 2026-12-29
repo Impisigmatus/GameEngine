@@ -90,7 +90,11 @@ func TestGeneratedSaveIdentityAndSeparateNamespaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	const chest = "chest-4-4"
-	if len(opened) != 0 || writer.path != filepath.Join(root, scene.id, "world.json") {
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opened) != 0 || writer.path != filepath.Join(resolvedRoot, scene.id, "world.json") {
 		t.Fatalf("authored and generated saves share state: %v", opened)
 	}
 	writer.enqueue(map[string]bool{chest: true}, nil)

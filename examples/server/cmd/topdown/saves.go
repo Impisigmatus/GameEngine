@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -29,7 +30,9 @@ type worldSaves struct {
 	scene    level
 	updates  chan worldChanges
 	profiles map[string]inventory
-	done     chan struct{}
+	done     chan error
+	lock     *os.File
+	write    func(string, worldChanges) error
 }
 
 func openWorldSaves(dir string, scene level) (*worldSaves, map[string]bool, error) {
@@ -43,12 +46,39 @@ func openWorldSaves(dir string, scene level) (*worldSaves, map[string]bool, erro
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, nil, err
 	}
-	path := filepath.Join(dir, "world.json")
-	profiles := make(map[string]inventory)
-	if err := loadChanges(path, scene, opened, profiles); err != nil {
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
 		return nil, nil, err
 	}
-	writer := &worldSaves{path: path, scene: scene, updates: make(chan worldChanges, 1), profiles: profiles, done: make(chan struct{})}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	path := filepath.Join(dir, "world.json")
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, err
+	}
+	// The sidecar stays in place after closing so all writers lock the same file.
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := lockSave(lock); err != nil {
+		lock.Close()
+		return nil, nil, fmt.Errorf("lock top-down save %q: %w", path, err)
+	}
+	profiles := make(map[string]inventory)
+	if err := loadChanges(path, scene, opened, profiles); err != nil {
+		unlockSave(lock)
+		lock.Close()
+		return nil, nil, err
+	}
+	writer := &worldSaves{
+		path: path, scene: scene, updates: make(chan worldChanges, 1), profiles: profiles,
+		done: make(chan error, 1), lock: lock, write: writeChanges,
+	}
 	go writer.run()
 	return writer, opened, nil
 }
@@ -128,36 +158,38 @@ func (s *worldSaves) enqueue(opened map[string]bool, profiles map[string]invento
 	s.updates <- worldChanges{Version: saveVersion, MapID: s.scene.id, MapVersion: s.scene.version, Generation: s.scene.generation, Opened: ids, Profiles: maps.Clone(profiles)}
 }
 
-func (s *worldSaves) close() {
+func (s *worldSaves) close() error {
 	close(s.updates)
-	<-s.done
+	err := <-s.done
+	return errors.Join(err, unlockSave(s.lock), s.lock.Close())
 }
 
 func (s *worldSaves) run() {
-	defer close(s.done)
 	retry := time.NewTicker(2 * time.Second)
 	defer retry.Stop()
 	var pending *worldChanges
-	flush := func() {
-		if pending != nil {
-			if err := writeChanges(s.path, *pending); err != nil {
-				log.Printf("Could not save top-down world: %v", err)
-			} else {
-				pending = nil
-			}
+	flush := func() error {
+		if pending == nil {
+			return nil
 		}
+		if err := s.write(s.path, *pending); err != nil {
+			return fmt.Errorf("write top-down save %q: %w", s.path, err)
+		}
+		pending = nil
+		return nil
 	}
 	for {
 		select {
 		case data, ok := <-s.updates:
 			if !ok {
-				flush()
+				s.done <- flush()
 				return
 			}
 			pending = &data
-			flush()
 		case <-retry.C:
-			flush()
+		}
+		if err := flush(); err != nil {
+			log.Print(err)
 		}
 	}
 }

@@ -1,0 +1,369 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Multiplayer: Server + 2 Clients",
+            "preLaunchTask": "Import platformer levels",
+            "type": "go",
+            "request": "launch",
+            "mode": "debug",
+            "program": "${workspaceFolder}/examples/server",
+            "cwd": "${workspaceFolder}/examples/server",
+            "args": [
+                "-listen",
+                "127.0.0.1:7777"
+            ],
+            "console": "internalConsole",
+            "serverReadyAction": {
+                "pattern": "Listening on 127\\.0\\.0\\.1:7777\\b",
+                "action": "startDebugging",
+                "name": "Multiplayer Clients"
+            },
+            "outputMode": "remote"
+        },
+        {
+            "name": "Game",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "game",
+                    "--bin",
+                    "game"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/game"
+        },
+        {
+            "name": "Game (Network)",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "game",
+                    "--bin",
+                    "game"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/game",
+            "args": [
+                "--server",
+                "127.0.0.1:7777"
+            ]
+        },
+        {
+            "name": "Server",
+            "preLaunchTask": "Import platformer levels",
+            "type": "go",
+            "request": "launch",
+            "mode": "debug",
+            "program": "${workspaceFolder}/examples/server",
+            "cwd": "${workspaceFolder}/examples/server",
+            "args": [
+                "-listen",
+                "127.0.0.1:7777"
+            ]
+        },
+        {
+            "name": "Player 1",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "game",
+                    "--bin",
+                    "game"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/game",
+            "args": [
+                "--server",
+                "127.0.0.1:7777",
+                "--title",
+                "Player 1"
+            ]
+        },
+        {
+            "name": "Player 2",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "game",
+                    "--bin",
+                    "game"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/game",
+            "args": [
+                "--server",
+                "127.0.0.1:7777",
+                "--title",
+                "Player 2"
+            ]
+        },
+        {
+            "name": "Top-down",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "topdown",
+                    "--bin",
+                    "topdown"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/topdown",
+            "args": [
+                "--save",
+                "${workspaceFolder}/.vscode/topdown-profiles/courtyard-local.json"
+            ]
+        },
+        {
+            "name": "Top-down Player 1",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "topdown",
+                    "--bin",
+                    "topdown"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/topdown",
+            "args": [
+                "--server",
+                "127.0.0.1:7778",
+                "--title",
+                "Top-down Player 1",
+                "--profile",
+                "${workspaceFolder}/.vscode/topdown-profiles/courtyard-player-1.token"
+            ]
+        },
+        {
+            "name": "Top-down Generated Player 1",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "topdown",
+                    "--bin",
+                    "topdown"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/topdown",
+            "args": [
+                "--server",
+                "127.0.0.1:7778",
+                "--title",
+                "Top-down Generated Player 1",
+                "--profile",
+                "${workspaceFolder}/.vscode/topdown-profiles/generated-42-player-1.token"
+            ]
+        },
+        {
+            "name": "Top-down Player 2",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "topdown",
+                    "--bin",
+                    "topdown"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/topdown",
+            "args": [
+                "--server",
+                "127.0.0.1:7778",
+                "--title",
+                "Top-down Player 2",
+                "--profile",
+                "${workspaceFolder}/.vscode/topdown-profiles/courtyard-player-2.token"
+            ]
+        },
+        {
+            "name": "Top-down Generated Player 2",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "topdown",
+                    "--bin",
+                    "topdown"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/topdown",
+            "args": [
+                "--server",
+                "127.0.0.1:7778",
+                "--title",
+                "Top-down Generated Player 2",
+                "--profile",
+                "${workspaceFolder}/.vscode/topdown-profiles/generated-42-player-2.token"
+            ]
+        },
+        {
+            "name": "Top-down: Server + 2 Clients",
+            "type": "go",
+            "request": "launch",
+            "mode": "debug",
+            "program": "${workspaceFolder}/examples/server/cmd/topdown",
+            "cwd": "${workspaceFolder}/examples/server",
+            "args": [
+                "-listen",
+                "127.0.0.1:7778"
+            ],
+            "console": "internalConsole",
+            "outputMode": "remote",
+            "serverReadyAction": {
+                "pattern": "Listening on 127\\.0\\.0\\.1:7778\\b",
+                "action": "startDebugging",
+                "name": "Top-down Clients"
+            }
+        },
+        {
+            "name": "Top-down: Generated (Seed 42)",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "topdown",
+                    "--bin",
+                    "topdown"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/topdown",
+            "args": [
+                "--seed",
+                "42",
+                "--save",
+                "${workspaceFolder}/.vscode/topdown-profiles/generated-42-local.json"
+            ]
+        },
+        {
+            "name": "Top-down: Generated Server + 2 Clients",
+            "type": "go",
+            "request": "launch",
+            "mode": "debug",
+            "program": "${workspaceFolder}/examples/server/cmd/topdown",
+            "cwd": "${workspaceFolder}/examples/server",
+            "args": [
+                "-listen",
+                "127.0.0.1:7778",
+                "-seed",
+                "42"
+            ],
+            "console": "internalConsole",
+            "outputMode": "remote",
+            "serverReadyAction": {
+                "pattern": "Listening on 127\\.0\\.0\\.1:7778\\b",
+                "action": "startDebugging",
+                "name": "Top-down Generated Clients"
+            }
+        },
+        {
+            "name": "Top-down: Fast Day",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--package",
+                    "topdown",
+                    "--bin",
+                    "topdown"
+                ]
+            },
+            "cwd": "${workspaceFolder}/examples/topdown",
+            "args": [
+                "--clock-rate",
+                "3600",
+                "--sim-rate",
+                "1",
+                "--save",
+                "${workspaceFolder}/.vscode/topdown-profiles/courtyard-local.json"
+            ]
+        },
+        {
+            "name": "Top-down: Fast Day Server + 2 Clients",
+            "type": "go",
+            "request": "launch",
+            "mode": "debug",
+            "program": "${workspaceFolder}/examples/server/cmd/topdown",
+            "cwd": "${workspaceFolder}/examples/server",
+            "args": [
+                "-listen",
+                "127.0.0.1:7778",
+                "-clock-rate",
+                "3600",
+                "-sim-rate",
+                "1"
+            ],
+            "console": "internalConsole",
+            "outputMode": "remote",
+            "serverReadyAction": {
+                "pattern": "Listening on 127\\.0\\.0\\.1:7778\\b",
+                "action": "startDebugging",
+                "name": "Top-down Clients"
+            }
+        }
+    ],
+    "compounds": [
+        {
+            "name": "Multiplayer Clients",
+            "configurations": [
+                "Player 1",
+                "Player 2"
+            ],
+            "stopAll": true
+        },
+        {
+            "name": "Top-down Clients",
+            "configurations": [
+                "Top-down Player 1",
+                "Top-down Player 2"
+            ],
+            "stopAll": true
+        },
+        {
+            "name": "Top-down Generated Clients",
+            "configurations": [
+                "Top-down Generated Player 1",
+                "Top-down Generated Player 2"
+            ],
+            "stopAll": true
+        }
+    ]
+}

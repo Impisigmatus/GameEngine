@@ -1,4 +1,24 @@
-//! Window management, input, and rendering for desktop games.
+//! A desktop 2D game engine with a fixed-step runtime, ECS, and rendering.
+//!
+//! Implement [`Game`] and run it with [`Engine`] to open a window and receive
+//! input. [`World`] and [`Schedule`] are usable independently of the runtime.
+//! [`AssetStore`] loads resources, [`SceneDocument`] describes a world, and
+//! [`Renderer`] draws sprites, tilemaps, lighting, and UI.
+//!
+//! [`TcpConnection`] frames application messages. Use [`SessionWorker`] for a
+//! cancellable background session and [`SnapshotBuffer`] for playback of
+//! decoded snapshots. Each application defines its gameplay protocol.
+//!
+//! ```
+//! use game_engine::{Transform, Vec3, World};
+//!
+//! let mut world = World::new();
+//! let player = world.spawn();
+//! world.insert(player, Transform::default())?;
+//! world.get_mut::<Transform>(player).unwrap().position = Vec3::X;
+//! assert_eq!(world.get::<Transform>(player).unwrap().position, Vec3::X);
+//! # Ok::<(), game_engine::EntityError>(())
+//! ```
 
 mod assets;
 mod audio;
