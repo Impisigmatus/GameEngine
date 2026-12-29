@@ -82,7 +82,7 @@ func TestGeneratedSaveIdentityAndSeparateNamespaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authoredWriter.enqueue(map[string]bool{"west-lockbox": true})
+	authoredWriter.enqueue(map[string]bool{"west-lockbox": true}, nil)
 	authoredWriter.close()
 
 	writer, opened, err := openWorldSaves(root, scene)
@@ -93,7 +93,7 @@ func TestGeneratedSaveIdentityAndSeparateNamespaces(t *testing.T) {
 	if len(opened) != 0 || writer.path != filepath.Join(root, scene.id, "world.json") {
 		t.Fatalf("authored and generated saves share state: %v", opened)
 	}
-	writer.enqueue(map[string]bool{chest: true})
+	writer.enqueue(map[string]bool{chest: true}, nil)
 	writer.close()
 
 	writer, opened, err = openWorldSaves(root, scene)
@@ -110,7 +110,7 @@ func TestGeneratedSaveIdentityAndSeparateNamespaces(t *testing.T) {
 	for _, key := range []generationKey{{Seed: 43, Version: 1}, {Seed: 42, Version: 2}} {
 		incompatible := scene
 		incompatible.generation = &key
-		if err := loadChanges(writer.path, incompatible, make(map[string]bool)); err == nil {
+		if err := loadChanges(writer.path, incompatible, make(map[string]bool), nil); err == nil {
 			t.Fatalf("accepted save with incompatible generation key %+v", key)
 		}
 	}

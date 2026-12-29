@@ -1,3 +1,6 @@
+mod inventory;
+pub use inventory::InventoryGrid;
+
 use crate::{InputButton, InputState, MouseButton, PhysicalSize, TextRun, Vec2};
 
 /// Stable identifier for an interactive widget. IDs must be unique within a frame.

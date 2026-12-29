@@ -1,16 +1,17 @@
 use std::{
     io,
     net::SocketAddr,
+    path::PathBuf,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use game_engine::{SessionWorker, TcpConnection};
 
-use crate::chunks::MapLayout;
+use crate::{chunks::MapLayout, inventory, tls::ServerTls};
 use prost::Message;
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time,
 };
 
@@ -18,9 +19,9 @@ pub(crate) mod protocol {
     include!(concat!(env!("OUT_DIR"), "/game.topdown.v1.rs"));
 }
 
-use protocol::{Hello, Input, Packet, Snapshot, Welcome, packet::Body};
+use protocol::{Hello, Input, InventoryCommand, Packet, Snapshot, Welcome, packet::Body};
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -29,26 +30,46 @@ pub(crate) struct Network {
     pub(crate) snapshots: watch::Receiver<Option<Snapshot>>,
     pub(crate) worker: SessionWorker,
     pub(crate) input: watch::Sender<Option<(Input, Instant)>>,
+    pub(crate) inventory_commands: mpsc::Sender<InventoryCommand>,
 }
 
 impl Network {
+    #[cfg(test)]
     pub(crate) fn start(address: SocketAddr) -> io::Result<(Self, JoinHandle<()>)> {
+        Self::connect(address, None, None)
+    }
+
+    pub(crate) fn connect(
+        address: SocketAddr,
+        tls: Option<ServerTls>,
+        profile: Option<PathBuf>,
+    ) -> io::Result<(Self, JoinHandle<()>)> {
+        if profile.is_some() && tls.is_none() && !address.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a remote profile requires TLS",
+            ));
+        }
         let (welcomed, welcome) = oneshot::channel();
         let (updated, snapshots) = watch::channel(None);
         let (input, commands) = watch::channel(None);
-        let (worker, thread) =
-            SessionWorker::spawn("topdown-network", move |stopped| async move {
+        let (inventory_commands, inventory_rx) = mpsc::channel(1);
+        let (worker, thread) = SessionWorker::spawn(
+            "topdown-network",
+            move |stopped| async move {
                 tokio::select! {
-                    result = session(address, welcomed, updated, commands) => result,
+                    result = session(address, (tls, profile), welcomed, updated, commands, inventory_rx) => result,
                     _ = stopped => Ok(()),
                 }
-            })?;
+            },
+        )?;
         Ok((
             Self {
                 welcome,
                 snapshots,
                 worker,
                 input,
+                inventory_commands,
             },
             thread,
         ))
@@ -72,19 +93,62 @@ async fn receive(connection: &mut TcpConnection) -> io::Result<Body> {
 
 async fn session(
     address: SocketAddr,
+    (tls, profile): (Option<ServerTls>, Option<PathBuf>),
     welcome: oneshot::Sender<Welcome>,
     snapshots: watch::Sender<Option<Snapshot>>,
     input: watch::Receiver<Option<(Input, Instant)>>,
+    mut inventory_commands: mpsc::Receiver<InventoryCommand>,
 ) -> io::Result<()> {
-    let mut connection = time::timeout(TIMEOUT, TcpConnection::connect(address)).await??;
+    let bad_profile =
+        || io::Error::new(io::ErrorKind::InvalidData, "invalid top-down profile token");
+    let valid_token = |token: &str| {
+        token.len() == 64
+            && token
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let resume_token = if let Some(path) = &profile {
+        match std::fs::read_to_string(path) {
+            Ok(token) if valid_token(&token) => token,
+            Ok(_) => return Err(bad_profile()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        }
+    } else {
+        String::new()
+    };
+    let mut connection = time::timeout(TIMEOUT, async {
+        match tls {
+            Some(tls) => tls.connect(address).await,
+            None => TcpConnection::connect(address).await,
+        }
+    })
+    .await??;
     time::timeout(
         TIMEOUT,
-        send(&mut connection, Body::Hello(Hello { version: VERSION })),
+        send(
+            &mut connection,
+            Body::Hello(Hello {
+                version: VERSION,
+                resume_token: resume_token.clone(),
+                request_profile: profile.is_some(),
+            }),
+        ),
     )
     .await??;
     let layout = match time::timeout(TIMEOUT, receive(&mut connection)).await?? {
         Body::Welcome(message) if message.version == VERSION && message.player_id != 0 => {
             let layout = MapLayout::from_welcome(&message)?;
+            if let Some(path) = &profile {
+                if !valid_token(&message.resume_token)
+                    || (!resume_token.is_empty() && resume_token != message.resume_token)
+                {
+                    return Err(bad_profile());
+                }
+                if resume_token.is_empty() {
+                    inventory::write_profile(path, &message.resume_token)?;
+                }
+            }
             let _ = welcome.send(message);
             layout
         }
@@ -105,9 +169,15 @@ async fn session(
                     .map_or_else(Input::default, |(command, _)| command);
                 time::timeout(TIMEOUT, send(&mut connection, Body::Input(command))).await??;
             }
+            Some(command) = inventory_commands.recv() => {
+                time::timeout(TIMEOUT, send(&mut connection, Body::InventoryCommand(command))).await??;
+            }
             packet = receive(&mut connection) => match packet? {
                 Body::Snapshot(snapshot) if snapshot.players.len() <= 32 => {
                     layout.validate_chunks(&snapshot.chunks)?;
+                    inventory::decode(snapshot.inventory.as_ref().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing top-down inventory")
+                    })?)?;
                     if !snapshot.clock.as_ref().is_some_and(crate::clock::valid) {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid top-down clock"));
                     }
@@ -378,6 +448,99 @@ mod tests {
             .flat_map(|chunk| &chunk.chests)
             .find(|chest| chest.id == "west-lockbox")
             .map(|chest| chest.opened)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go top-down binary at TOPDOWN_SERVER_BIN"]
+    async fn two_clients_restore_private_inventory() {
+        let binary = std::env::var_os("TOPDOWN_SERVER_BIN").expect("set TOPDOWN_SERVER_BIN");
+        let directory = SaveDir::new();
+        let (_server, address) = launch(&binary, &directory.0).await;
+        let first_profile = directory.0.join("first.profile");
+        let second_profile = directory.0.join("second.profile");
+        let (mut first, first_worker) =
+            Network::connect(address, None, Some(first_profile.clone())).unwrap();
+        time::timeout(TIMEOUT, &mut first.welcome)
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut second, second_worker) =
+            Network::connect(address, None, Some(second_profile.clone())).unwrap();
+        let second_welcome = time::timeout(TIMEOUT, &mut second.welcome)
+            .await
+            .unwrap()
+            .unwrap();
+        drive_until(
+            &mut second,
+            Input {
+                x: 0,
+                y: 1,
+                interact: 0,
+            },
+            |snapshot| {
+                snapshot
+                    .players
+                    .iter()
+                    .any(|player| player.id == second_welcome.player_id && player.y >= 0.21)
+            },
+        )
+        .await;
+
+        let pick_up = Input {
+            x: 0,
+            y: 0,
+            interact: 1,
+        };
+        first.input.send_replace(Some((pick_up, Instant::now())));
+        second.input.send_replace(Some((pick_up, Instant::now())));
+        let first_snapshot =
+            wait_for_snapshot(&mut first, |snapshot| chest_open(snapshot) == Some(true)).await;
+        let second_snapshot =
+            wait_for_snapshot(&mut second, |snapshot| chest_open(snapshot) == Some(true)).await;
+        let total = |snapshot: &Snapshot| -> u32 {
+            snapshot
+                .inventory
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .map(|slot| slot.quantity)
+                .sum()
+        };
+        assert_eq!(total(&first_snapshot) + total(&second_snapshot), 3);
+        let (mut winner, winner_worker, profile, mut other, other_worker) =
+            if total(&first_snapshot) == 3 {
+                (first, first_worker, first_profile, second, second_worker)
+            } else {
+                (second, second_worker, second_profile, first, first_worker)
+            };
+        winner
+            .inventory_commands
+            .send(inventory::encode(
+                1,
+                game_engine::InventoryCommand::Move { from: 0, to: 1 },
+            ))
+            .await
+            .unwrap();
+        let moved = wait_for_snapshot(&mut winner, |snapshot| {
+            snapshot.inventory.as_ref().unwrap().sequence == 1
+        })
+        .await;
+        let moved = moved.inventory.unwrap();
+        assert!(moved.accepted);
+        assert_eq!(moved.slots[0].index, 1);
+        assert_eq!(moved.slots[0].quantity, 3);
+        drop(winner);
+        winner_worker.join().unwrap();
+        wait_for_snapshot(&mut other, |snapshot| snapshot.players.len() == 1).await;
+
+        let (mut rejoined, rejoined_worker) =
+            Network::connect(address, None, Some(profile)).unwrap();
+        let restored = wait_for_snapshot(&mut rejoined, |snapshot| total(snapshot) == 3).await;
+        assert_eq!(restored.inventory.unwrap().slots, moved.slots);
+        drop((rejoined, other));
+        rejoined_worker.join().unwrap();
+        other_worker.join().unwrap();
     }
 
     #[tokio::test]

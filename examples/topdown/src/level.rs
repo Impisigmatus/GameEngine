@@ -51,6 +51,10 @@ pub(crate) struct Level {
 }
 
 impl Level {
+    pub(crate) fn has_chest(&self, id: &str) -> bool {
+        self.chests.values().flatten().any(|chest| chest.id == id)
+    }
+
     pub(crate) fn parse(data: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         Self::from_document(serde_json::from_slice(data)?)
     }

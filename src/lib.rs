@@ -24,6 +24,7 @@ pub use runtime::input::{
     PhysicalSize,
 };
 pub use world::ecs::{Entity, EntityError, Schedule, Velocity, World, movement_system};
+pub use world::inventory::{Inventory, InventoryCommand, InventoryError, ItemId, ItemStack};
 
 pub use math::{Mat4, OrthographicCamera, Quat, Transform, Vec2, Vec3};
 pub use physics::physics_2d::{Aabb2, Collider2d, Physics2d, RayHit2d, RigidBody2d};
@@ -44,8 +45,8 @@ pub use network::snapshot::{SnapshotBuffer, SnapshotPair};
 pub use network::{MAX_MESSAGE_SIZE, TcpConnection};
 
 pub use ui::{
-    UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel, UiRect, UiResponse, UiState,
-    logical_viewport,
+    InventoryGrid, UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel, UiRect, UiResponse,
+    UiState, logical_viewport,
 };
 
 pub use render::render_2d::tilemap::{TileLayer, TileSet, Tilemap, TilemapDraw, TilemapError};

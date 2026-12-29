@@ -10,10 +10,15 @@ message Packet {
     Welcome welcome = 2;
     Input input = 3;
     Snapshot snapshot = 4;
+    InventoryCommand inventory_command = 5;
   }
 }
 
-message Hello { uint32 version = 1; }
+message Hello {
+  uint32 version = 1;
+  string resume_token = 2;
+  bool request_profile = 3;
+}
 message Welcome {
   uint32 version = 1;
   uint64 player_id = 2;
@@ -23,6 +28,7 @@ message Welcome {
   uint32 width = 6;
   uint32 height = 7;
   uint32 chunk_size = 8;
+  string resume_token = 9;
 }
 message Input {
   sint32 x = 1;
@@ -52,6 +58,7 @@ message Snapshot {
   repeated Chunk chunks = 3;
   repeated Npc npcs = 4;
   WorldClock clock = 5;
+  InventoryState inventory = 6;
 }
 
 message WorldClock {
@@ -65,4 +72,32 @@ message Npc {
   float y = 3;
   bool waiting = 4;
   bool resting = 5;
+}
+
+message InventorySlot {
+  uint32 index = 1;
+  string item_id = 2;
+  uint32 quantity = 3;
+}
+
+message InventoryState {
+  repeated InventorySlot slots = 1;
+  uint64 sequence = 2;
+  bool accepted = 3;
+}
+
+enum InventoryOperation {
+  INVENTORY_OPERATION_UNSPECIFIED = 0;
+  INVENTORY_OPERATION_MOVE = 1;
+  INVENTORY_OPERATION_SWAP = 2;
+  INVENTORY_OPERATION_SPLIT = 3;
+  INVENTORY_OPERATION_MERGE = 4;
+}
+
+message InventoryCommand {
+  uint64 sequence = 1;
+  InventoryOperation operation = 2;
+  uint32 source = 3;
+  uint32 destination = 4;
+  uint32 quantity = 5;
 }

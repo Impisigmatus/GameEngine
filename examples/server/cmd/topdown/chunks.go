@@ -188,20 +188,18 @@ func (s *simulation) openNearby(player *actor) {
 			}
 		}
 	}
-	if selected == "" {
+	if selected == "" || !player.inventory.tryAdd(chestItem, chestQuantity) {
 		return
 	}
 	if s.opened == nil {
 		s.opened = make(map[string]bool)
 	}
 	s.opened[selected] = true
-	if s.saves != nil {
-		s.saves.enqueue(s.opened)
-	}
+	s.saveInventory(player)
 }
 
 func (s *simulation) snapshotFor(player *actor, players []*actor) *protocol.Snapshot {
-	snapshot := &protocol.Snapshot{Tick: s.tick, Clock: s.clock.reading()}
+	snapshot := &protocol.Snapshot{Tick: s.tick, Clock: s.clock.reading(), Inventory: player.inventorySnapshot()}
 	visible := make(map[chunkCoord]bool)
 	for _, coord := range s.level.area(s.level.chunkAt(player.p)) {
 		chunk := s.active[coord]

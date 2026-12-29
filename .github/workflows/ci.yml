@@ -23,8 +23,10 @@ jobs:
         run: |
           python3 -c 'import json, pathlib; print(json.dumps({"Replace": {str(pathlib.Path("levels/platformer.v1.json").resolve()): str(pathlib.Path("testdata/platformer.v1.json").resolve())}}))' > "$RUNNER_TEMP/platformer-overlay.json"
           go build -overlay "$RUNNER_TEMP/platformer-overlay.json" -o "$RUNNER_TEMP/game-server" .
+          go build -o "$RUNNER_TEMP/topdown-server" ./cmd/topdown
       - run: cargo +stable test --workspace --locked
       - run: GAME_SERVER_BIN="$RUNNER_TEMP/game-server" cargo +stable test --locked -p game rust_and_go_exchange_protobuf -- --ignored
+      - run: TOPDOWN_SERVER_BIN="$RUNNER_TEMP/topdown-server" cargo +stable test --locked -p topdown two_clients_restore_private_inventory -- --ignored
 
       - name: Check external 2D client with Python peer
         run: |

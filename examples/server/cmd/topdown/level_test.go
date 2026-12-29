@@ -110,7 +110,7 @@ func TestWorldChangesPersistAndRejectWrongMapVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	opened["west-lockbox"] = true
-	saves.enqueue(opened)
+	saves.enqueue(opened, nil)
 	saves.close()
 	saves, restored, err := openWorldSaves(dir, scene)
 	if err != nil {

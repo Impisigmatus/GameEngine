@@ -1,20 +1,23 @@
 mod chunks;
 mod clock;
 mod generation;
+mod inventory;
 mod level;
 mod network;
 mod npc;
+mod tls;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
 use game_engine::{
     AmbientLight2d, AssetId, AssetStore, Camera2d, Context, Engine, Entity, Game, InputButton,
-    KeyCode, Lighting2d, ParticleSystem2d, Renderer, Sprite, SpriteFrame, TextRun, TileSet,
-    TilemapDraw, Transform, UiFrame, UiItem, UiResponse, Vec2, World, move_top_down,
+    Inventory, InventoryCommand, KeyCode, Lighting2d, ParticleSystem2d, Renderer, Sprite,
+    SpriteFrame, TextRun, TileSet, TilemapDraw, Transform, UiFrame, UiItem, UiResponse, Vec2,
+    World, logical_viewport, move_top_down,
 };
 
 use chunks::{ChunkCoord, ChunkView, INTERACTION_RADIUS, MapLayout};
@@ -98,6 +101,11 @@ struct TopDown {
     local_center: Option<ChunkCoord>,
     chunks: ChunkView,
     opened: BTreeSet<String>,
+    inventory: Inventory,
+    inventory_ui: inventory::InventoryUi,
+    inventory_sequence: u64,
+    pending_inventory: Option<u64>,
+    local_save: Option<(PathBuf, String)>,
     chests: BTreeMap<String, Entity>,
     interact: u64,
     world: World,
@@ -248,9 +256,88 @@ impl TopDown {
             })
             .filter(|(_, distance)| *distance <= INTERACTION_RADIUS.powi(2))
             .min_by(|(_, a), (_, b)| a.total_cmp(b));
-        if let Some((chest, _)) = nearest {
-            self.opened.insert(chest.id.clone());
+        let Some((chest, _)) = nearest else {
+            return;
+        };
+        let mut inventory = self.inventory.clone();
+        if inventory
+            .try_add(inventory::COIN, inventory::LOOT, inventory::limit)
+            .is_err()
+        {
+            self.inventory_ui.status = "INVENTORY FULL";
+            return;
+        }
+        let mut opened = self.opened.clone();
+        opened.insert(chest.id.clone());
+        if self.persist_inventory(&opened, &inventory) {
+            self.inventory = inventory;
+            self.opened = opened;
             self.local_center = None;
+            self.inventory_ui.status = "COINS PICKED UP";
+        }
+    }
+
+    fn persist_inventory(&mut self, opened: &BTreeSet<String>, inventory: &Inventory) -> bool {
+        if let Some((path, map)) = &self.local_save
+            && let Err(error) = inventory::save_local(path, map, opened, inventory)
+        {
+            eprintln!("Could not save top-down inventory: {error}");
+            self.inventory_ui.status = "COULD NOT SAVE INVENTORY";
+            return false;
+        }
+        true
+    }
+
+    fn inventory_command(&mut self, command: InventoryCommand) {
+        if let Some(network) = &self.network {
+            if self.pending_inventory.is_none()
+                && self.own.is_some()
+                && let Some(sequence) = self.inventory_sequence.checked_add(1)
+                && network
+                    .inventory_commands
+                    .try_send(inventory::encode(sequence, command))
+                    .is_ok()
+            {
+                self.inventory_sequence = sequence;
+                self.pending_inventory = Some(sequence);
+                self.inventory_ui.status = "WAITING FOR SERVER";
+            }
+        } else if self.local.is_some() {
+            let mut inventory = self.inventory.clone();
+            if inventory.apply(command, inventory::limit).is_err() {
+                self.inventory_ui.status = "SLOT OPERATION REJECTED";
+                return;
+            }
+            if self.persist_inventory(&self.opened.clone(), &inventory) {
+                self.inventory = inventory;
+                self.inventory_ui.status = "";
+            }
+        }
+    }
+
+    fn update_inventory_ui(&mut self, ctx: &Context) {
+        let input = ctx.input();
+        let pressed = |key| input.button(InputButton::Key(key)).pressed;
+        if pressed(KeyCode::KeyI) || (self.inventory_ui.open && pressed(KeyCode::Escape)) {
+            self.inventory_ui.open = !self.inventory_ui.open;
+            self.inventory_ui.selected = None;
+            self.inventory_ui.split = false;
+            self.inventory_ui.grid.cancel();
+            return;
+        }
+        if !self.inventory_ui.open || self.pending_inventory.is_some() {
+            return;
+        }
+        if pressed(KeyCode::KeyS) {
+            self.inventory_ui.split = !self.inventory_ui.split;
+        }
+        let viewport = logical_viewport(input.window_size(), input.scale_factor());
+        if let Some(index) = self
+            .inventory_ui
+            .update_grid(input, viewport, &self.inventory)
+            && let Some(command) = self.inventory_ui.activate(&self.inventory, index)
+        {
+            self.inventory_command(command);
         }
     }
 
@@ -313,11 +400,15 @@ impl TopDown {
                 );
                 eprintln!("{}", self.status);
                 self.network = None;
+                self.pending_inventory = None;
+                self.inventory_ui.status = "DISCONNECTED";
                 return;
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 self.status = "DISCONNECTED".into();
                 self.network = None;
+                self.pending_inventory = None;
+                self.inventory_ui.status = "DISCONNECTED";
                 return;
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => (),
@@ -348,6 +439,19 @@ impl TopDown {
                 .is_none_or(|(tick, _)| snapshot.tick > tick)
         {
             self.last_snapshot = Some((snapshot.tick, now));
+            if let Some(state) = &snapshot.inventory
+                && let Ok(inventory) = inventory::decode(state)
+            {
+                self.inventory = inventory;
+                if self.pending_inventory == Some(state.sequence) {
+                    self.pending_inventory = None;
+                    self.inventory_ui.status = if state.accepted {
+                        ""
+                    } else {
+                        "SLOT OPERATION REJECTED"
+                    };
+                }
+            }
             self.remote_clock = snapshot.clock;
             self.chunks.request(snapshot.chunks);
             self.show_npcs(snapshot.npcs, true);
@@ -392,12 +496,18 @@ impl Game for TopDown {
     }
 
     fn fixed_update(&mut self, ctx: &mut Context) {
+        let inventory_open =
+            self.inventory_ui.open || ctx.input().button(InputButton::Key(KeyCode::KeyI)).held;
         let axis = |positive, negative| {
             i32::from(ctx.input().action(positive).held)
                 - i32::from(ctx.input().action(negative).held)
         };
-        let (x, y) = (axis("right", "left"), axis("up", "down"));
-        let interact = ctx.input().action("interact").pressed;
+        let (x, y) = if inventory_open {
+            (0, 0)
+        } else {
+            (axis("right", "left"), axis("up", "down"))
+        };
+        let interact = !inventory_open && ctx.input().action("interact").pressed;
         if let Some(network) = &self.network {
             if interact {
                 self.interact = self.interact.saturating_add(1);
@@ -447,9 +557,10 @@ impl Game for TopDown {
         }
     }
 
-    fn update(&mut self, _ctx: &mut Context) {
+    fn update(&mut self, ctx: &mut Context) {
         let now = Instant::now();
         self.update_network(now);
+        self.update_inventory_ui(ctx);
         if let Some(avatar) = self.avatars.get(&0) {
             self.update_local_chunks(avatar.target);
         }
@@ -497,15 +608,27 @@ impl Game for TopDown {
                 )
             },
         );
-        let caption = format!("{}  /  E OPEN CHEST  /  {time}", self.status);
+        let caption = format!(
+            "{}  /  E OPEN CHEST  /  I INVENTORY  /  {time}",
+            self.status
+        );
         let ambient = reading.map_or([1.0; 3], clock::ambient);
-        let ui = UiFrame {
+        let mut ui = UiFrame {
             items: vec![UiItem::Text(TextRun {
                 text: &caption,
                 position: Vec2::splat(18.0),
                 scale: 2.0,
                 color: [1.0; 4],
             })],
+        };
+        let labels = inventory::InventoryUi::labels(&self.inventory);
+        let inventory_response = if self.inventory_ui.open {
+            let input = ctx.input();
+            let viewport = logical_viewport(input.window_size(), input.scale_factor());
+            self.inventory_ui.draw(&mut ui, viewport, &labels);
+            self.inventory_ui.response
+        } else {
+            UiResponse::default()
         };
         let map = TilemapDraw {
             map: &self.chunks.tilemap,
@@ -522,7 +645,7 @@ impl Game for TopDown {
             (&self.world, Some(map)),
             self.camera.projection(),
             &[],
-            (&ui, UiResponse::default()),
+            (&ui, inventory_response),
             (
                 &ParticleSystem2d::new(0, 1),
                 Lighting2d {
@@ -544,7 +667,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut seed = None;
     let mut clock_rate = None;
     let mut sim_rate = None;
-    const USAGE: &str = "usage: topdown [--server <ip:port> | [--seed <u64>] [--clock-rate <1..86400>] [--sim-rate <1..4>]] [--title <title>]";
+    let mut save: Option<PathBuf> = None;
+    let mut profile: Option<PathBuf> = None;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_name = None;
+    const USAGE: &str = "usage: topdown [--server <ip:port> [--profile <file>] [--tls-ca <PEM>] [--tls-name <name>] | [--seed <u64>] [--clock-rate <1..86400>] [--sim-rate <1..4>] [--save <file>]] [--title <title>]";
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--server" if server.is_none() => server = Some(args.next().ok_or(USAGE)?.parse()?),
@@ -557,11 +684,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--sim-rate" if sim_rate.is_none() => {
                 sim_rate = Some(args.next().ok_or(USAGE)?.parse()?);
             }
+            "--save" if save.is_none() => save = Some(args.next().ok_or(USAGE)?.into()),
+            "--profile" if profile.is_none() => profile = Some(args.next().ok_or(USAGE)?.into()),
+            "--tls-ca" if tls_ca.is_none() => tls_ca = Some(args.next().ok_or(USAGE)?.into()),
+            "--tls-name" if tls_name.is_none() => tls_name = Some(args.next().ok_or(USAGE)?),
             "--title" if title.is_none() => title = Some(args.next().ok_or(USAGE)?),
             _ => return Err(USAGE.into()),
         }
     }
-    if server.is_some() && (seed.is_some() || clock_rate.is_some() || sim_rate.is_some()) {
+    if (server.is_some()
+        && (seed.is_some() || clock_rate.is_some() || sim_rate.is_some() || save.is_some()))
+        || (server.is_none() && (profile.is_some() || tls_ca.is_some()))
+        || (tls_name.is_some() && tls_ca.is_none())
+    {
         return Err(USAGE.into());
     }
     let clock_rate = clock_rate.unwrap_or(clock::DEFAULT_RATE);
@@ -575,9 +710,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(seed) => generation::generate_level(seed)?,
         None => Level::parse(LOCAL_MAP)?,
     };
-    let (network, worker) = server.map(Network::start).transpose()?.unzip();
+    let tls = tls_ca
+        .map(|path| tls::ServerTls::load(&path, tls_name))
+        .transpose()?;
+    let (network, worker) = server
+        .map(|address| Network::connect(address, tls, profile))
+        .transpose()?
+        .unzip();
     let local = network.is_none();
     let chunks = ChunkView::new(level.layout);
+    let local_save = local.then(|| {
+        let map = seed.map_or_else(
+            || "courtyard-v1".into(),
+            |seed| format!("generated-v1-{seed:016x}"),
+        );
+        let path = save
+            .unwrap_or_else(|| inventory::config_dir().join(format!("topdown-local-{map}.json")));
+        (path, map)
+    });
+    let (opened, inventory) = match &local_save {
+        Some((path, map)) => inventory::load_local(path, map, &level)?,
+        None => (BTreeSet::new(), Inventory::new(inventory::SLOTS)),
+    };
     let patrols = if local {
         Patrols::new(&level)
     } else {
@@ -609,7 +763,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         resting_npcs: 0,
         local_center: None,
         chunks,
-        opened: BTreeSet::new(),
+        opened,
+        inventory,
+        inventory_ui: inventory::InventoryUi::default(),
+        inventory_sequence: 0,
+        pending_inventory: None,
+        local_save,
         chests: BTreeMap::new(),
         interact: 0,
         world: World::default(),

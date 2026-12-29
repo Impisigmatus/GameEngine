@@ -6,27 +6,30 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
 )
 
-const saveVersion = 1
+const saveVersion = 2
 
 type worldChanges struct {
-	Version    int            `json:"version"`
-	MapID      string         `json:"map_id"`
-	MapVersion int            `json:"map_version"`
-	Generation *generationKey `json:"generation,omitempty"`
-	Opened     []string       `json:"opened"`
+	Version    int                  `json:"version"`
+	MapID      string               `json:"map_id"`
+	MapVersion int                  `json:"map_version"`
+	Generation *generationKey       `json:"generation,omitempty"`
+	Opened     []string             `json:"opened"`
+	Profiles   map[string]inventory `json:"profiles,omitempty"`
 }
 
 type worldSaves struct {
-	path    string
-	scene   level
-	updates chan []string
-	done    chan struct{}
+	path     string
+	scene    level
+	updates  chan worldChanges
+	profiles map[string]inventory
+	done     chan struct{}
 }
 
 func openWorldSaves(dir string, scene level) (*worldSaves, map[string]bool, error) {
@@ -41,15 +44,16 @@ func openWorldSaves(dir string, scene level) (*worldSaves, map[string]bool, erro
 		return nil, nil, err
 	}
 	path := filepath.Join(dir, "world.json")
-	if err := loadChanges(path, scene, opened); err != nil {
+	profiles := make(map[string]inventory)
+	if err := loadChanges(path, scene, opened, profiles); err != nil {
 		return nil, nil, err
 	}
-	writer := &worldSaves{path: path, scene: scene, updates: make(chan []string, 1), done: make(chan struct{})}
+	writer := &worldSaves{path: path, scene: scene, updates: make(chan worldChanges, 1), profiles: profiles, done: make(chan struct{})}
 	go writer.run()
 	return writer, opened, nil
 }
 
-func loadChanges(path string, scene level, opened map[string]bool) error {
+func loadChanges(path string, scene level, opened map[string]bool, profiles map[string]inventory) error {
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -75,9 +79,17 @@ func loadChanges(path string, scene level, opened map[string]bool) error {
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return errors.New("unexpected trailing data in top-down save")
 	}
-	if saved.Version != saveVersion || saved.MapID != scene.id || saved.MapVersion != scene.version ||
+	if (saved.Version != 1 && saved.Version != saveVersion) || saved.MapID != scene.id || saved.MapVersion != scene.version ||
 		!sameGeneration(saved.Generation, scene.generation) {
 		return errors.New("top-down save does not match the map version")
+	}
+	if (saved.Version == 1 && len(saved.Profiles) != 0) || len(saved.Profiles) > maxInventoryProfiles {
+		return errors.New("invalid top-down inventory profiles")
+	}
+	for token, items := range saved.Profiles {
+		if !validResumeToken(token) || !items.valid() {
+			return errors.New("invalid top-down inventory profile")
+		}
 	}
 	known := make(map[string]bool)
 	for _, chests := range scene.chests {
@@ -91,6 +103,7 @@ func loadChanges(path string, scene level, opened map[string]bool) error {
 		}
 		opened[id] = true
 	}
+	maps.Copy(profiles, saved.Profiles)
 	return nil
 }
 
@@ -102,7 +115,7 @@ func sameGeneration(a, b *generationKey) bool {
 }
 
 // The simulation is the only sender. Each update supersedes the older state.
-func (s *worldSaves) enqueue(opened map[string]bool) {
+func (s *worldSaves) enqueue(opened map[string]bool, profiles map[string]inventory) {
 	ids := make([]string, 0, len(opened))
 	for id := range opened {
 		ids = append(ids, id)
@@ -112,7 +125,7 @@ func (s *worldSaves) enqueue(opened map[string]bool) {
 	case <-s.updates:
 	default:
 	}
-	s.updates <- ids
+	s.updates <- worldChanges{Version: saveVersion, MapID: s.scene.id, MapVersion: s.scene.version, Generation: s.scene.generation, Opened: ids, Profiles: maps.Clone(profiles)}
 }
 
 func (s *worldSaves) close() {
@@ -124,11 +137,10 @@ func (s *worldSaves) run() {
 	defer close(s.done)
 	retry := time.NewTicker(2 * time.Second)
 	defer retry.Stop()
-	var pending []string
+	var pending *worldChanges
 	flush := func() {
 		if pending != nil {
-			data := worldChanges{Version: saveVersion, MapID: s.scene.id, MapVersion: s.scene.version, Generation: s.scene.generation, Opened: pending}
-			if err := writeChanges(s.path, data); err != nil {
+			if err := writeChanges(s.path, *pending); err != nil {
 				log.Printf("Could not save top-down world: %v", err)
 			} else {
 				pending = nil
@@ -137,12 +149,12 @@ func (s *worldSaves) run() {
 	}
 	for {
 		select {
-		case ids, ok := <-s.updates:
+		case data, ok := <-s.updates:
 			if !ok {
 				flush()
 				return
 			}
-			pending = ids
+			pending = &data
 			flush()
 		case <-retry.C:
 			flush()

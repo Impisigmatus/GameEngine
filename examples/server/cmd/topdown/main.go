@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -20,7 +21,7 @@ import (
 )
 
 const (
-	version      = 4
+	version      = 5
 	maxMessage   = 64 * 1024
 	tickInterval = time.Second / wallTicksPerSecond
 	inputTimeout = 250 * time.Millisecond
@@ -29,13 +30,17 @@ const (
 )
 
 type actor struct {
-	id        uint64
-	p         vec
-	x, y      int32
-	lastInput time.Time
-	interact  uint64
-	pressed   bool
-	snapshots chan *protocol.Packet
+	id                uint64
+	p                 vec
+	x, y              int32
+	lastInput         time.Time
+	interact          uint64
+	pressed           bool
+	snapshots         chan *protocol.Packet
+	token             string
+	inventory         inventory
+	inventorySequence uint64
+	inventoryAccepted bool
 }
 
 type simulation struct {
@@ -46,6 +51,7 @@ type simulation struct {
 	actors             map[uint64]*actor
 	active             map[chunkCoord]*mapChunk
 	opened             map[string]bool
+	profiles           map[string]inventory
 	saves              *worldSaves
 	npcs               []npc
 	navCursor, navWork int
@@ -55,15 +61,52 @@ type simulation struct {
 }
 
 func (s *simulation) join() *actor {
+	return s.joinProfile("", false, false)
+}
+
+func (s *simulation) joinProfile(token string, trusted, requestProfile bool) *actor {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var items inventory
+	if token != "" {
+		stored, known := s.profiles[token]
+		if !trusted || !known || !validResumeToken(token) {
+			return nil
+		}
+		for _, player := range s.actors {
+			if player.token == token {
+				return nil
+			}
+		}
+		items = stored
+	} else if requestProfile {
+		if !trusted || len(s.profiles) >= maxInventoryProfiles {
+			return nil
+		}
+		if s.profiles == nil {
+			s.profiles = make(map[string]inventory)
+		}
+		for {
+			token = newResumeToken()
+			if _, exists := s.profiles[token]; !exists {
+				break
+			}
+		}
+	}
 	p := &actor{
 		id:        s.nextID + 1,
+		token:     token,
+		inventory: items,
 		p:         s.level.spawns[s.nextID%uint64(len(s.level.spawns))],
 		snapshots: make(chan *protocol.Packet, 1),
 	}
 	s.nextID++
 	s.actors[p.id] = p
+	if token != "" {
+		if _, exists := s.profiles[token]; !exists {
+			s.saveInventory(p)
+		}
+	}
 	return p
 }
 
@@ -144,7 +187,11 @@ func (s *simulation) handle(ctx context.Context, conn net.Conn) {
 	if err != nil || packet.GetHello().GetVersion() != version {
 		return
 	}
-	p := s.join()
+	hello := packet.GetHello()
+	p := s.joinProfile(hello.GetResumeToken(), trustedProfileTransport(conn), hello.GetRequestProfile())
+	if p == nil {
+		return
+	}
 	defer func() {
 		s.mu.Lock()
 		delete(s.actors, p.id)
@@ -152,7 +199,7 @@ func (s *simulation) handle(ctx context.Context, conn net.Conn) {
 	}()
 	if err := writePacket(conn, &protocol.Packet{Body: &protocol.Packet_Welcome{Welcome: &protocol.Welcome{
 		Version: version, PlayerId: p.id, MapId: s.level.id, MapVersion: uint32(s.level.version),
-		Width: uint32(s.level.width), Height: uint32(s.level.height), ChunkSize: chunkSize,
+		Width: uint32(s.level.width), Height: uint32(s.level.height), ChunkSize: chunkSize, ResumeToken: p.token,
 	}}}); err != nil {
 		return
 	}
@@ -167,6 +214,18 @@ func (s *simulation) handle(ctx context.Context, conn net.Conn) {
 			packet, err := readPacket(conn)
 			if err != nil {
 				return
+			}
+			if command := packet.GetInventoryCommand(); command != nil {
+				s.mu.Lock()
+				if command.Sequence > p.inventorySequence {
+					p.inventorySequence = command.Sequence
+					p.inventoryAccepted = p.inventory.apply(command)
+					if p.inventoryAccepted {
+						s.saveInventory(p)
+					}
+				}
+				s.mu.Unlock()
+				continue
 			}
 			input := packet.GetInput()
 			if input == nil || input.X < -1 || input.X > 1 || input.Y < -1 || input.Y > 1 {
@@ -206,6 +265,9 @@ func serve(ctx context.Context, listener net.Listener, scene level, opened map[s
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 	s := simulation{level: scene, actors: make(map[uint64]*actor), opened: opened, saves: saves, rates: rates}
+	if saves != nil {
+		s.profiles = saves.profiles
+	}
 	workers.Go(func() {
 		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()
@@ -241,6 +303,8 @@ func serve(ctx context.Context, listener net.Listener, scene level, opened map[s
 
 func main() {
 	address := flag.String("listen", "127.0.0.1:7778", "listen address")
+	certificate := flag.String("tls-cert", "", "TLS certificate chain in PEM format")
+	key := flag.String("tls-key", "", "TLS private key in PEM format")
 	clockRate := flag.Uint("clock-rate", defaultClockRate, "game seconds per wall second (1–86400)")
 	simRate := flag.Int("sim-rate", 1, "fixed simulation steps per wall tick (1–4)")
 	saveDir := flag.String("save-dir", "topdown-saves", "directory for world changes (empty disables saving)")
@@ -254,6 +318,17 @@ func main() {
 		return nil
 	})
 	flag.Parse()
+	var tlsConfig *tls.Config
+	if (*certificate == "") != (*key == "") {
+		log.Fatal("-tls-cert and -tls-key must be provided together")
+	}
+	if *certificate != "" {
+		identity, err := tls.LoadX509KeyPair(*certificate, *key)
+		if err != nil {
+			log.Fatal(err)
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{identity}, MinVersion: tls.VersionTLS12}
+	}
 	if *clockRate == 0 || *clockRate > maxClockRate || *simRate < 1 || *simRate > maxSimulationRate {
 		log.Fatal("expected -clock-rate 1–86400 and -sim-rate 1–4")
 	}
@@ -277,6 +352,9 @@ func main() {
 	listener, err := net.Listen("tcp", *address)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if tlsConfig != nil {
+		listener = tls.NewListener(listener, tlsConfig)
 	}
 	defer listener.Close()
 	fmt.Printf("Listening on %s\n", listener.Addr())
