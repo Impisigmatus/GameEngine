@@ -3,13 +3,18 @@ use std::{cell::Cell, collections::HashMap, io::Cursor, ops::Range};
 use wgpu::util::DeviceExt;
 
 use crate::{
-    Animator, AssetId, Entity, Mat4, ParticleSystem2d, PhysicalSize, RenderError, TextRun,
-    Transform, UiFrame, UiItem, UiPanel, UiRect, UiResponse, Vec2, World, logical_viewport,
+    Animator, AssetId, AssetStore, Entity, Mat4, ParticleSystem2d, PhysicalSize, RenderError,
+    TextRun, Transform, UiFrame, UiItem, UiPanel, UiRect, UiResponse, Vec2, World,
+    logical_viewport,
 };
 
 use super::{
     atlas::{AtlasLayout, Rect, pad_image},
     feel::SpriteFlash2d,
+    material::{
+        MATERIAL_FORMAT, Material2dId, MaterialError2d, MaterialGpu, MaterialParameters2d,
+        SpriteMaterial2d,
+    },
     text,
 };
 
@@ -63,7 +68,13 @@ struct NormalTexture {
     group: wgpu::BindGroup,
 }
 
-type SpriteBindings<'a> = (&'a wgpu::BindGroup, &'a wgpu::BindGroup);
+type MaterialBindings<'a> = (&'a wgpu::RenderPipeline, &'a wgpu::BindGroup);
+
+type SpriteBindings<'a> = (
+    &'a wgpu::BindGroup,
+    &'a wgpu::BindGroup,
+    Option<MaterialBindings<'a>>,
+);
 
 /// A textured quad centered on its transform, with a size in world units.
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +95,7 @@ struct SpriteVertex {
     normal_uv: [f32; 2],
     tangent: [f32; 4],
     flash: [f32; 4],
+    local_uv: [f32; 2],
 }
 
 pub(crate) struct SpriteRenderer {
@@ -95,7 +107,9 @@ pub(crate) struct SpriteRenderer {
     normals: HashMap<AssetId, NormalTexture>,
     pub(crate) lighting: super::lighting::LightingGpu,
     pipeline_layout: wgpu::PipelineLayout,
-    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    materials: MaterialGpu,
+    material_pipeline_layout: wgpu::PipelineLayout,
     textures: HashMap<AssetId, CachedTexture>,
     pages: Vec<Option<AtlasPage>>,
     font: Option<Texture>,
@@ -110,10 +124,18 @@ pub(crate) struct SpriteDraws<'a> {
 
 impl SpriteDraws<'_> {
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(self.pipeline);
+        let mut current_pipeline = None;
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         pass.set_bind_group(2, self.lighting, &[]);
-        for ((texture, normal), range) in &self.draws {
+        for ((texture, normal, material), range) in &self.draws {
+            let pipeline = material.map_or(self.pipeline, |(pipeline, _)| pipeline);
+            if current_pipeline != Some(pipeline) {
+                pass.set_pipeline(pipeline);
+                current_pipeline = Some(pipeline);
+            }
+            if let Some((_, parameters)) = material {
+                pass.set_bind_group(3, *parameters, &[]);
+            }
             pass.set_bind_group(0, *texture, &[]);
             pass.set_bind_group(1, *normal, &[]);
             pass.draw(range.clone(), 0..1);
@@ -180,6 +202,18 @@ impl SpriteRenderer {
             bind_group_layouts: &[Some(&layout), Some(&normal_layout), Some(&lighting.layout)],
             immediate_size: 0,
         });
+        let materials = MaterialGpu::new(device);
+        let material_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("custom sprite material pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&layout),
+                    Some(&normal_layout),
+                    Some(&lighting.layout),
+                    Some(&materials.layout),
+                ],
+                immediate_size: 0,
+            });
         Self {
             shader,
             sampler,
@@ -189,7 +223,9 @@ impl SpriteRenderer {
             normals: HashMap::new(),
             lighting,
             pipeline_layout,
-            pipeline: None,
+            pipelines: HashMap::new(),
+            materials,
+            material_pipeline_layout,
             textures: HashMap::new(),
             pages: Vec::new(),
             font: None,
@@ -412,43 +448,48 @@ impl SpriteRenderer {
     }
 
     pub(crate) fn configure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self
-            .pipeline
-            .as_ref()
-            .is_some_and(|(previous, _)| *previous == format)
-        {
-            return;
-        }
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sprite pipeline"),
-            layout: Some(&self.pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &self.shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<SpriteVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3, 4 => Float32x2, 5 => Float32x4, 6 => Float32x4],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
-                entry_point: Some("fragment_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
+        self.pipelines.entry(format).or_insert_with(|| {
+            create_sprite_pipeline(device, &self.pipeline_layout, &self.shader, format)
         });
-        self.pipeline = Some((format, pipeline));
+    }
+
+    pub(crate) fn create_material(
+        &mut self,
+        device: &wgpu::Device,
+        assets: &AssetStore,
+        source: AssetId,
+        parameters: MaterialParameters2d,
+    ) -> Result<Material2dId, MaterialError2d> {
+        self.materials.create(
+            device,
+            &self.material_pipeline_layout,
+            assets,
+            source,
+            parameters,
+        )
+    }
+
+    pub(crate) fn set_material_parameters(
+        &self,
+        queue: &wgpu::Queue,
+        id: Material2dId,
+        parameters: MaterialParameters2d,
+    ) -> Result<(), MaterialError2d> {
+        self.materials.set_parameters(queue, id, parameters)
+    }
+
+    pub(crate) fn reload_material(
+        &mut self,
+        device: &wgpu::Device,
+        assets: &AssetStore,
+        id: Material2dId,
+    ) -> Result<bool, MaterialError2d> {
+        self.materials
+            .reload(device, &self.material_pipeline_layout, assets, id)
+    }
+
+    pub(crate) fn remove_material(&mut self, id: Material2dId) -> bool {
+        self.materials.remove(id)
     }
 
     pub(crate) fn prepare(
@@ -460,9 +501,9 @@ impl SpriteRenderer {
         ),
         view_projection: Mat4,
         layers: (Overlay<'_>, Option<&ParticleSystem2d>, bool),
-        viewport: PhysicalSize<u32>,
-        scale_factor: f64,
+        output: (PhysicalSize<u32>, f64, wgpu::TextureFormat),
     ) -> Result<Option<SpriteDraws<'_>>, RenderError> {
+        let (viewport, scale_factor, format) = output;
         let (world, tilemap) = scene;
         let (overlay, particles, lit) = layers;
         let mut quads = Vec::new();
@@ -481,6 +522,7 @@ impl SpriteRenderer {
                         Some(frame),
                         None,
                         [0.0; 4],
+                        None,
                     ))
                 },
             ));
@@ -503,6 +545,9 @@ impl SpriteRenderer {
                         world
                             .get::<SpriteFlash2d>(entity)
                             .map_or([0.0; 4], SpriteFlash2d::vertex_value),
+                        world
+                            .get::<SpriteMaterial2d>(entity)
+                            .map(|material| material.0),
                     )
                 }),
         );
@@ -513,7 +558,11 @@ impl SpriteRenderer {
         let mut draws = Vec::new();
         let vertex_limit = (device.limits().max_buffer_size / size_of::<SpriteVertex>() as u64)
             .min(u64::from(u32::MAX)) as usize;
-        for (_, texture_id, size, matrix, frame, normal, flash) in quads {
+        for (_, texture_id, size, matrix, frame, normal, flash, material) in quads {
+            let material = material
+                .filter(|_| format == MATERIAL_FORMAT)
+                .and_then(|id| self.materials.get(id))
+                .map(|material| (&material.pipeline, &material.group));
             let texture = self
                 .textures
                 .get(&texture_id)
@@ -555,13 +604,18 @@ impl SpriteRenderer {
                 light_quad(&mut quad, matrix, frame);
             }
             for vertex in &mut quad {
+                if !lit && material.is_some() {
+                    let [x, y, _] = vertex.world;
+                    let world = matrix * glam::Vec4::new(x, y, 0.0, 1.0);
+                    vertex.world = [world.x, world.y, 0.0];
+                }
                 vertex.flash = flash;
             }
             append_quad(
                 &mut vertices,
                 &mut draws,
                 vertex_limit,
-                (group, &normal.group),
+                (group, &normal.group, material),
                 quad,
             )?;
         }
@@ -571,7 +625,7 @@ impl SpriteRenderer {
                     &mut vertices,
                     &mut draws,
                     vertex_limit,
-                    (&font.group, &self.flat_normal.group),
+                    (&font.group, &self.flat_normal.group, None),
                     quad_vertices(
                         Vec2::splat(size),
                         view_projection * Mat4::from_translation(position.extend(0.0)),
@@ -599,7 +653,7 @@ impl SpriteRenderer {
                     &mut vertices,
                     &mut draws,
                     vertex_limit,
-                    (&font.group, &self.flat_normal.group),
+                    (&font.group, &self.flat_normal.group, None),
                     quad_vertices(
                         size,
                         Mat4::from_translation(translation.extend(0.0)),
@@ -646,7 +700,10 @@ impl SpriteRenderer {
             contents: bytemuck::cast_slice(&vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let (_, pipeline) = self.pipeline.as_ref().expect("surface is configured");
+        let pipeline = self
+            .pipelines
+            .get(&format)
+            .expect("sprite target format is configured");
         Ok(Some(SpriteDraws {
             pipeline,
             buffer,
@@ -654,6 +711,53 @@ impl SpriteRenderer {
             lighting: self.lighting.group(lit),
         }))
     }
+}
+
+pub(super) fn create_sprite_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+        0 => Float32x4,
+        1 => Float32x2,
+        2 => Float32x4,
+        3 => Float32x3,
+        4 => Float32x2,
+        5 => Float32x4,
+        6 => Float32x4,
+        7 => Float32x2,
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sprite pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<SpriteVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &ATTRIBUTES,
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fragment_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn append_text(
@@ -761,14 +865,14 @@ fn quad_vertices(size: Vec2, matrix: Mat4, uv: [[f32; 2]; 2], tint: [f32; 4]) ->
     let top_right = ([half.x, half.y], [u1, v0]);
     let bottom_right = ([half.x, -half.y], [u1, v1]);
     [
-        top_left,
-        bottom_left,
-        top_right,
-        top_right,
-        bottom_left,
-        bottom_right,
+        (top_left, [0.0, 0.0]),
+        (bottom_left, [0.0, 1.0]),
+        (top_right, [1.0, 0.0]),
+        (top_right, [1.0, 0.0]),
+        (bottom_left, [0.0, 1.0]),
+        (bottom_right, [1.0, 1.0]),
     ]
-    .map(|([x, y], uv)| SpriteVertex {
+    .map(|(([x, y], uv), local_uv)| SpriteVertex {
         position: (matrix * glam::Vec4::new(x, y, 0.0, 1.0)).to_array(),
         uv,
         tint,
@@ -776,6 +880,7 @@ fn quad_vertices(size: Vec2, matrix: Mat4, uv: [[f32; 2]; 2], tint: [f32; 4]) ->
         normal_uv: [0.0; 2],
         tangent: [1.0, 0.0, 0.0, 1.0],
         flash: [0.0; 4],
+        local_uv,
     })
 }
 

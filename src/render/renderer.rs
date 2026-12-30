@@ -10,7 +10,16 @@ use crate::{
     TextRun, UiFrame, UiResponse, Vec2, World,
 };
 
-use super::render_2d::sprite::{Overlay, SpriteRenderer};
+use super::render_2d::{
+    lighting::{MultiLighting2d, PreparedShadows},
+    material::{Material2dId, MaterialError2d, MaterialParameters2d},
+    post::{
+        PixelPerfect2d, PostEffect2d, PostError, PostProcessor, SceneTransition2d,
+        pixel_destination,
+    },
+    sprite::{Overlay, SpriteDraws, SpriteRenderer},
+    target::{RenderTarget2dId, RenderTargetError, SCENE_FORMAT, Target2d, TargetStore},
+};
 
 const TRANSFORM_SIZE: u64 = size_of::<[f32; 16]>() as u64;
 
@@ -151,11 +160,59 @@ pub struct RendererOptions {
     pub gpu_profiling: bool,
 }
 
+/// Inputs for rendering one 2D world and its optional overlays.
+pub struct Frame2d<'a> {
+    pub clear: [f64; 4],
+    pub world: &'a World,
+    pub camera: &'a OrthographicCamera,
+    pub tilemap: Option<crate::TilemapDraw<'a>>,
+    pub lighting: Option<MultiLighting2d<'a>>,
+    pub particles: Option<&'a ParticleSystem2d>,
+    pub debug_lines: &'a [DebugLine2d],
+    pub ui: Option<(&'a UiFrame<'a>, UiResponse)>,
+}
+
+impl<'a> Frame2d<'a> {
+    pub fn new(world: &'a World, camera: &'a OrthographicCamera, clear: [f64; 4]) -> Self {
+        Self {
+            clear,
+            world,
+            camera,
+            tilemap: None,
+            lighting: None,
+            particles: None,
+            debug_lines: &[],
+            ui: None,
+        }
+    }
+}
+
+/// Effects applied to a world frame before its debug and UI overlays.
+#[derive(Default)]
+pub struct RenderOptions2d<'a> {
+    pub effects: &'a [PostEffect2d<'a>],
+    pub transition: Option<SceneTransition2d>,
+    pub pixel_perfect: Option<PixelPerfect2d>,
+}
+
+#[derive(Debug, Error)]
+pub enum SceneRenderError2d {
+    #[error(transparent)]
+    Render(#[from] RenderError),
+    #[error(transparent)]
+    Target(#[from] RenderTargetError),
+    #[error(transparent)]
+    Post(#[from] PostError),
+}
+
 /// Draws colored, indexed triangles into one desktop window.
 pub struct Renderer {
     timer: Mutex<Option<GpuTimer>>,
     window: Arc<Window>,
     sprites: SpriteRenderer,
+    targets: TargetStore,
+    post: Option<PostProcessor>,
+    linear_overlay: Option<Target2d>,
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     adapter: wgpu::Adapter,
@@ -263,6 +320,9 @@ impl Renderer {
             timer: Mutex::new(timestamp_queries.then(|| GpuTimer::new(&device))),
             window,
             sprites: SpriteRenderer::new(&device, &queue),
+            targets: TargetStore::default(),
+            post: None,
+            linear_overlay: None,
             instance,
             surface,
             adapter,
@@ -547,6 +607,306 @@ impl Renderer {
         )
     }
 
+    /// Compile and register a WGSL sprite material for opt-in 2D passes.
+    pub fn create_material_2d(
+        &mut self,
+        assets: &AssetStore,
+        source: AssetId,
+        parameters: MaterialParameters2d,
+    ) -> Result<Material2dId, MaterialError2d> {
+        self.sprites
+            .create_material(&self.device, assets, source, parameters)
+    }
+
+    pub fn set_material_parameters_2d(
+        &mut self,
+        id: Material2dId,
+        parameters: MaterialParameters2d,
+    ) -> Result<(), MaterialError2d> {
+        self.sprites
+            .set_material_parameters(&self.queue, id, parameters)
+    }
+
+    /// Replace the shader only after successful validation of the new asset revision.
+    pub fn reload_material_2d(
+        &mut self,
+        assets: &AssetStore,
+        id: Material2dId,
+    ) -> Result<bool, MaterialError2d> {
+        self.sprites.reload_material(&self.device, assets, id)
+    }
+
+    pub fn remove_material_2d(&mut self, id: Material2dId) -> bool {
+        self.sprites.remove_material(id)
+    }
+
+    /// Allocate a fixed-size, linear RGBA render target owned by this renderer.
+    pub fn create_render_target_2d(
+        &mut self,
+        size: PhysicalSize<u32>,
+    ) -> Result<RenderTarget2dId, RenderTargetError> {
+        self.targets.create(&self.device, size)
+    }
+
+    pub fn remove_render_target_2d(&mut self, id: RenderTarget2dId) -> bool {
+        self.targets.remove(id)
+    }
+
+    /// Draw the world and particles into a fixed-size target for later composition.
+    /// Debug lines and UI are window overlays and are omitted from this capture.
+    pub fn render_scene_to_target_2d(
+        &mut self,
+        id: RenderTarget2dId,
+        frame: Frame2d<'_>,
+    ) -> Result<(), SceneRenderError2d> {
+        self.check_gpu()?;
+        let target = self.targets.get(id)?;
+        let size = target.size;
+        let projection = frame
+            .camera
+            .view_projection(size)
+            .ok_or(RenderError::InvalidCamera)?;
+        self.sprites.configure(&self.device, SCENE_FORMAT);
+        if frame.particles.is_some() {
+            self.sprites.ensure_font(&self.device, &self.queue);
+        }
+        let (draws, shadows) = self.prepare_world_2d(&frame, size, projection)?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_world_2d(
+            &mut encoder,
+            &target.view,
+            frame.clear,
+            draws.as_ref(),
+            shadows,
+            None,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.check_gpu()?;
+        Ok(())
+    }
+
+    /// Render a linear scene, composite its effects, then draw window overlays.
+    pub fn render_scene_2d(
+        &mut self,
+        frame: Frame2d<'_>,
+        options: RenderOptions2d<'_>,
+    ) -> Result<FrameStatus, SceneRenderError2d> {
+        self.draw_frame(|renderer, surface_frame, window_size| {
+            renderer.present_scene_2d(surface_frame, window_size, frame, options)
+        })
+    }
+
+    fn present_scene_2d(
+        &mut self,
+        surface_frame: wgpu::SurfaceTexture,
+        window_size: PhysicalSize<u32>,
+        frame: Frame2d<'_>,
+        options: RenderOptions2d<'_>,
+    ) -> Result<(), SceneRenderError2d> {
+        let format = surface_frame.texture.format();
+        let overlay_format = if format.has_srgb_suffix() {
+            format
+        } else {
+            SCENE_FORMAT
+        };
+        if !format.has_srgb_suffix() {
+            if self
+                .linear_overlay
+                .as_ref()
+                .is_none_or(|target| target.size != window_size)
+            {
+                self.linear_overlay = Some(Target2d::new(
+                    &self.device,
+                    window_size,
+                    "2D linear window composite",
+                )?);
+            }
+        } else {
+            self.linear_overlay = None;
+        }
+        let size = options
+            .pixel_perfect
+            .map_or(window_size, |mode| mode.virtual_size);
+        let post = self
+            .post
+            .get_or_insert_with(|| PostProcessor::new(&self.device));
+        post.prepare(&self.device, size, overlay_format)?;
+        let projection = frame
+            .camera
+            .view_projection(size)
+            .ok_or(RenderError::InvalidCamera)?;
+        self.sprites.configure(&self.device, SCENE_FORMAT);
+        self.sprites.configure(&self.device, overlay_format);
+        if frame.ui.is_some() || frame.particles.is_some() {
+            self.sprites.ensure_font(&self.device, &self.queue);
+        }
+        let debug = if frame.debug_lines.is_empty() {
+            None
+        } else {
+            let overlay_projection = options.pixel_perfect.map_or(projection, |mode| {
+                pixel_debug_projection(projection, mode, window_size)
+            });
+            Some(self.prepare_debug_lines(frame.debug_lines, overlay_format, overlay_projection)?)
+        };
+
+        let (draws, shadows) = self.prepare_world_2d(&frame, size, projection)?;
+        let target = &self
+            .post
+            .as_ref()
+            .expect("prepared post processor")
+            .scene()
+            .view;
+        let surface_view = surface_frame.texture.create_view(&Default::default());
+        let overlay_view = self
+            .linear_overlay
+            .as_ref()
+            .map_or(&surface_view, |target| &target.view);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut timer = self.timer.lock().expect("GPU timer lock");
+        let probe = timer.as_ref().and_then(GpuTimer::available_slot);
+        let active_timer = timer.as_ref().filter(|_| probe.is_some());
+        self.encode_world_2d(
+            &mut encoder,
+            target,
+            frame.clear,
+            draws.as_ref(),
+            shadows,
+            active_timer,
+        );
+        drop(draws);
+        let transition = options
+            .transition
+            .map(|transition| {
+                self.targets
+                    .get(transition.from)
+                    .map(|target| (target, transition))
+            })
+            .transpose()?;
+        self.post
+            .as_mut()
+            .expect("prepared post processor")
+            .encode(
+                &self.device,
+                &mut encoder,
+                overlay_view,
+                window_size,
+                options.effects,
+                transition,
+                options.pixel_perfect,
+            )?;
+        let overlay = if let Some((ui, response)) = frame.ui {
+            self.sprites.prepare(
+                &self.device,
+                (&World::new(), None),
+                Mat4::IDENTITY,
+                (Overlay::Ui(ui, response), None, false),
+                (window_size, self.window.scale_factor(), overlay_format),
+            )?
+        } else {
+            None
+        };
+        if debug.is_some() || overlay.is_some() {
+            let mut pass = color_pass(&mut encoder, overlay_view, wgpu::LoadOp::Load, None);
+            if let Some((buffer, count)) = &debug {
+                if let Some(mode) = options.pixel_perfect {
+                    let ([x, y], extent) = pixel_destination(window_size, mode.virtual_size);
+                    pass.set_scissor_rect(
+                        x.max(0) as u32,
+                        y.max(0) as u32,
+                        extent.width.min(window_size.width),
+                        extent.height.min(window_size.height),
+                    );
+                }
+                let (_, pipeline) = self.line_pipeline.as_ref().expect("lines configured");
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.transform_bind_group, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+                pass.set_scissor_rect(0, 0, window_size.width, window_size.height);
+            }
+            if let Some(overlay) = &overlay {
+                overlay.draw(&mut pass);
+            }
+        }
+        if self.linear_overlay.is_some() {
+            self.post
+                .as_mut()
+                .expect("prepared post processor")
+                .encode_linear_surface(
+                    &self.device,
+                    &mut encoder,
+                    overlay_view,
+                    &surface_view,
+                    window_size,
+                    format,
+                );
+        }
+        if let (Some(probe), Some(timer)) = (probe, timer.as_ref()) {
+            timer.resolve(&mut encoder, probe, shadows.is_some());
+        }
+        self.queue.submit([encoder.finish()]);
+        if let (Some(probe), Some(timer)) = (probe, timer.as_mut()) {
+            timer.map(probe, shadows.is_some());
+        }
+        self.check_gpu()?;
+        self.window.pre_present_notify();
+        self.queue.present(surface_frame);
+        self.check_gpu()?;
+        Ok(())
+    }
+
+    fn prepare_world_2d(
+        &self,
+        frame: &Frame2d<'_>,
+        size: PhysicalSize<u32>,
+        projection: Mat4,
+    ) -> Result<(Option<SpriteDraws<'_>>, Option<PreparedShadows>), RenderError> {
+        let shadows = frame
+            .lighting
+            .map(|lighting| {
+                self.sprites
+                    .lighting
+                    .prepare(&self.queue, lighting, projection, size)
+            })
+            .transpose()?;
+        let draws = self.sprites.prepare(
+            &self.device,
+            (
+                frame.world,
+                frame.tilemap.map(|tiles| (tiles, frame.camera)),
+            ),
+            projection,
+            (Overlay::Text(&[]), frame.particles, shadows.is_some()),
+            (size, 1.0, SCENE_FORMAT),
+        )?;
+        Ok((draws, shadows))
+    }
+
+    fn encode_world_2d(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        [r, g, b, a]: [f64; 4],
+        draws: Option<&SpriteDraws<'_>>,
+        shadows: Option<PreparedShadows>,
+        timer: Option<&GpuTimer>,
+    ) {
+        if let Some(shadows) = shadows {
+            self.sprites
+                .lighting
+                .draw_mask(encoder, shadows, timer.map(|timer| timer.writes(2)));
+        }
+        let mut pass = color_pass(
+            encoder,
+            target,
+            wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+            timer.map(|timer| timer.writes(0)),
+        );
+        if let Some(draws) = draws {
+            draws.draw(&mut pass);
+        }
+    }
+
     fn draw_scene(
         &mut self,
         clear: [f64; 4],
@@ -581,7 +941,7 @@ impl Renderer {
                 .map(|lighting| {
                     renderer.sprites.lighting.prepare(
                         &renderer.queue,
-                        lighting,
+                        &lighting,
                         view_projection,
                         size,
                     )
@@ -600,8 +960,7 @@ impl Renderer {
                     particles,
                     shadows.is_some(),
                 ),
-                size,
-                renderer.window.scale_factor(),
+                (size, renderer.window.scale_factor(), format),
             )?;
             let overlay = if debug.is_some() && !overlay.is_empty() {
                 renderer.sprites.prepare(
@@ -609,8 +968,7 @@ impl Renderer {
                     (&World::new(), None),
                     view_projection,
                     (overlay, None, false),
-                    size,
-                    renderer.window.scale_factor(),
+                    (size, renderer.window.scale_factor(), format),
                 )?
             } else {
                 None
@@ -682,10 +1040,10 @@ impl Renderer {
         Ok((buffer, count))
     }
 
-    fn draw_frame(
+    fn draw_frame<E: From<RenderError>>(
         &mut self,
-        draw: impl FnOnce(&mut Self, wgpu::SurfaceTexture, PhysicalSize<u32>) -> Result<(), RenderError>,
-    ) -> Result<FrameStatus, RenderError> {
+        draw: impl FnOnce(&mut Self, wgpu::SurfaceTexture, PhysicalSize<u32>) -> Result<(), E>,
+    ) -> Result<FrameStatus, E> {
         self.check_gpu()?;
         let limit = self.device.limits().max_texture_dimension_2d;
         let size = self.window.inner_size();
@@ -717,9 +1075,9 @@ impl Renderer {
             }
             Err(RenderError::InvalidSurfaceFrame) => {
                 self.check_gpu()?;
-                Err(RenderError::InvalidSurfaceFrame)
+                Err(RenderError::InvalidSurfaceFrame.into())
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -802,7 +1160,7 @@ impl Renderer {
         &self,
         frame: wgpu::SurfaceTexture,
         [r, g, b, a]: [f64; 4],
-        shadows: Option<u32>,
+        shadows: Option<PreparedShadows>,
         draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) -> Result<(), RenderError> {
         let view = frame.texture.create_view(&Default::default());
@@ -853,6 +1211,45 @@ impl Renderer {
         self.queue.present(frame);
         self.check_gpu()
     }
+}
+
+fn pixel_debug_projection(
+    projection: Mat4,
+    mode: PixelPerfect2d,
+    window: PhysicalSize<u32>,
+) -> Mat4 {
+    let ([x, y], extent) = pixel_destination(window, mode.virtual_size);
+    let extent = Vec2::new(extent.width as f32, extent.height as f32);
+    let window = Vec2::new(window.width as f32, window.height as f32);
+    let scale = extent / window;
+    let offset = (Vec2::new(x as f32, y as f32) * 2.0 + extent) / window - Vec2::ONE;
+    Mat4::from_scale_rotation_translation(
+        scale.extend(1.0),
+        crate::Quat::IDENTITY,
+        Vec2::new(offset.x, -offset.y).extend(0.0),
+    ) * projection
+}
+
+fn color_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("2D color pass"),
+        timestamp_writes,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
 }
 
 fn validate_surface_size(size: PhysicalSize<u32>, limit: u32) -> Result<bool, RenderError> {

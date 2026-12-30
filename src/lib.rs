@@ -41,8 +41,17 @@ pub use render::render_2d::animation::{
 };
 pub use render::render_2d::camera2d::Camera2d;
 pub use render::render_2d::feel::{CameraShake2d, HitStop, SpriteFlash2d, Trail2d};
-pub use render::render_2d::lighting::{AmbientLight2d, Lighting2d, LightingError, PointLight2d};
+pub use render::render_2d::lighting::{
+    AmbientLight2d, Lighting2d, LightingError, MAX_POINT_LIGHTS_2D, MultiLighting2d, PointLight2d,
+};
+pub use render::render_2d::material::{
+    Material2dId, MaterialError2d, MaterialParameters2d, SpriteMaterial2d,
+};
 pub use render::render_2d::particles::{ParticleBurst2d, ParticleSystem2d};
+pub use render::render_2d::post::{
+    PixelPerfect2d, PostEffect2d, PostError, SceneTransition2d, TransitionKind2d,
+};
+pub use render::render_2d::target::{RenderTarget2dId, RenderTargetError};
 pub use runtime::engine::{Context, Engine, EngineError, FrameProfile, Game};
 pub use runtime::feel::{ActionTimeline, Easing, Timer, TimerTick, Tween, TweenValue};
 pub use runtime::gamepad::{
@@ -71,7 +80,8 @@ pub use render::gpu_timer::GpuFrameProfile;
 pub use render::render_2d::sprite::{NormalMap2d, Sprite};
 pub use render::render_2d::text::TextRun;
 pub use render::renderer::{
-    DebugLine2d, FrameStatus, Mesh, RenderError, Renderer, RendererOptions, Vertex,
+    DebugLine2d, Frame2d, FrameStatus, Mesh, RenderError, RenderOptions2d, Renderer,
+    RendererOptions, SceneRenderError2d, Vertex,
 };
 pub use world::scene::{
     PrefabDocument, SceneDocument, SceneError, SceneInstance, SceneNode, SceneNodeComponents,

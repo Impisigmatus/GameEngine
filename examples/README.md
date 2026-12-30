@@ -41,6 +41,7 @@ cargo run --locked --example <имя>
 | Движение с видом сверху | [topdown-movement](topdown-movement/README.md) |
 | Частицы | [particles](particles/README.md) |
 | Свет и тени | [lighting](lighting/README.md) |
+| WGSL-материалы, постобработка и переходы | [materials-post](materials-post/README.md) |
 | Чанки | [chunks](chunks/README.md) |
 | Навигация NPC | [navigation](navigation/README.md) |
 | Генерация | [generation](generation/README.md) |
