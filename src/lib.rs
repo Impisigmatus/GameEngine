@@ -31,7 +31,10 @@ mod ui;
 mod world;
 
 pub use assets::{AssetError, AssetEvent, AssetId, AssetRequestId, AssetStore};
-pub use audio::{AudioChannel, AudioClip, AudioError, AudioMixer, PlaybackSettings, SoundId};
+pub use audio::{
+    AudioBus, AudioChannel, AudioClip, AudioError, AudioMixer, AudioPlaybackError, AudioStream,
+    PlaybackSettings, SoundId, SpatialAudio2D, VoiceOptions,
+};
 pub use render::render_2d::animation::{
     AnimationClip, AnimationError, AnimationEvent, AnimationEventBatch, AnimationMarkerError,
     AnimationPlayback, AnimationStateMachine, Animator, SpriteFrame,

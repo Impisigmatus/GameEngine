@@ -20,6 +20,7 @@ cargo run --locked --example <имя>
 | Сцены и префабы | [scenes-prefabs](scenes-prefabs/README.md) |
 | Интерфейс | [ui](ui/README.md) |
 | Звук | [audio](audio/README.md) |
+| Потоковое и позиционное аудио | [audio-2](audio-2/README.md) |
 | Таймеры, твины и цепочки действий | [timeline](timeline/README.md) |
 | Диагностика и профилирование | [profiling](profiling/README.md) |
 
