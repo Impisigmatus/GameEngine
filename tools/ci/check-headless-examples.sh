@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-for example in transforms ecs assets scenes-prefabs camera platform-physics topdown-movement chunks navigation inventory connect snapshots lobby reconnect save-restore; do
+for example in timeline transforms ecs assets scenes-prefabs camera platform-physics topdown-movement chunks navigation inventory connect snapshots lobby reconnect save-restore; do
     cargo +stable run --locked --example "$example"
 done
 

@@ -9,6 +9,7 @@ use crate::{
 
 use super::{
     atlas::{AtlasLayout, Rect, pad_image},
+    feel::SpriteFlash2d,
     text,
 };
 
@@ -82,6 +83,7 @@ struct SpriteVertex {
     world: [f32; 3],
     normal_uv: [f32; 2],
     tangent: [f32; 4],
+    flash: [f32; 4],
 }
 
 pub(crate) struct SpriteRenderer {
@@ -427,7 +429,7 @@ impl SpriteRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<SpriteVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3, 4 => Float32x2, 5 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3, 4 => Float32x2, 5 => Float32x4, 6 => Float32x4],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -478,6 +480,7 @@ impl SpriteRenderer {
                         Mat4::from_translation(center.extend(0.0)),
                         Some(frame),
                         None,
+                        [0.0; 4],
                     ))
                 },
             ));
@@ -497,6 +500,9 @@ impl SpriteRenderer {
                         matrix,
                         frame,
                         world.get::<NormalMap2d>(entity).map(|normal| normal.0),
+                        world
+                            .get::<SpriteFlash2d>(entity)
+                            .map_or([0.0; 4], SpriteFlash2d::vertex_value),
                     )
                 }),
         );
@@ -507,7 +513,7 @@ impl SpriteRenderer {
         let mut draws = Vec::new();
         let vertex_limit = (device.limits().max_buffer_size / size_of::<SpriteVertex>() as u64)
             .min(u64::from(u32::MAX)) as usize;
-        for (_, texture_id, size, matrix, frame, normal) in quads {
+        for (_, texture_id, size, matrix, frame, normal, flash) in quads {
             let texture = self
                 .textures
                 .get(&texture_id)
@@ -547,6 +553,9 @@ impl SpriteRenderer {
             );
             if lit {
                 light_quad(&mut quad, matrix, frame);
+            }
+            for vertex in &mut quad {
+                vertex.flash = flash;
             }
             append_quad(
                 &mut vertices,
@@ -766,6 +775,7 @@ fn quad_vertices(size: Vec2, matrix: Mat4, uv: [[f32; 2]; 2], tint: [f32; 4]) ->
         world: [x, y, 0.0],
         normal_uv: [0.0; 2],
         tangent: [1.0, 0.0, 0.0, 1.0],
+        flash: [0.0; 4],
     })
 }
 

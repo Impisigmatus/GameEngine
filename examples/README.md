@@ -20,6 +20,7 @@ cargo run --locked --example <имя>
 | Сцены и префабы | [scenes-prefabs](scenes-prefabs/README.md) |
 | Интерфейс | [ui](ui/README.md) |
 | Звук | [audio](audio/README.md) |
+| Таймеры, твины и цепочки действий | [timeline](timeline/README.md) |
 | Диагностика и профилирование | [profiling](profiling/README.md) |
 
 ## 2D и мир
@@ -28,6 +29,7 @@ cargo run --locked --example <имя>
 | --- | --- |
 | Спрайты и атлас | [sprites-atlas](sprites-atlas/README.md) |
 | Анимация | [animation](animation/README.md) |
+| Эффекты Game Feel | [game-feel](game-feel/README.md) |
 | Тайлмап | [tilemap](tilemap/README.md) |
 | Импорт Tiled | [tiled-import](tiled-import/README.md) |
 | Камера | [camera](camera/README.md) |

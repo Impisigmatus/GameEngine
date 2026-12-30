@@ -5,6 +5,7 @@ struct VertexOutput {
     @location(2) world: vec3<f32>,
     @location(3) normal_uv: vec2<f32>,
     @location(4) tangent: vec4<f32>,
+    @location(5) flash: vec4<f32>,
 }
 
 struct Lighting {
@@ -28,15 +29,16 @@ fn vertex_main(
     @location(3) world: vec3<f32>,
     @location(4) normal_uv: vec2<f32>,
     @location(5) tangent: vec4<f32>,
+    @location(6) flash: vec4<f32>,
 ) -> VertexOutput {
-    return VertexOutput(position, uv, tint, world, normal_uv, tangent);
+    return VertexOutput(position, uv, tint, world, normal_uv, tangent, flash);
 }
 
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let color = textureSample(sprite_texture, sprite_sampler, input.uv) * input.tint;
     if lighting.ambient.w == 0.0 || input.world.z == 0.0 {
-        return color;
+        return vec4<f32>(mix(color.rgb, input.flash.rgb, input.flash.a), color.a);
     }
     let to_light = lighting.position.xy - input.world.xy;
     let distance = length(to_light);
@@ -56,5 +58,5 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             illumination += lighting.color.rgb * lighting.color.w * diffuse * falloff * falloff;
         }
     }
-    return vec4<f32>(color.rgb * illumination, color.a);
+    return vec4<f32>(mix(color.rgb * illumination, input.flash.rgb, input.flash.a), color.a);
 }

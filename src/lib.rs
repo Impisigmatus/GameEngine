@@ -33,12 +33,15 @@ mod world;
 pub use assets::{AssetError, AssetEvent, AssetId, AssetRequestId, AssetStore};
 pub use audio::{AudioChannel, AudioClip, AudioError, AudioMixer, PlaybackSettings, SoundId};
 pub use render::render_2d::animation::{
-    AnimationClip, AnimationError, AnimationPlayback, Animator, SpriteFrame,
+    AnimationClip, AnimationError, AnimationEvent, AnimationEventBatch, AnimationMarkerError,
+    AnimationPlayback, AnimationStateMachine, Animator, SpriteFrame,
 };
 pub use render::render_2d::camera2d::Camera2d;
+pub use render::render_2d::feel::{CameraShake2d, HitStop, SpriteFlash2d, Trail2d};
 pub use render::render_2d::lighting::{AmbientLight2d, Lighting2d, LightingError, PointLight2d};
 pub use render::render_2d::particles::{ParticleBurst2d, ParticleSystem2d};
 pub use runtime::engine::{Context, Engine, EngineError, FrameProfile, Game};
+pub use runtime::feel::{ActionTimeline, Easing, Timer, TimerTick, Tween, TweenValue};
 pub use runtime::gamepad::{
     GamepadAxis, GamepadBinding, GamepadButton, GamepadDeadZones, GamepadError, GamepadId,
 };
