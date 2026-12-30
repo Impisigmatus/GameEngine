@@ -13,6 +13,9 @@ use crate::{Entity, Mat4, Transform, World};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldTransform(pub Mat4);
 
+#[derive(Clone, Copy)]
+pub(crate) struct SceneParent(pub(crate) Entity);
+
 /// One node in a scene or prefab. IDs are local to the document.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SceneNode<T> {
@@ -68,7 +71,10 @@ impl SceneNodeComponents<'_> {
     /// Insert a game component. Transforms are owned by the scene.
     pub fn insert<T: 'static>(&mut self, value: T) -> Result<Option<T>, SceneError> {
         let kind = TypeId::of::<T>();
-        if kind == TypeId::of::<Transform>() || kind == TypeId::of::<WorldTransform>() {
+        if kind == TypeId::of::<Transform>()
+            || kind == TypeId::of::<WorldTransform>()
+            || kind == TypeId::of::<SceneParent>()
+        {
             return Err(SceneError::ReservedComponent);
         }
         Ok(self
@@ -244,13 +250,21 @@ impl SceneInstance {
     /// On invalid composition, leave the last published matrices in place.
     pub fn update_transforms(&self, world: &mut World) -> Result<(), SceneError> {
         let matrices = self.composed_matrices(world)?;
-        for &(entity, _) in &self.hierarchy {
+        for &(entity, parent) in &self.hierarchy {
             if let Some(&matrix) = matrices.get(&entity) {
                 world
                     .insert(entity, WorldTransform(matrix))
                     .expect("live scene node");
+                if let Some(parent) = parent.filter(|parent| matrices.contains_key(parent)) {
+                    world
+                        .insert(entity, SceneParent(parent))
+                        .expect("live scene node");
+                } else {
+                    world.remove::<SceneParent>(entity);
+                }
             } else {
                 world.remove::<WorldTransform>(entity);
+                world.remove::<SceneParent>(entity);
             }
         }
         Ok(())

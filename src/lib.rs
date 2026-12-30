@@ -56,7 +56,16 @@ pub use world::ecs::{Entity, EntityError, Schedule, Velocity, World, movement_sy
 pub use world::inventory::{Inventory, InventoryCommand, InventoryError, ItemId, ItemStack};
 
 pub use math::{Mat4, OrthographicCamera, Quat, Transform, Vec2, Vec3};
+pub use physics::combat::{
+    CombatError2d, CombatState2d, Combatant2d, HitEvent2d, Hitbox2d, Hurtbox2d,
+    ProjectileContact2d, ProjectileHit2d, cast_projectile_2d,
+};
+pub use physics::contacts::{PhysicsState2d, TriggerEvent2d};
+pub use physics::controller::{
+    CharacterController2d, CharacterInput2d, CharacterState2d, CharacterTerrain2d,
+};
 pub use physics::physics_2d::{Aabb2, Collider2d, Physics2d, RayHit2d, RigidBody2d};
+pub use physics::shapes::{CollisionFilter2d, Sensor2d, Shape2d, ShapeCastHit2d, ShapeCollider2d};
 pub use physics::top_down::move_top_down;
 pub use render::gpu_timer::GpuFrameProfile;
 pub use render::render_2d::sprite::{NormalMap2d, Sprite};

@@ -1,4 +1,5 @@
 use game_engine::{ParticleBurst2d, ParticleSystem2d};
+mod combat;
 pub(crate) mod network;
 mod prediction;
 
@@ -44,9 +45,12 @@ pub(crate) struct Multiplayer {
     pub(crate) own_id: Option<u64>,
     pub(crate) transition: u64,
     jump_sequence: u64,
+    attack_sequence: u64,
+    attack_epoch: u64,
     input_sequence: u64,
     input_elapsed: Duration,
     pending_jump: bool,
+    pending_attack: bool,
     prediction: Prediction,
     pub(crate) geometry: Option<SceneGeometry>,
     players: HashMap<u64, Player>,
@@ -55,17 +59,25 @@ pub(crate) struct Multiplayer {
     last_tick: Option<u64>,
 }
 
+#[derive(Default)]
+pub(crate) struct SampledInput {
+    pub horizontal: i32,
+    pub jump: bool,
+    pub crouch: bool,
+    pub vertical: i32,
+    pub attack: bool,
+}
+
 impl Multiplayer {
     pub(crate) fn sample_input(
         &mut self,
-        horizontal: i32,
-        pressed: bool,
-        crouch: bool,
+        input: SampledInput,
         elapsed: Duration,
         force_neutral: bool,
     ) -> Option<InputCommand> {
         let scene = self.geometry.as_ref()?;
-        self.pending_jump = !force_neutral && (self.pending_jump || pressed);
+        self.pending_jump = !force_neutral && (self.pending_jump || input.jump);
+        self.pending_attack = !force_neutral && (self.pending_attack || input.attack);
         self.input_elapsed += elapsed;
         if !force_neutral && self.input_elapsed < SERVER_TICK {
             return None;
@@ -75,16 +87,33 @@ impl Multiplayer {
             self.jump_sequence += 1;
             self.pending_jump = false;
         }
+        if std::mem::take(&mut self.pending_attack) {
+            self.attack_sequence += 1;
+            self.attack_epoch = self.own_respawn_epoch().unwrap_or_default();
+        }
         self.input_sequence += 1;
         let command = InputCommand {
-            horizontal,
+            horizontal: input.horizontal,
             transition: self.transition,
             jump_sequence: self.jump_sequence,
-            crouch,
+            crouch: input.crouch,
             sequence: self.input_sequence,
+            attack_sequence: self.attack_sequence,
+            attack_epoch: self.attack_epoch,
+            vertical: input.vertical,
         };
         self.prediction.push(command, scene);
         Some(command)
+    }
+
+    pub(crate) fn practice_target(&self) -> Option<(Aabb2, u32)> {
+        let target = self.geometry.as_ref()?.practice_target?;
+        let (offset, health) = self.prediction.practice_target()?;
+        let delta = Vec2::new(offset, 0.0);
+        Some((
+            Aabb2::new(target.min() + delta, target.max() + delta)?,
+            health,
+        ))
     }
 
     pub(crate) fn own_entity(&self) -> Option<Entity> {
@@ -152,9 +181,12 @@ impl Multiplayer {
             self.clear(world);
             self.transition = snapshot.transition;
             self.jump_sequence = 0;
+            self.attack_sequence = 0;
+            self.attack_epoch = 0;
             self.input_sequence = 0;
             self.input_elapsed = SERVER_TICK;
             self.pending_jump = false;
+            self.pending_attack = false;
             println!(
                 "Network scene {} (transition {})",
                 geometry.id, self.transition
@@ -165,8 +197,13 @@ impl Multiplayer {
             && [state.x, state.y, state.vx, state.vy]
                 .into_iter()
                 .all(f64::is_finite)
+            && (-0.25..=0.25).contains(&state.target_offset)
+            && state.target_health <= 3
         {
             self.zone_status = Some(state.in_zone);
+            self.attack_sequence = self.attack_sequence.max(state.acknowledged_attack);
+            self.input_sequence = self.input_sequence.max(state.acknowledged_input);
+            self.jump_sequence = self.jump_sequence.max(state.acknowledged_jump);
             self.prediction
                 .reconcile(state, self.geometry.as_ref().expect("validated scene"));
         }
@@ -264,6 +301,7 @@ impl Multiplayer {
                 .insert(state.id, (target, state.respawn_epoch, size.y * 0.5));
             if respawned && self.own_id == Some(state.id) {
                 self.pending_jump = false;
+                self.pending_attack = false;
             }
             if !uses_prediction {
                 set_motion(player, world, motion, state.character);

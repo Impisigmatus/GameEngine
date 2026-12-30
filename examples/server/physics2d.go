@@ -19,6 +19,7 @@ type aabb2 struct {
 
 type level struct {
 	colliders []aabb2
+	ladders   []aabb2
 	tiles     *tilemap
 	exit      aabb2
 	spawns    [maxPlayers][2]float64
@@ -81,6 +82,9 @@ func (l level) geometry(id uint32) *protocol.Scene {
 	for _, box := range l.colliders {
 		scene.StaticColliders = append(scene.StaticColliders, box.bounds())
 	}
+	for _, ladder := range l.ladders {
+		scene.Ladders = append(scene.Ladders, ladder.bounds())
+	}
 	scene.PlatformOrigin = l.moving.bounds()
 	scene.PlatformTravel = float32(l.travel)
 	return scene
@@ -122,6 +126,18 @@ func (s slope2) height(x float64) (float64, bool) {
 		return 0, false
 	}
 	return s.leftY + (s.rightY-s.leftY)*(x-s.leftX)/(s.rightX-s.leftX), true
+}
+
+func (s slope2) edgeHeight(start, end float64) (float64, bool) {
+	if s.leftX < s.rightX && start >= s.leftX && start <= s.rightX {
+		if end < s.leftX {
+			return s.leftY, true
+		}
+		if end > s.rightX {
+			return s.rightY, true
+		}
+	}
+	return 0, false
 }
 
 func (l level) platform(tick uint64) aabb2 {
@@ -176,22 +192,57 @@ func (p *player) setCrouch(wanted bool, obstacles []aabb2) {
 	}
 }
 
+type characterAssist struct {
+	coyoteTicks, jumpBufferTicks uint32
+	climbing                     bool
+}
+
+const (
+	coyoteWindow     = 2
+	jumpBufferWindow = 2
+	climbSpeed       = 0.7
+)
+
 func advancePlayer(p *player, obstacles []aabb2, dt float64, horizontal int32, level level, platform, previous aabb2) {
+	advanceCharacter(p, obstacles, dt, horizontal, 0, level, platform, previous, nil)
+}
+
+func advanceCharacter(p *player, obstacles []aabb2, dt float64, horizontal, vertical int32, level level, platform, previous aabb2, assist *characterAssist) {
 	// The platform is one-way. Only an established rider is carried, and
 	// a blocked displacement never pushes their collider through a solid.
 	if p.onPlatform {
 		p.x, _ = sweep(p.x, p.y, platform.minX-previous.minX, obstacles, false, p.halfHeight())
 	}
-	if p.jumpPending && p.grounded && !p.crouched {
+	wasGrounded := p.grounded
+	jumpPressed := p.jumpPending
+	wantsJump, canJump := jumpPressed, p.grounded
+	if assist != nil {
+		if p.grounded {
+			assist.coyoteTicks = coyoteWindow
+		}
+		if jumpPressed {
+			assist.jumpBufferTicks = jumpBufferWindow
+		}
+		wantsJump = wantsJump || assist.jumpBufferTicks > 0
+		canJump = canJump || assist.coyoteTicks > 0 || assist.climbing
+	}
+	jumped := wantsJump && canJump && !p.crouched
+	if jumped {
 		p.vy = jumpSpeed
 		p.grounded = false
 		p.onSlope = false
+		if assist != nil {
+			*assist = characterAssist{}
+		}
 	}
 	p.jumpPending = false
 
 	speed := 1.15
 	if p.crouched {
 		speed = 0.58
+	}
+	if assist != nil {
+		horizontal = max(-1, min(1, horizontal))
 	}
 	desired := float64(horizontal) * speed
 	// Apply acceleration with input and stronger braking on the ground.
@@ -211,24 +262,55 @@ func advancePlayer(p *player, obstacles []aabb2, dt float64, horizontal int32, l
 
 	wasOnSlope := p.onSlope
 	p.onSlope = false
-	if wasOnSlope && slopeUnder {
-		rise := nextSlopeY + half - p.y
+	supportY, hasSupport := nextSlopeY, slopeUnder
+	if assist != nil && wasOnSlope && !slopeUnder && platform.minX < platform.maxX &&
+		nextX > platform.minX-playerHalfExtent && nextX < platform.maxX+playerHalfExtent {
+		if edge, ok := level.slope.edgeHeight(startX, nextX); ok && math.Abs(edge-platform.maxY) <= 1e-6 {
+			supportY, hasSupport = edge, true
+		}
+	}
+	if wasOnSlope && hasSupport {
+		rise := supportY + half - p.y
 		adjusted, stopped := sweep(p.y, nextX, rise, obstacles, true, half)
-		if !stopped || math.Abs(adjusted-(nextSlopeY+half)) < contactTolerance {
-			p.y = nextSlopeY + half
-			p.onSlope = true
+		if !stopped || math.Abs(adjusted-(supportY+half)) < contactTolerance {
+			p.y = supportY + half
 		} else {
 			nextX = startX
 			nextSlopeY, slopeUnder = level.slope.height(startX)
 			p.vx = 0
-			p.onSlope = true
 		}
+		p.onSlope = assist == nil || slopeUnder
 	}
 	p.x = nextX
 	p.walking = nextX != startX
 
-	p.vy += gravity * dt
+	var ladder *aabb2
+	if assist != nil && !jumped && !p.crouched && (vertical != 0 || assist.climbing) {
+		half := p.halfHeight()
+		for i := range level.ladders {
+			bounds := &level.ladders[i]
+			if p.x >= bounds.minX && p.x <= bounds.maxX &&
+				p.y >= bounds.minY-half && p.y <= bounds.maxY+half {
+				ladder = bounds
+				break
+			}
+		}
+	}
+	if assist != nil {
+		assist.climbing = ladder != nil
+	}
+	if ladder != nil {
+		p.vy = float64(max(-1, min(1, vertical))) * climbSpeed
+	} else {
+		p.vy += gravity * dt
+	}
 	nextY, blockedY := sweep(p.y, p.x, p.vy*dt, obstacles, true, half)
+	reachedLadderEnd := false
+	if ladder != nil {
+		clamped := max(ladder.minY-half, min(ladder.maxY+half, nextY))
+		reachedLadderEnd = clamped != nextY
+		nextY = clamped
+	}
 	p.grounded = blockedY && p.vy < 0
 	p.onPlatform = false
 	if p.vy < 0 {
@@ -243,7 +325,15 @@ func advancePlayer(p *player, obstacles []aabb2, dt float64, horizontal int32, l
 		}
 	}
 	p.y = nextY
-	if blockedY || p.grounded {
+	if blockedY || p.grounded || reachedLadderEnd {
 		p.vy = 0
+	}
+	if assist != nil {
+		if !p.grounded && (!wasGrounded || jumped) && assist.coyoteTicks > 0 {
+			assist.coyoteTicks--
+		}
+		if !jumpPressed && (wasGrounded || !p.grounded) && assist.jumpBufferTicks > 0 {
+			assist.jumpBufferTicks--
+		}
 	}
 }

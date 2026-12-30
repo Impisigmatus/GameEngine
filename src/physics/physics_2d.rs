@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::{Entity, Transform, Vec2, World, WorldTransform};
+use crate::{Entity, Mat4, Transform, Vec2, World, WorldTransform};
 
 /// An axis-aligned rectangle in world coordinates with positive area.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,7 +31,7 @@ impl Aabb2 {
 /// A centered box with positive local half-extents.
 #[derive(Clone, Copy, Debug)]
 pub struct Collider2d {
-    half_extents: Vec2,
+    pub(super) half_extents: Vec2,
 }
 
 impl Collider2d {
@@ -56,7 +56,7 @@ impl Collider2d {
 /// A static or dynamic body with linear velocity and acceleration.
 #[derive(Clone, Copy, Debug)]
 pub struct RigidBody2d {
-    dynamic: bool,
+    pub(super) dynamic: bool,
     pub velocity: Vec2,
     pub acceleration: Vec2,
 }
@@ -214,6 +214,10 @@ fn static_bounds(
     let Some(WorldTransform(matrix)) = world.get::<WorldTransform>(entity) else {
         return collider.bounds(transform);
     };
+    enclosure(collider, *matrix)
+}
+
+pub(super) fn enclosure(collider: Collider2d, matrix: Mat4) -> Option<Aabb2> {
     let mut min = Vec2::splat(f32::INFINITY);
     let mut max = Vec2::splat(f32::NEG_INFINITY);
     for sign in [
@@ -234,7 +238,7 @@ fn static_bounds(
     Aabb2::new(min, max)
 }
 
-fn advance(
+pub(super) fn advance(
     mut position: Vec2,
     half: Vec2,
     mut velocity: Vec2,

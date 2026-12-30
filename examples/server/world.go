@@ -25,6 +25,10 @@ type player struct {
 	grounded, jumpPending bool
 	walking               bool
 	jumpSequence          uint64
+	attackSequence        uint64
+	acknowledgedAttack    uint64
+	vertical              int32
+	movement              characterAssist
 	inputSequence         uint64
 	acknowledgedInput     uint64
 	lastInput             time.Time
@@ -45,6 +49,7 @@ type world struct {
 	zoneSequence uint64
 	zoneEvents   []*protocol.ZoneEvent
 	checkpoint   int
+	practice     practiceState
 }
 
 func (w *world) join() (uint64, <-chan *protocol.Packet, uint64) {
@@ -143,7 +148,7 @@ func (w *world) restorePlayer(id uint64, saved player, transition uint64) (uint6
 
 func (w *world) input(id uint64, command *protocol.InputCommand, now time.Time) bool {
 	x := command.GetHorizontal()
-	if x < -1 || x > 1 {
+	if x < -1 || x > 1 || command.GetVertical() < -1 || command.GetVertical() > 1 {
 		return false
 	}
 	w.mu.Lock()
@@ -165,6 +170,10 @@ func (w *world) input(id uint64, command *protocol.InputCommand, now time.Time) 
 		p.jumpSequence = sequence
 		p.jumpPending = true
 	}
+	if command.GetAttackEpoch() == p.respawnEpoch {
+		p.attackSequence = max(p.attackSequence, command.GetAttackSequence())
+	}
+	p.vertical = command.GetVertical()
 	p.horizontal, p.wantsCrouch, p.lastInput = x, command.GetCrouch(), now
 	return true
 }
@@ -184,6 +193,7 @@ func (w *world) switchLevel(next level, ids []uint64) bool {
 	}
 	w.transition++
 	w.sceneTick = 0
+	w.practice = newPracticeState()
 	w.checkpoint = 0
 	for _, id := range ids {
 		p := w.players[id]
@@ -204,6 +214,7 @@ func (w *world) advanceTimed(now time.Time, hz uint64, trace *traceWriter, roomI
 	scene := w.currentLevel()
 	previousPlatform := scene.platformAt(w.sceneTick, hz)
 	w.sceneTick++
+	w.practice.update(w.sceneTick)
 	platform := scene.platformAt(w.sceneTick, hz)
 	ids := make([]uint64, 0, len(w.players))
 	for id := range w.players {
@@ -213,11 +224,12 @@ func (w *world) advanceTimed(now time.Time, hz uint64, trace *traceWriter, roomI
 
 	for _, id := range ids {
 		p := w.players[id]
-		var horizontal int32
+		var horizontal, vertical int32
 		var crouch bool
 		if now.Sub(p.lastInput) < inputTimeout {
-			horizontal, crouch = p.horizontal, p.wantsCrouch
+			horizontal, vertical, crouch = p.horizontal, p.vertical, p.wantsCrouch
 		} else {
+			p.acknowledgedAttack = p.attackSequence
 			p.jumpPending = false
 		}
 		obstacles := append(make([]aabb2, 0, len(scene.colliders)+len(ids)), scene.colliders...)
@@ -229,16 +241,20 @@ func (w *world) advanceTimed(now time.Time, hz uint64, trace *traceWriter, roomI
 		// Standing through the underside of a one-way platform is forbidden too.
 		var sample traceStep
 		if trace != nil {
-			sample = trace.capture(w, roomID, id, now, horizontal, crouch, p, obstacles)
+			sample = trace.capture(w, roomID, id, now, horizontal, vertical, crouch, p, obstacles)
 		}
 		p.setCrouch(crouch, append(obstacles, platform))
-		advancePlayer(p, obstacles, 1/float64(hz), horizontal, scene, platform, previousPlatform)
+		advanceWorldPlayer(p, obstacles, 1/float64(hz), horizontal, vertical, scene, platform, previousPlatform)
 		p.acknowledgedInput = p.inputSequence
 		if p.y < respawnY {
 			w.respawn(id, p)
 		}
+		if p.attackSequence > p.acknowledgedAttack {
+			p.acknowledgedAttack = p.attackSequence
+			w.practice.attack(float32(p.x), float32(p.y), w.sceneTick, hz)
+		}
 		if trace != nil {
-			trace.complete(sample, p)
+			trace.complete(sample, p, w.practice)
 		}
 	}
 
@@ -277,6 +293,7 @@ func (w *world) advanceTimed(now time.Time, hz uint64, trace *traceWriter, roomI
 		})
 	}
 	geometry := scene.geometry(uint32(w.transition%uint64(len(levels))) + 1)
+	geometry.PracticeTarget = practiceBounds().bounds()
 	platforms := []*protocol.Platform{{Id: 1, Bounds: platform.bounds()}}
 	events := append([]*protocol.ZoneEvent(nil), w.zoneEvents...)
 	for _, p := range w.players {
@@ -289,6 +306,9 @@ func (w *world) advanceTimed(now time.Time, hz uint64, trace *traceWriter, roomI
 					Crouched: p.crouched, OnSlope: p.onSlope, OnPlatform: p.onPlatform,
 					AcknowledgedInput: p.acknowledgedInput, AcknowledgedJump: p.jumpSequence,
 					SceneTick: w.sceneTick, InZone: p.inZone, RespawnEpoch: p.respawnEpoch,
+					AcknowledgedAttack: p.acknowledgedAttack, TargetHealth: w.practice.health,
+					TargetInvulnerableUntil: w.practice.invulnerableUntil, TargetOffset: w.practice.offset,
+					CoyoteTicks: p.movement.coyoteTicks, JumpBufferTicks: p.movement.jumpBufferTicks, Climbing: p.movement.climbing,
 				},
 			},
 		}}
@@ -299,6 +319,14 @@ func (w *world) advanceTimed(now time.Time, hz uint64, trace *traceWriter, roomI
 		}
 		p.snapshots <- packet
 	}
+}
+
+func advanceWorldPlayer(p *player, obstacles []aabb2, dt float64, horizontal, vertical int32, scene level, platform, previous aabb2) {
+	var assist *characterAssist
+	if len(scene.ladders) > 0 {
+		assist = &p.movement
+	}
+	advanceCharacter(p, obstacles, dt, horizontal, vertical, scene, platform, previous, assist)
 }
 
 // Snapshots can be coalesced by the network worker, so retain recent events.
@@ -366,7 +394,8 @@ func (p *player) resetRespawnPosition(x, y float64) {
 	*p = player{
 		x: x, y: y, slot: p.slot, character: p.character, snapshots: p.snapshots,
 		inputSequence: p.inputSequence, acknowledgedInput: p.acknowledgedInput,
-		jumpSequence: p.jumpSequence, respawnEpoch: p.respawnEpoch + 1,
+		jumpSequence: p.jumpSequence, attackSequence: p.attackSequence,
+		acknowledgedAttack: p.attackSequence, respawnEpoch: p.respawnEpoch + 1,
 	}
 }
 

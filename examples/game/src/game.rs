@@ -579,6 +579,19 @@ impl ExampleGame {
                     end: to,
                     color: [0.24, 0.82, 1.0],
                 }))
+                .chain(scene.ladders.iter().flat_map(|bounds| {
+                    collider_lines(bounds.min(), bounds.max(), [0.86, 0.74, 0.40])
+                }))
+                .chain(self.multiplayer.practice_target().into_iter().flat_map(
+                    |(bounds, health)| {
+                        let color = if health > 0 {
+                            [1.0, 0.4, 0.21]
+                        } else {
+                            [0.36, 0.36, 0.36]
+                        };
+                        collider_lines(bounds.min(), bounds.max(), color)
+                    },
+                ))
                 .chain(scene.zones.iter().flat_map(|bounds| {
                     collider_lines(bounds.min(), bounds.max(), [0.9, 0.32, 0.95])
                 }))
@@ -722,10 +735,16 @@ impl Game for ExampleGame {
         if let Some(client) = &self.network {
             let jump = !gameplay_blocked && input.action(MOVE_UP).pressed;
             let crouch = !gameplay_blocked && input.action(MOVE_DOWN).held;
-            if let Some(command) =
-                self.multiplayer
-                    .sample_input(i32::from(horizontal), jump, crouch, timestep, false)
-            {
+            let pressed = |key| !gameplay_blocked && input.button(InputButton::Key(key)).pressed;
+            let held = |key| !gameplay_blocked && input.button(InputButton::Key(key)).held;
+            let sample = crate::multiplayer::SampledInput {
+                horizontal: i32::from(horizontal),
+                jump,
+                crouch,
+                attack: pressed(KeyCode::KeyJ),
+                vertical: i32::from(held(KeyCode::KeyE)) - i32::from(held(KeyCode::KeyQ)),
+            };
+            if let Some(command) = self.multiplayer.sample_input(sample, timestep, false) {
                 client.set_input(self.lobby_ui.membership(), command);
             }
             return;
@@ -861,9 +880,11 @@ impl Game for ExampleGame {
         if !was_open
             && menu.blocks_gameplay
             && let Some(client) = &self.network
-            && let Some(command) =
-                self.multiplayer
-                    .sample_input(0, false, false, Duration::ZERO, true)
+            && let Some(command) = self.multiplayer.sample_input(
+                crate::multiplayer::SampledInput::default(),
+                Duration::ZERO,
+                true,
+            )
         {
             client.set_input(self.lobby_ui.membership(), command);
         }
@@ -1030,7 +1051,15 @@ impl Game for ExampleGame {
         } else if self.local_mode {
             format!("{left}/{right}: MOVE  TAB: LEVEL  F1: COLLIDERS")
         } else {
-            format!("{left}/{right}: MOVE  {jump}: JUMP  {crouch}: CROUCH")
+            {
+                let target = self
+                    .multiplayer
+                    .practice_target()
+                    .map_or(0, |(_, health)| health);
+                format!(
+                    "{left}/{right}: MOVE  {jump}: JUMP  {crouch}: CROUCH  E/Q: CLIMB  J: ATTACK  TARGET: {target}/3"
+                )
+            }
         };
         let shortcuts = if pad_connected {
             "START: MENU   SELECT: SETTINGS"

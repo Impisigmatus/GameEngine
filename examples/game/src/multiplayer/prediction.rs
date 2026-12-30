@@ -1,13 +1,14 @@
 use std::collections::VecDeque;
 
-use game_engine::{Aabb2, Vec2};
+use game_engine::{
+    CharacterController2d, CharacterInput2d, CharacterState2d, CharacterTerrain2d, Vec2,
+};
 
 use crate::multiplayer::network::{
     SceneGeometry,
     protocol::{InputCommand, PlayerMotion, PredictionState},
 };
 
-const CONTACT_TOLERANCE: f64 = 1e-6;
 const MAX_PENDING: usize = 12;
 
 #[derive(Default)]
@@ -83,6 +84,12 @@ impl Prediction {
             .map(|state| position(state) + self.correction)
     }
 
+    pub(crate) fn practice_target(&self) -> Option<(f32, u32)> {
+        self.state
+            .as_ref()
+            .map(|state| (state.target_offset, state.target_health))
+    }
+
     pub(crate) fn pose(&self) -> Option<(bool, PlayerMotion)> {
         let state = self.state.as_ref()?;
         let motion = if !state.grounded {
@@ -104,92 +111,6 @@ fn position(state: &PredictionState) -> Vec2 {
     Vec2::new(state.x as f32, state.y as f32)
 }
 
-#[derive(Clone, Copy)]
-struct Bounds {
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-}
-
-impl From<Aabb2> for Bounds {
-    fn from(bounds: Aabb2) -> Self {
-        Self {
-            min_x: f64::from(bounds.min().x),
-            min_y: f64::from(bounds.min().y),
-            max_x: f64::from(bounds.max().x),
-            max_y: f64::from(bounds.max().y),
-        }
-    }
-}
-
-fn platform_at(scene: &SceneGeometry, tick: u64, hz: u64) -> Option<Bounds> {
-    let (origin, travel) = scene.platform_motion?;
-    let phase = (tick % (4 * hz)) as f64 / (2 * hz) as f64;
-    let delta = f64::from(travel) * (1.0 - (phase - 1.0).abs());
-    let mut bounds = Bounds::from(origin);
-    bounds.min_x += delta;
-    bounds.max_x += delta;
-    Some(bounds)
-}
-
-fn sweep(
-    center: f64,
-    cross: f64,
-    delta: f64,
-    obstacles: &[Aabb2],
-    width: f64,
-    height: f64,
-    vertical: bool,
-) -> (f64, bool) {
-    let mut target = center + delta;
-    let mut blocked = false;
-    for obstacle in obstacles.iter().copied().map(Bounds::from) {
-        let (min, max, cross_min, cross_max, extent, cross_extent) = if vertical {
-            (
-                obstacle.min_y,
-                obstacle.max_y,
-                obstacle.min_x,
-                obstacle.max_x,
-                height,
-                width,
-            )
-        } else {
-            (
-                obstacle.min_x,
-                obstacle.max_x,
-                obstacle.min_y,
-                obstacle.max_y,
-                width,
-                height,
-            )
-        };
-        if cross <= cross_min - cross_extent + CONTACT_TOLERANCE
-            || cross >= cross_max + cross_extent - CONTACT_TOLERANCE
-        {
-            continue;
-        }
-        let (near, far) = (min - extent, max + extent);
-        if delta > 0.0 && center <= near + CONTACT_TOLERANCE && target >= near {
-            (target, blocked) = (near, true);
-        }
-        if delta < 0.0 && center >= far - CONTACT_TOLERANCE && target <= far {
-            (target, blocked) = (far, true);
-        }
-    }
-    (target, blocked)
-}
-
-fn slope_height(scene: &SceneGeometry, x: f64) -> Option<f64> {
-    scene.slopes.iter().find_map(|&(left, right)| {
-        let (left_x, right_x) = (f64::from(left.x), f64::from(right.x));
-        (left_x..=right_x).contains(&x).then(|| {
-            f64::from(left.y)
-                + (f64::from(right.y) - f64::from(left.y)) * (x - left_x) / (right_x - left_x)
-        })
-    })
-}
-
 fn step_input_interval(
     state: &mut PredictionState,
     input: &InputCommand,
@@ -202,146 +123,73 @@ fn step_input_interval(
 }
 
 fn step_at_hz(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry, hz: u64) {
-    let dt = 1.0 / hz as f64;
-    let width = f64::from(scene.player_half_extent);
-    let crouched_height = f64::from(scene.crouched_half_height);
-    let mut height = if state.crouched {
-        crouched_height
-    } else {
-        width
+    step_character(state, input, scene, hz, !scene.ladders.is_empty());
+    super::combat::step_predicted(state, input, scene, hz);
+}
+
+fn step_character(
+    state: &mut PredictionState,
+    input: &InputCommand,
+    scene: &SceneGeometry,
+    hz: u64,
+    movement_assist: bool,
+) {
+    let controller = CharacterController2d {
+        half_width: f64::from(scene.player_half_extent),
+        standing_half_height: f64::from(scene.player_half_extent),
+        crouched_half_height: f64::from(scene.crouched_half_height),
+        coyote_ticks: if movement_assist { 2 } else { 0 },
+        jump_buffer_ticks: if movement_assist { 2 } else { 0 },
+        ..Default::default()
     };
-    let previous_platform = platform_at(scene, state.scene_tick, hz);
-    state.scene_tick = state.scene_tick.wrapping_add(1);
-    let platform = platform_at(scene, state.scene_tick, hz);
-    let obstacles = &scene.colliders;
-    if input.crouch != state.crouched {
-        let new_height = if input.crouch { crouched_height } else { width };
-        let y = state.y + new_height - height;
-        let blocked = obstacles
-            .iter()
-            .copied()
-            .map(Bounds::from)
-            .chain(platform)
-            .any(|box_| {
-                state.x - width < box_.max_x - CONTACT_TOLERANCE
-                    && state.x + width > box_.min_x + CONTACT_TOLERANCE
-                    && y - new_height < box_.max_y - CONTACT_TOLERANCE
-                    && y + new_height > box_.min_y + CONTACT_TOLERANCE
-            });
-        if input.crouch || !blocked {
-            state.y = y;
-            state.crouched = input.crouch;
-            height = new_height;
-        }
-    }
-    if state.on_platform
-        && let (Some(previous), Some(current)) = (previous_platform, platform)
-    {
-        state.x = sweep(
-            state.x,
-            state.y,
-            current.min_x - previous.min_x,
-            obstacles,
-            width,
-            height,
-            false,
-        )
-        .0;
-    }
-    if input.jump_sequence > state.acknowledged_jump {
+    let terrain = CharacterTerrain2d {
+        colliders: &scene.colliders,
+        slopes: &scene.slopes,
+        platform_motion: scene.platform_motion,
+        ladders: &scene.ladders,
+    };
+    let jump_pressed = input.jump_sequence > state.acknowledged_jump;
+    if jump_pressed {
         state.acknowledged_jump = input.jump_sequence;
-        if state.grounded && !state.crouched {
-            state.vy = 2.1;
-            state.grounded = false;
-            state.on_slope = false;
-        }
     }
-    let speed = if state.crouched { 0.58 } else { 1.15 };
-    let desired = f64::from(input.horizontal) * speed;
-    let acceleration = if input.horizontal == 0 && state.grounded {
-        28.0
-    } else {
-        20.0
+    let mut character = CharacterState2d {
+        x: state.x,
+        y: state.y,
+        vx: state.vx,
+        vy: state.vy,
+        grounded: state.grounded,
+        on_slope: state.on_slope,
+        on_platform: state.on_platform,
+        crouched: state.crouched,
+        scene_tick: state.scene_tick,
+        coyote_left: state.coyote_ticks,
+        jump_buffer_left: state.jump_buffer_ticks,
+        climbing: state.climbing,
     };
-    state.vx += (desired - state.vx).clamp(-acceleration * dt, acceleration * dt);
-    let start_x = state.x;
-    let (mut x, blocked_x) = sweep(
-        state.x,
-        state.y,
-        state.vx * dt,
-        obstacles,
-        width,
-        height,
-        false,
+    controller.step(
+        &mut character,
+        CharacterInput2d {
+            horizontal: input.horizontal,
+            vertical: input.vertical,
+            jump_pressed,
+            crouch: input.crouch,
+        },
+        &terrain,
+        hz,
     );
-    if blocked_x {
-        state.vx = 0.0;
-    }
 
-    let mut slope = slope_height(scene, x);
-    let was_on_slope = state.on_slope;
-    state.on_slope = false;
-    if let Some(y) = slope
-        && was_on_slope
-    {
-        let expected = y + height;
-        let (adjusted, stopped) = sweep(
-            state.y,
-            x,
-            expected - state.y,
-            obstacles,
-            width,
-            height,
-            true,
-        );
-        if !stopped || (adjusted - expected).abs() < CONTACT_TOLERANCE {
-            state.y = expected;
-        } else {
-            x = start_x;
-            slope = slope_height(scene, x);
-            state.vx = 0.0;
-        }
-        state.on_slope = true;
-    }
-    state.x = x;
-
-    state.vy -= 3.0 * dt;
-    let (mut y, blocked_y) = sweep(
-        state.y,
-        state.x,
-        state.vy * dt,
-        obstacles,
-        width,
-        height,
-        true,
-    );
-    state.grounded = blocked_y && state.vy < 0.0;
-    state.on_platform = false;
-    if state.vy < 0.0 {
-        if let Some(slope_y) = slope
-            && (state.on_slope || state.y - height >= slope_y - CONTACT_TOLERANCE)
-            && y <= slope_y + height
-        {
-            y = slope_y + height;
-            state.grounded = true;
-            state.on_slope = true;
-        }
-        if let Some(platform) = platform
-            && state.x > platform.min_x - width
-            && state.x < platform.max_x + width
-            && state.y - height >= platform.max_y - CONTACT_TOLERANCE
-            && y <= platform.max_y + height
-        {
-            y = platform.max_y + height;
-            state.grounded = true;
-            state.on_slope = false;
-            state.on_platform = true;
-        }
-    }
-    state.y = y;
-    if blocked_y || state.grounded {
-        state.vy = 0.0;
-    }
+    state.x = character.x;
+    state.y = character.y;
+    state.vx = character.vx;
+    state.vy = character.vy;
+    state.grounded = character.grounded;
+    state.on_slope = character.on_slope;
+    state.on_platform = character.on_platform;
+    state.crouched = character.crouched;
+    state.scene_tick = character.scene_tick;
+    state.coyote_ticks = character.coyote_left;
+    state.jump_buffer_ticks = character.jump_buffer_left;
+    state.climbing = character.climbing;
 }
 
 #[cfg(test)]
@@ -353,6 +201,7 @@ fn step(state: &mut PredictionState, input: &InputCommand, scene: &SceneGeometry
 mod tests {
     use super::*;
     use crate::multiplayer::network::{protocol::Scene, test_tilemap};
+    use game_engine::Aabb2;
 
     fn test_scene() -> SceneGeometry {
         let floor = crate::multiplayer::network::protocol::StaticCollider2d {
@@ -496,7 +345,7 @@ mod tests {
                 crouched: flag(9),
                 ..Default::default()
             };
-            step_at_hz(
+            step_character(
                 &mut state,
                 &InputCommand {
                     horizontal: fields[10].parse().unwrap(),
@@ -506,6 +355,7 @@ mod tests {
                 },
                 &scene,
                 20,
+                false,
             );
             let actual = [state.x, state.y, state.vx, state.vy];
             for (index, value) in actual.into_iter().enumerate() {

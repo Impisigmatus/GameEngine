@@ -33,7 +33,7 @@ use protocol::{
     Disconnect, EchoRequest, Hello, InputCommand, Packet, Ping, WorldSnapshot, packet::Body,
 };
 
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 const RESUME_TOKEN_SIZE: usize = 32;
 pub(crate) const TILE_COUNT: u8 = 4;
 const INPUT_INTERVAL: Duration = Duration::from_millis(50);
@@ -63,6 +63,8 @@ pub(crate) struct SceneGeometry {
     pub(crate) slopes: Vec<(Vec2, Vec2)>,
     pub(crate) zones: Vec<Aabb2>,
     pub(crate) platform_motion: Option<(Aabb2, f32)>,
+    pub(crate) ladders: Vec<Aabb2>,
+    pub(crate) practice_target: Option<Aabb2>,
 }
 
 impl SceneGeometry {
@@ -156,8 +158,23 @@ impl SceneGeometry {
                 Ok((decode_bounds(origin)?, scene.platform_travel))
             })
             .transpose()?;
+        if scene.ladders.len() > 16 {
+            return Err(invalid("too many ladders"));
+        }
+        let ladders = scene
+            .ladders
+            .iter()
+            .map(decode_bounds)
+            .collect::<io::Result<_>>()?;
+        let practice_target = scene
+            .practice_target
+            .as_ref()
+            .map(decode_bounds)
+            .transpose()?;
         Ok(Self {
             id: scene.id,
+            ladders,
+            practice_target,
             platform_motion,
             tilemap,
             exit: decode_bounds(scene.exit.as_ref().ok_or_else(|| invalid("missing exit"))?)?,
@@ -1207,6 +1224,106 @@ mod tests {
             .iter()
             .find(|player| player.id == id)
             .map(|p| (p.x, p.y))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go server binary at GAME_SERVER_BIN"]
+    async fn combat_prediction_matches_server_and_second_client() {
+        use crate::multiplayer::prediction::Prediction;
+
+        let binary = std::env::var_os("GAME_SERVER_BIN").expect("set GAME_SERVER_BIN");
+        let (_server, address) = launch_server(binary);
+        let (mut host, _host_worker) = NetworkClient::start(address).unwrap();
+        let host_id = connected_id(&host);
+        let room = create_room(&host).await;
+        let (mut guest, _guest_worker) = NetworkClient::start(address).unwrap();
+        connected_id(&guest);
+        join_room(&guest, room).await;
+        start_room(&host, Some(&guest)).await;
+
+        let initial = wait_for_snapshot(&mut host, |snapshot| snapshot.scene.is_some()).await;
+        let geometry = SceneGeometry::from_scene(initial.scene.as_ref().unwrap()).unwrap();
+        let target = geometry.practice_target.unwrap();
+        drive_until(
+            &mut host,
+            InputCommand {
+                horizontal: 1,
+                ..Default::default()
+            },
+            |snapshot| {
+                position(snapshot, host_id)
+                    .is_some_and(|(x, y)| x > target.min().x - 0.40 && y < target.max().y + 0.09)
+            },
+        )
+        .await;
+        let ready = drive_until(
+            &mut host,
+            InputCommand {
+                sequence: 1,
+                ..Default::default()
+            },
+            |snapshot| {
+                snapshot
+                    .prediction
+                    .as_ref()
+                    .is_some_and(|state| state.acknowledged_input == 1)
+            },
+        )
+        .await;
+        let baseline = ready.prediction.unwrap();
+        assert_eq!(baseline.target_health, 3);
+        let attack = InputCommand {
+            sequence: 2,
+            attack_sequence: 1,
+            transition: ready.transition,
+            ..Default::default()
+        };
+        let mut prediction = Prediction::default();
+        prediction.reconcile(baseline, &geometry);
+        prediction.push(attack, &geometry);
+        let expected = prediction.practice_target().unwrap();
+        assert_eq!(expected.1, 2);
+
+        let confirmed = drive_until(&mut host, attack, |snapshot| {
+            snapshot
+                .prediction
+                .as_ref()
+                .is_some_and(|state| state.acknowledged_attack == 1)
+        })
+        .await
+        .prediction
+        .unwrap();
+        assert_eq!((confirmed.target_offset, confirmed.target_health), expected);
+        let remote = wait_for_snapshot(&mut guest, |snapshot| {
+            snapshot
+                .prediction
+                .as_ref()
+                .is_some_and(|state| state.target_health == 2)
+        })
+        .await
+        .prediction
+        .unwrap();
+        assert_eq!(remote.target_offset, expected.0);
+        assert_eq!(remote.acknowledged_attack, 0);
+
+        let repeated = drive_until(
+            &mut host,
+            InputCommand {
+                sequence: 3,
+                ..attack
+            },
+            |snapshot| {
+                snapshot.prediction.as_ref().is_some_and(|state| {
+                    state.acknowledged_input == 3
+                        && state.scene_tick > confirmed.target_invulnerable_until
+                })
+            },
+        )
+        .await
+        .prediction
+        .unwrap();
+        assert_eq!((repeated.target_offset, repeated.target_health), expected);
+        assert_eq!(repeated.acknowledged_attack, 1);
     }
 
     #[tokio::test]

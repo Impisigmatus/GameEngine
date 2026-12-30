@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	protocolVersion  = 11
+	protocolVersion  = 12
 	maxMessageSize   = 64 * 1024
 	handshakeTimeout = 5 * time.Second
 	idleTimeout      = 8 * time.Second
@@ -83,7 +83,7 @@ func handleClient(conn net.Conn, lobby *lobby) error {
 func handleClientTimed(conn net.Conn, lobby *lobby, hz uint64) error {
 	version := uint32(protocolVersion)
 	if hz == 60 {
-		version = 60_011
+		version = 60_012
 	} // Reserved profile for the local timing experiment.
 	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		return err

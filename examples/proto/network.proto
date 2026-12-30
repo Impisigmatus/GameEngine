@@ -98,6 +98,9 @@ message InputCommand {
   uint64 jump_sequence = 4;
   bool crouch = 5;
   uint64 sequence = 6;
+  uint64 attack_sequence = 7;
+  sint32 vertical = 8;
+  uint64 attack_epoch = 9;
 }
 
 // Movement state is sampled on the same server tick as position.
@@ -133,6 +136,13 @@ message PredictionState {
   uint64 scene_tick = 11;
   bool in_zone = 12;
   uint64 respawn_epoch = 13;
+  uint64 acknowledged_attack = 14;
+  uint32 target_health = 15;
+  uint64 target_invulnerable_until = 16;
+  float target_offset = 17;
+  uint32 coyote_ticks = 18;
+  uint32 jump_buffer_ticks = 19;
+  bool climbing = 20;
 }
 
 message TileLayer {
@@ -186,6 +196,8 @@ message Scene {
   float crouched_half_height = 8;
   StaticCollider2d platform_origin = 9;
   float platform_travel = 10;
+  repeated StaticCollider2d ladders = 11;
+  StaticCollider2d practice_target = 12;
 }
 
 message WorldSnapshot {

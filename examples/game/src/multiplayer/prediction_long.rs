@@ -1,5 +1,6 @@
 use super::*;
 use crate::multiplayer::network::{protocol::Scene, test_tilemap};
+use game_engine::Aabb2;
 
 fn initial(scenario: u32) -> PredictionState {
     let (x, y) = if scenario == 2 {
@@ -66,7 +67,7 @@ fn long_prediction_matches_go_checkpoints() {
             if seed >> 16 & 31 == 0 {
                 input.jump_sequence += 1;
             }
-            step_at_hz(&mut state, &input, &scene, hz);
+            step_character(&mut state, &input, &scene, hz, false);
             if state.y < -1.05 {
                 state = PredictionState {
                     respawn_epoch: state.respawn_epoch + 1,

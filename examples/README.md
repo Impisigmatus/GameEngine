@@ -35,6 +35,9 @@ cargo run --locked --example <имя>
 | Импорт Tiled | [tiled-import](tiled-import/README.md) |
 | Камера | [camera](camera/README.md) |
 | Физика платформера | [platform-physics](platform-physics/README.md) |
+| Формы, иерархия и триггеры 2D | [physics-shapes](physics-shapes/README.md) |
+| Контроллер платформера, лестницы и буфер прыжка | [platform-controller](platform-controller/README.md) |
+| Хитбоксы, урон и проверка пути снаряда | [combat-2d](combat-2d/README.md) |
 | Движение с видом сверху | [topdown-movement](topdown-movement/README.md) |
 | Частицы | [particles](particles/README.md) |
 | Свет и тени | [lighting](lighting/README.md) |

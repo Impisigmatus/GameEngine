@@ -60,7 +60,7 @@ async fn platformer_timing_scenario() {
     assert!((5..=120).contains(&seconds));
     let mut connection = TcpConnection::connect(address).await.unwrap();
     let membership = tokio::time::timeout(Duration::from_secs(10), async {
-        let protocol_version = if hz == 20 { VERSION } else { 60_011 };
+        let protocol_version = if hz == 20 { VERSION } else { 60_012 };
         send(
             &mut connection,
             Body::Hello(Hello {
@@ -112,6 +112,7 @@ async fn platformer_timing_scenario() {
                     transition, sequence, jump_sequence,
                     horizontal: if phase < 45 { 1 } else if phase < 95 { -1 } else { 0 },
                     crouch: (12..22).contains(&phase) || (60..70).contains(&phase),
+                    ..Default::default()
                 };
                 let now = unix_ns();
                 let start = *first_input.get_or_insert(now);

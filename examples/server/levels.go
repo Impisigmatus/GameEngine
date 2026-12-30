@@ -120,6 +120,7 @@ func (source levelExport) level() (level, error) {
 	l.exit = exit
 	l.zone = checkpoint
 	l.moving = platform
+	l.ladders = []aabb2{l.ladder()}
 	l.travel = *source.Travel
 	l.slope = slope2{*source.Slope[0][0], *source.Slope[0][1], *source.Slope[1][0], *source.Slope[1][1]}
 	l.tiles = tiles
@@ -148,4 +149,11 @@ func validCoordinate(coordinate *float64) bool {
 
 func validWireBounds(box aabb2) bool {
 	return float32(box.minX) < float32(box.maxX) && float32(box.minY) < float32(box.maxY)
+}
+
+func (l level) ladder() aabb2 {
+	center := (l.moving.minX + l.moving.maxX) * 0.5
+	// Canonicalize the authoritative bounds to the precision of the wire.
+	wire := func(value float64) float64 { return float64(float32(value)) }
+	return aabb2{wire(center - 0.09), wire(-0.40), wire(center + 0.09), wire(l.moving.maxY + 0.10)}
 }
