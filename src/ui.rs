@@ -1,5 +1,7 @@
+mod focus;
 mod inventory;
 mod minimap;
+pub use focus::{UiFocus, UiNavInput};
 pub use inventory::InventoryGrid;
 pub use minimap::{MinimapArea, MinimapMarker, MinimapView};
 

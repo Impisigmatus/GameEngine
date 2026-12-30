@@ -3,7 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use game_engine::{Context, InputButton, KeyCode};
+use game_engine::{
+    Context, GamepadAxis, GamepadBinding, GamepadButton, GamepadDeadZones, InputButton, KeyCode,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::game::{MOVE_DOWN, MOVE_LEFT, MOVE_RIGHT, MOVE_UP};
@@ -24,19 +26,104 @@ const KEYS: &[(&str, KeyCode)] = &[
     ("K", KeyCode::KeyK),
 ];
 
+const PAD_BUTTONS: &[(&str, GamepadButton)] = &[
+    ("SOUTH", GamepadButton::South),
+    ("LEFT BUMPER", GamepadButton::LeftBumper),
+    ("RIGHT BUMPER", GamepadButton::RightBumper),
+    ("LEFT THUMB", GamepadButton::LeftThumb),
+    ("RIGHT THUMB", GamepadButton::RightThumb),
+    ("DPAD LEFT", GamepadButton::DPadLeft),
+    ("DPAD RIGHT", GamepadButton::DPadRight),
+    ("DPAD UP", GamepadButton::DPadUp),
+    ("DPAD DOWN", GamepadButton::DPadDown),
+];
+
+const PAD_AXES: &[(&str, GamepadAxis, bool)] = &[
+    ("LEFT STICK LEFT", GamepadAxis::LeftStickX, false),
+    ("LEFT STICK RIGHT", GamepadAxis::LeftStickX, true),
+    ("LEFT STICK UP", GamepadAxis::LeftStickY, true),
+    ("LEFT STICK DOWN", GamepadAxis::LeftStickY, false),
+    ("RIGHT STICK LEFT", GamepadAxis::RightStickX, false),
+    ("RIGHT STICK RIGHT", GamepadAxis::RightStickX, true),
+    ("RIGHT STICK UP", GamepadAxis::RightStickY, true),
+    ("RIGHT STICK DOWN", GamepadAxis::RightStickY, false),
+    ("LEFT TRIGGER", GamepadAxis::LeftTrigger, true),
+    ("RIGHT TRIGGER", GamepadAxis::RightTrigger, true),
+];
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct PadSettings {
+    pub(crate) bindings: [String; 4],
+    pub(crate) stick_dead_zone: f32,
+    pub(crate) trigger_dead_zone: f32,
+}
+
+impl Default for PadSettings {
+    fn default() -> Self {
+        Self {
+            bindings: [
+                "LEFT STICK LEFT",
+                "LEFT STICK RIGHT",
+                "SOUTH",
+                "LEFT TRIGGER",
+            ]
+            .map(str::to_owned),
+            stick_dead_zone: 0.20,
+            trigger_dead_zone: 0.10,
+        }
+    }
+}
+
+impl PadSettings {
+    pub(crate) fn binding(name: &str) -> Option<GamepadBinding> {
+        PAD_BUTTONS
+            .iter()
+            .find_map(|&(id, button)| (id == name).then_some(GamepadBinding::Button(button)))
+            .or_else(|| {
+                PAD_AXES.iter().find_map(|&(id, axis, positive)| {
+                    (id == name).then_some(GamepadBinding::Axis { axis, positive })
+                })
+            })
+    }
+
+    pub(crate) fn name(binding: GamepadBinding) -> Option<&'static str> {
+        PAD_BUTTONS
+            .iter()
+            .map(|&(name, button)| (name, GamepadBinding::Button(button)))
+            .chain(
+                PAD_AXES
+                    .iter()
+                    .map(|&(name, axis, positive)| (name, GamepadBinding::Axis { axis, positive })),
+            )
+            .find_map(|(name, candidate)| (candidate == binding).then_some(name))
+    }
+
+    fn valid(&self) -> bool {
+        (0.0..=0.90).contains(&self.stick_dead_zone)
+            && (0.0..=0.90).contains(&self.trigger_dead_zone)
+            && self.bindings.iter().enumerate().all(|(index, name)| {
+                Self::binding(name).is_some() && !self.bindings[..index].contains(name)
+            })
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct GameSettings {
     version: u32,
     pub(crate) keys: [String; 4],
     pub(crate) fullscreen: bool,
+    #[serde(default)]
+    pub(crate) pad: PadSettings,
 }
 
 impl Default for GameSettings {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             keys: ["LEFT", "RIGHT", "UP", "DOWN"].map(str::to_owned),
             fullscreen: false,
+            pad: PadSettings::default(),
         }
     }
 }
@@ -58,8 +145,13 @@ impl GameSettings {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let settings: Self = serde_json::from_slice(&bytes)?;
-        if settings.version != 1
+        let mut settings: Self = serde_json::from_slice(&bytes)?;
+        if settings.version == 1 {
+            settings.version = 2;
+            settings.pad = PadSettings::default();
+        }
+        if settings.version != 2
+            || !settings.pad.valid()
             || settings.keys.iter().enumerate().any(|(index, key)| {
                 Self::key_code(key).is_none() || settings.keys[..index].contains(key)
             })
@@ -99,10 +191,18 @@ impl GameSettings {
     }
 
     pub(crate) fn apply_controls(&self, ctx: &mut Context) {
-        for (action, id) in ACTIONS.into_iter().zip(&self.keys) {
+        ctx.input_mut().set_gamepad_dead_zones(GamepadDeadZones {
+            stick: self.pad.stick_dead_zone,
+            trigger: self.pad.trigger_dead_zone,
+        });
+        for ((action, id), binding) in ACTIONS.into_iter().zip(&self.keys).zip(&self.pad.bindings) {
             ctx.input_mut().replace_action_bindings(
                 action,
                 [InputButton::Key(Self::key_code(id).expect("validated key"))],
+            );
+            ctx.input_mut().replace_gamepad_bindings(
+                action,
+                [PadSettings::binding(binding).expect("validated gamepad binding")],
             );
         }
     }
@@ -117,14 +217,26 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("platformer-test-settings-{}", std::process::id()));
         let path = directory.join("settings.json");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            &path,
+            br#"{"version":1,"keys":["LEFT","RIGHT","UP","DOWN"],"fullscreen":true}"#,
+        )
+        .unwrap();
         let mut settings = GameSettings::load(&path).unwrap();
+        assert_eq!(settings.version, 2);
+        assert_eq!(settings.pad.bindings, PadSettings::default().bindings);
+        settings.pad.bindings[2] = "DPAD UP".into();
+        settings.pad.stick_dead_zone = 0.35;
         assert_eq!(settings.keys[0], "LEFT");
-        settings.fullscreen = true;
+        assert!(settings.fullscreen);
         settings.keys[0] = "A".into();
         settings.save(&path).unwrap();
         let reloaded = GameSettings::load(&path).unwrap();
         assert!(reloaded.fullscreen);
         assert_eq!(reloaded.keys, settings.keys);
+        assert_eq!(reloaded.pad.bindings, settings.pad.bindings);
+        assert_eq!(reloaded.pad.stick_dead_zone, 0.35);
         settings.keys[1] = "A".into();
         settings.save(&path).unwrap();
         assert_eq!(

@@ -1,11 +1,11 @@
 use std::net::SocketAddr;
 
 use game_engine::{
-    InputButton, InputState, KeyCode, UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel,
-    UiRect, UiResponse, UiState, Vec2, logical_viewport,
+    InputButton, InputState, KeyCode, UiButton, UiColumn, UiEvent, UiFocus, UiFrame, UiId, UiItem,
+    UiPanel, UiRect, UiResponse, UiState, Vec2, logical_viewport,
 };
 
-use super::hud::centered_label;
+use super::{hud::centered_label, navigation};
 
 const CONNECT: UiId = UiId(10);
 const CANCEL: UiId = UiId(11);
@@ -16,6 +16,7 @@ pub(crate) struct ConnectUi {
     reconnect: bool,
     error: Option<&'static str>,
     state: UiState,
+    focus: UiFocus,
     pub(crate) response: UiResponse,
 }
 
@@ -32,6 +33,7 @@ impl Default for ConnectUi {
             reconnect: false,
             error: None,
             state: UiState::default(),
+            focus: UiFocus::default(),
             response: UiResponse::default(),
         }
     }
@@ -70,12 +72,19 @@ impl ConnectUi {
             self.edit_address(input.text());
         }
         let mut state = std::mem::take(&mut self.state);
-        let response = state.update(input, &self.frame(input, connecting));
+        let mut focus = std::mem::take(&mut self.focus);
+        let frame = self.frame(input, connecting);
+        let mut response = state.update(input, &frame);
+        navigation::handle(&mut focus, input, &frame, &mut response);
+        self.focus = focus;
         self.state = state;
         self.response = response;
 
         let pressed = |key| input.button(InputButton::Key(key)).pressed;
-        if pressed(KeyCode::Escape) || response.event == Some(UiEvent::Clicked(CANCEL)) {
+        if pressed(KeyCode::Escape)
+            || input.action(navigation::BACK).pressed
+            || response.event == Some(UiEvent::Clicked(CANCEL))
+        {
             return Some(ConnectAction::Cancel);
         }
         if !connecting
@@ -192,6 +201,7 @@ impl ConnectUi {
                 }));
             }
         }
+        navigation::outline(&self.focus, &mut frame);
         frame
     }
 }

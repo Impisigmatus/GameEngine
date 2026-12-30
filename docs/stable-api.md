@@ -8,12 +8,12 @@
 
 | Область | Точки входа |
 | --- | --- |
-| Цикл и ввод | `Engine`, `Game`, `Context`, `InputState`, `FrameProfile` |
+| Цикл и ввод | `Engine`, `Game`, `Context`, `InputState`, `FrameProfile`, `GamepadId`, `GamepadBinding`, `GamepadDeadZones` |
 | ECS и сцены | `World`, `Entity`, `Schedule`, `Transform`, `SceneDocument`, `PrefabDocument`, `SceneSlot` |
 | Ресурсы и звук | `AssetStore`, `AssetId`, `AudioMixer`, `AudioClip`, `PlaybackSettings` |
 | Отрисовка | `Renderer`, `RendererOptions`, `Sprite`, `Animator`, `Tilemap`, `Camera2d`, `Lighting2d`, `ParticleSystem2d` |
 | Физика и навигация | `Physics2d`, `Collider2d`, `RigidBody2d`, `move_top_down`, `NavigationGrid` |
-| UI и инвентарь | `UiFrame`, `UiState`, `Inventory`, `InventoryGrid`, `MinimapView` |
+| UI и инвентарь | `UiFrame`, `UiState`, `UiFocus`, `Inventory`, `InventoryGrid`, `MinimapView` |
 | Сеть | `TcpConnection`, `SessionWorker`, `Reconnect`, `SnapshotBuffer` |
 
 Документацию всех публичных типов и методов можно собрать командой

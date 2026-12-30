@@ -12,9 +12,9 @@ use winit::{
     window::{Theme, Window, WindowId},
 };
 
-use crate::{InputButton, InputState, RenderError};
+use crate::{GamepadBinding, GamepadError, GamepadId, InputButton, InputState, RenderError};
 
-use super::timing::Timing;
+use super::{gamepad::GamepadBackend, timing::Timing};
 
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
@@ -71,6 +71,7 @@ pub struct FrameProfile {
 /// Input, timing and lifecycle controls available to game callbacks.
 pub struct Context {
     input: InputState,
+    gamepad_backend: GamepadBackend,
     window: Option<Arc<Window>>,
     fixed_timestep: Duration,
     frame_time: Duration,
@@ -88,6 +89,21 @@ impl Context {
     /// Update the input action map from a game callback.
     pub fn input_mut(&mut self) -> &mut InputState {
         &mut self.input
+    }
+
+    /// Play a controller vibration for at most 60 seconds. Amplitudes range from
+    /// zero to one. A new effect replaces the current effect for this device.
+    pub fn rumble(
+        &mut self,
+        id: GamepadId,
+        strong: f32,
+        weak: f32,
+        duration: Duration,
+    ) -> Result<(), GamepadError> {
+        if !self.input.gamepad_active() {
+            return Err(GamepadError::Inactive);
+        }
+        self.gamepad_backend.rumble(id, strong, weak, duration)
     }
 
     /// Toggle borderless fullscreen on the current monitor.
@@ -160,6 +176,8 @@ impl Context {
 /// minimizing or covering the window there may leave the loop running.
 pub struct Engine {
     bindings: Vec<(String, InputButton)>,
+    gamepad_enabled: bool,
+    gamepad_bindings: Vec<(String, GamepadBinding)>,
     title: String,
     theme: Option<Theme>,
     width: u32,
@@ -172,6 +190,8 @@ impl Default for Engine {
     fn default() -> Self {
         Self {
             bindings: Vec::new(),
+            gamepad_enabled: false,
+            gamepad_bindings: Vec::new(),
             title: "GameEngine".into(),
             theme: None,
             width: 1280,
@@ -225,6 +245,24 @@ impl Engine {
         self
     }
 
+    /// Enable native controller polling when compiled with the `gamepad` feature.
+    pub fn with_gamepad_enabled(mut self, enabled: bool) -> Self {
+        self.gamepad_enabled = enabled;
+        self
+    }
+
+    /// Add a controller binding without removing physical button bindings.
+    /// Calling this also opts into controller polling.
+    pub fn with_gamepad_binding(
+        mut self,
+        action: impl Into<String>,
+        binding: GamepadBinding,
+    ) -> Self {
+        self.gamepad_bindings.push((action.into(), binding));
+        self.gamepad_enabled = true;
+        self
+    }
+
     /// Run the desktop event loop. Call this from the application's main thread.
     pub fn run(self, game: impl Game) -> Result<(), EngineError> {
         if self.width == 0 || self.height == 0 {
@@ -240,6 +278,8 @@ impl Engine {
         let event_loop = EventLoop::new().map_err(EngineError::CreateEventLoop)?;
         let mut app = Application::new(self, game);
         let result = event_loop.run_app(&mut app);
+        app.context.input.set_gamepads_paused(true);
+        app.context.gamepad_backend.stop();
         if app.context.window.is_some() {
             app.game.shutdown(&mut app.context);
         }
@@ -265,10 +305,16 @@ struct Application<G> {
 
 impl<G: Game> Application<G> {
     fn new(mut config: Engine, game: G) -> Self {
+        let mut input = InputState::new(std::mem::take(&mut config.bindings));
+        for (name, binding) in std::mem::take(&mut config.gamepad_bindings) {
+            input.add_gamepad_binding(name, binding);
+        }
+        input.set_gamepads_paused(true);
         Self {
             timing: Timing::new(config.fixed_timestep, config.max_fixed_steps),
             context: Context {
-                input: InputState::new(std::mem::take(&mut config.bindings)),
+                input,
+                gamepad_backend: GamepadBackend::new(config.gamepad_enabled),
                 window: None,
                 fixed_timestep: config.fixed_timestep,
                 frame_time: Duration::ZERO,
@@ -293,6 +339,10 @@ impl<G: Game> Application<G> {
 
     fn update_pause(&mut self, was_paused: bool) {
         if was_paused != self.paused() {
+            if self.paused() {
+                self.context.input.set_gamepads_paused(true);
+                self.context.gamepad_backend.stop();
+            }
             self.timing.reset();
             self.context.input.discard_presses();
             self.context.frame_time = Duration::ZERO;
@@ -303,6 +353,10 @@ impl<G: Game> Application<G> {
     }
 
     fn redraw(&mut self) {
+        // Poll while still marked paused on the first frame back, so queued
+        // physical presses during a pause cannot trigger game actions.
+        let drained = self.context.gamepad_backend.poll(&mut self.context.input);
+        self.context.input.finish_gamepad_poll(drained);
         let now = Instant::now();
         let (elapsed, fixed_steps) = self.timing.advance(now);
         self.next_frame = Some(now + FRAME_INTERVAL);
@@ -408,7 +462,12 @@ impl<G: Game> ApplicationHandler for Application<G> {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.context.input.set_scale_factor(scale_factor);
             }
-            WindowEvent::Focused(focused) => self.context.input.set_focus(focused),
+            WindowEvent::Focused(focused) => {
+                self.context.input.set_focus(focused);
+                if !focused {
+                    self.context.gamepad_backend.stop();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.context.input.set_cursor(Some(position));
             }

@@ -39,6 +39,9 @@ pub use render::render_2d::camera2d::Camera2d;
 pub use render::render_2d::lighting::{AmbientLight2d, Lighting2d, LightingError, PointLight2d};
 pub use render::render_2d::particles::{ParticleBurst2d, ParticleSystem2d};
 pub use runtime::engine::{Context, Engine, EngineError, FrameProfile, Game};
+pub use runtime::gamepad::{
+    GamepadAxis, GamepadBinding, GamepadButton, GamepadDeadZones, GamepadError, GamepadId,
+};
 pub use runtime::input::{
     ButtonState, InputButton, InputState, KeyCode, LogicalPosition, MouseButton, PhysicalPosition,
     PhysicalSize,
@@ -65,8 +68,8 @@ pub use network::snapshot::{SnapshotBuffer, SnapshotPair};
 pub use network::{MAX_MESSAGE_SIZE, TcpConnection};
 
 pub use ui::{
-    InventoryGrid, MinimapArea, MinimapMarker, MinimapView, UiButton, UiColumn, UiEvent, UiFrame,
-    UiId, UiItem, UiPanel, UiRect, UiResponse, UiState, logical_viewport,
+    InventoryGrid, MinimapArea, MinimapMarker, MinimapView, UiButton, UiColumn, UiEvent, UiFocus,
+    UiFrame, UiId, UiItem, UiNavInput, UiPanel, UiRect, UiResponse, UiState, logical_viewport,
 };
 
 pub use render::render_2d::tilemap::{TileLayer, TileSet, Tilemap, TilemapDraw, TilemapError};

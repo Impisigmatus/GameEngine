@@ -1,6 +1,6 @@
 use game_engine::{
-    InputButton, InputState, KeyCode, UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem, UiPanel,
-    UiRect, UiResponse, UiState, Vec2, logical_viewport,
+    InputButton, InputState, KeyCode, UiButton, UiColumn, UiEvent, UiFocus, UiFrame, UiId, UiItem,
+    UiPanel, UiRect, UiResponse, UiState, Vec2, logical_viewport,
 };
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
         LobbyView,
         protocol::{LobbyCommand, lobby_command::Action},
     },
-    ui::hud::centered_label,
+    ui::{hud::centered_label, navigation},
 };
 
 const ROOMS_PER_PAGE: usize = 5;
@@ -21,6 +21,7 @@ pub(crate) struct LobbyUi {
     page: usize,
     error: Option<String>,
     pointer: UiState,
+    focus: UiFocus,
     restore_code: Option<String>,
     pub(crate) response: UiResponse,
 }
@@ -43,6 +44,10 @@ struct Row {
 pub(crate) struct LobbyScreen(Vec<Row>);
 
 impl LobbyUi {
+    pub(crate) fn draw_focus(&self, frame: &mut UiFrame<'_>) {
+        navigation::outline(&self.focus, frame);
+    }
+
     pub(crate) fn membership(&self) -> u64 {
         self.view.as_ref().map_or(0, |view| view.membership)
     }
@@ -64,6 +69,7 @@ impl LobbyUi {
             self.page = 0;
             self.restore_code = None;
             self.pointer.cancel();
+            self.focus.clear();
         }
         let last = view.state.rooms.len().saturating_sub(1) / ROOMS_PER_PAGE;
         self.page = self.page.min(last);
@@ -78,6 +84,7 @@ impl LobbyUi {
         self.view = None;
         self.restore_code = None;
         self.pointer.cancel();
+        self.focus.clear();
         self.error("SERVER DISCONNECTED");
     }
 
@@ -96,7 +103,9 @@ impl LobbyUi {
                     self.error = None;
                 }
             }
-            if input.button(InputButton::Key(KeyCode::Escape)).pressed {
+            if input.button(InputButton::Key(KeyCode::Escape)).pressed
+                || input.action(navigation::BACK).pressed
+            {
                 self.restore_code = None;
                 self.error = None;
                 self.pointer.cancel();
@@ -108,7 +117,9 @@ impl LobbyUi {
             }
         }
         let screen = self.screen(player);
-        self.response = self.pointer.update(input, &screen.frame(input));
+        let frame = screen.frame(input);
+        self.response = self.pointer.update(input, &frame);
+        navigation::handle(&mut self.focus, input, &frame, &mut self.response);
         let Some(UiEvent::Clicked(id)) = self.response.event else {
             return (None, false);
         };

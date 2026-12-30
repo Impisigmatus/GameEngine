@@ -13,6 +13,7 @@ cargo run --locked --example <имя>
 | --- | --- |
 | Фиксированный шаг и отрисовка | [fixed-step](fixed-step/README.md) |
 | Ввод, привязки и режим окна | [input-window](input-window/README.md) |
+| Геймпад, переназначение и меню | [Сценарий платформера](game/README.md#геймпад) |
 | Математика и трансформации | [transforms](transforms/README.md) |
 | ECS и запуск систем | [ecs](ecs/README.md) |
 | Загрузка ресурсов | [assets](assets/README.md) |

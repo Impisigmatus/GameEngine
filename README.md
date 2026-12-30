@@ -23,4 +23,9 @@ cargo build --locked -p game-engine
 cargo doc --locked -p game-engine --no-deps --open
 ```
 
+Поддержка геймпадов подключается фичей Cargo `gamepad`. Для сборки с этой
+фичей на Linux также нужен `libudev-dev`. Включи её у зависимости
+`game-engine` и включи опрос устройств через `Engine::with_gamepad_enabled`.
+Клавиатуру и геймпад можно привязать к одним и тем же игровым действиям.
+
 [Границы стабильного API](docs/stable-api.md) · [Дорожная карта](ROADMAP.md)

@@ -62,7 +62,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return gpu_profile::run(lighting_enabled, particles_enabled);
     }
     let settings = settings::GameSettings::load(&settings_path)?;
-    let result = Engine::new()
+    let result = ui::navigation::configure(Engine::new())
+        .with_gamepad_enabled(cfg!(feature = "gamepad"))
         .with_title(title.unwrap_or_else(|| "Example Game".into()))
         .with_theme(Theme::Dark)
         .with_size(1280, 720)

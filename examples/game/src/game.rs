@@ -6,9 +6,10 @@ use std::{
 
 use game_engine::{
     Aabb2, AmbientLight2d, AssetEvent, AssetId, AssetRequestId, AssetStore, Camera2d, Collider2d,
-    Context, DebugLine2d, Entity, FrameStatus, Game, InputButton, KeyCode, Lighting2d, MouseButton,
-    NormalMap2d, PhysicalSize, Physics2d, PointLight2d, Quat, Renderer, RigidBody2d, SceneInstance,
-    Sprite, SpriteFrame, TileSet, TilemapDraw, Transform, Vec2, World, WorldTransform,
+    Context, DebugLine2d, Entity, FrameStatus, Game, GamepadButton, InputButton, KeyCode,
+    Lighting2d, MouseButton, NormalMap2d, PhysicalSize, Physics2d, PointLight2d, Quat, Renderer,
+    RigidBody2d, SceneInstance, Sprite, SpriteFrame, TileSet, TilemapDraw, Transform, Vec2, World,
+    WorldTransform,
 };
 
 use crate::{
@@ -24,6 +25,7 @@ use crate::{
         connect::{ConnectAction, ConnectUi},
         debug::DebugUi,
         hud::DemoUi,
+        navigation,
     },
 };
 
@@ -260,6 +262,7 @@ pub(crate) struct ExampleGame {
     last_focus: Option<bool>,
     last_size: Option<PhysicalSize<u32>>,
     first_fixed_step: bool,
+    release_gameplay: bool,
 }
 
 impl ExampleGame {
@@ -697,15 +700,28 @@ impl Game for ExampleGame {
         let menu_blocks = self.settings_ui.blocks_input(input)
             || self.connect_ui.is_some()
             || self.ui.menu_open
-            || input.button(InputButton::Key(KeyCode::Escape)).pressed;
-        let horizontal = if menu_blocks {
+            || (!self.local_mode && !self.lobby_ui.playing())
+            || input.button(InputButton::Key(KeyCode::Escape)).pressed
+            || input.action(navigation::MENU).pressed;
+        let gameplay_blocked = menu_blocks || self.release_gameplay;
+        if menu_blocks {
+            self.release_gameplay = true;
+        } else if self.release_gameplay
+            && !crate::settings::ACTIONS
+                .iter()
+                .any(|action| input.action(action).held)
+        {
+            // Consume this final blocked tick too, including any queued press edges.
+            self.release_gameplay = false;
+        }
+        let horizontal = if gameplay_blocked {
             0
         } else {
             axis(MOVE_RIGHT, MOVE_LEFT)
         };
         if let Some(client) = &self.network {
-            let jump = !menu_blocks && input.action(MOVE_UP).pressed;
-            let crouch = !menu_blocks && input.action(MOVE_DOWN).held;
+            let jump = !gameplay_blocked && input.action(MOVE_UP).pressed;
+            let crouch = !gameplay_blocked && input.action(MOVE_DOWN).held;
             if let Some(command) =
                 self.multiplayer
                     .sample_input(i32::from(horizontal), jump, crouch, timestep, false)
@@ -720,7 +736,9 @@ impl Game for ExampleGame {
         let Some(player) = self.player else {
             return;
         };
-        let reset = input.button(InputButton::Key(KeyCode::KeyR)).pressed;
+        let reset = !gameplay_blocked
+            && (input.button(InputButton::Key(KeyCode::KeyR)).pressed
+                || input.action(navigation::RESET).pressed);
         let body = self
             .world
             .get_mut::<RigidBody2d>(player)
@@ -765,7 +783,9 @@ impl Game for ExampleGame {
         }
         self.multiplayer
             .advance_animations(ctx.delta_time(), &mut self.world);
+        let lobby_was_open = !self.local_mode && !self.lobby_ui.playing();
         self.poll_network(ctx.frame_time());
+        self.release_gameplay |= lobby_was_open || self.connect_ui.is_some();
         let blocked_settings = self.settings_ui.blocks_input(ctx.input());
         if self.connect_ui.is_none()
             && self.settings_ui.update(ctx, &mut self.settings)
@@ -775,6 +795,7 @@ impl Game for ExampleGame {
             eprintln!("Could not save settings: {error}");
         }
         if blocked_settings || self.settings_ui.open {
+            self.release_gameplay = true;
             return;
         }
         let input = ctx.input();
@@ -820,6 +841,7 @@ impl Game for ExampleGame {
         }
         let was_open = self.ui.menu_open;
         let menu = self.ui.update(input, !self.local_mode);
+        self.release_gameplay |= menu.blocks_gameplay;
         if menu.connect {
             self.connect_ui = Some(ConnectUi::default());
             return;
@@ -850,9 +872,20 @@ impl Game for ExampleGame {
             return;
         }
 
+        let pad_level = self.local_mode
+            && !menu.blocks_gameplay
+            && !self.release_gameplay
+            && input.action(navigation::LEVEL).pressed;
+        let rumble = pad_level
+            .then(|| {
+                input
+                    .gamepads()
+                    .find(|&id| input.gamepad_button(id, GamepadButton::North).pressed)
+            })
+            .flatten();
         if !menu.blocks_gameplay
             && self.local_mode
-            && input.button(InputButton::Key(KeyCode::Tab)).pressed
+            && (input.button(InputButton::Key(KeyCode::Tab)).pressed || pad_level)
         {
             self.load_local_scene(
                 self.scene_index
@@ -929,6 +962,10 @@ impl Game for ExampleGame {
                 size.width, size.height
             );
         }
+        if let Some(id) = rumble {
+            // Some controllers do not support force feedback.
+            let _ = ctx.rumble(id, 0.3, 0.15, Duration::from_millis(120));
+        }
     }
 
     fn render(&mut self, ctx: &mut Context) {
@@ -982,14 +1019,26 @@ impl Game for ExampleGame {
         } else {
             "DISCONNECTED".to_owned()
         };
-        let [left, right, jump, crouch] = &self.settings.keys;
-        let controls = if self.local_mode {
-            format!("{left}/{right}/{jump}/{crouch}: MOVE  TAB: LEVEL  F1: COLLIDERS")
+        let pad_connected = ctx.input().gamepads().next().is_some();
+        let [left, right, jump, crouch] = if pad_connected {
+            &self.settings.pad.bindings
+        } else {
+            &self.settings.keys
+        };
+        let controls = if self.local_mode && pad_connected {
+            format!("{left}/{right}: MOVE   NORTH: LEVEL   WEST: RESET")
+        } else if self.local_mode {
+            format!("{left}/{right}: MOVE  TAB: LEVEL  F1: COLLIDERS")
         } else {
             format!("{left}/{right}: MOVE  {jump}: JUMP  {crouch}: CROUCH")
         };
+        let shortcuts = if pad_connected {
+            "START: MENU   SELECT: SETTINGS"
+        } else {
+            "ESC: MENU   F2: DEBUG   F3: SETTINGS"
+        };
         let caption = format!(
-            "{mode}   FPS: {:.0}\n{status}   ESC: MENU   F2: DEBUG   F3: SETTINGS\n{controls}",
+            "{mode}   FPS: {:.0}\n{status}   {shortcuts}\n{controls}",
             ctx.fps()
         );
         let lobby_screen = (!self.local_mode && !self.lobby_ui.playing())
@@ -997,7 +1046,7 @@ impl Game for ExampleGame {
         let settings_labels = self.settings_ui.labels(&self.settings);
         let (mut ui, mut ui_response) = if self.settings_ui.open {
             (
-                crate::ui::settings::SettingsUi::frame(ctx.input(), &settings_labels),
+                self.settings_ui.frame(ctx.input(), &settings_labels),
                 self.settings_ui.response,
             )
         } else if let Some(connect) = &self.connect_ui {
@@ -1006,7 +1055,9 @@ impl Game for ExampleGame {
                 connect.response,
             )
         } else if let Some(screen) = &lobby_screen {
-            (screen.frame(ctx.input()), self.lobby_ui.response)
+            let mut frame = screen.frame(ctx.input());
+            self.lobby_ui.draw_focus(&mut frame);
+            (frame, self.lobby_ui.response)
         } else {
             (
                 self.ui.frame(

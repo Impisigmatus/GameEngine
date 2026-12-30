@@ -1,7 +1,9 @@
 use game_engine::{
-    InputButton, InputState, KeyCode, TextRun, UiButton, UiColumn, UiEvent, UiFrame, UiId, UiItem,
-    UiPanel, UiRect, UiResponse, UiState, Vec2, logical_viewport,
+    InputButton, InputState, KeyCode, TextRun, UiButton, UiColumn, UiEvent, UiFocus, UiFrame, UiId,
+    UiItem, UiPanel, UiRect, UiResponse, UiState, Vec2, logical_viewport,
 };
+
+use super::navigation;
 
 const RESUME: UiId = UiId(1);
 const QUIT: UiId = UiId(2);
@@ -13,6 +15,7 @@ const PANEL_COLOR: [f32; 4] = [0.018, 0.035, 0.065, 0.93];
 pub(crate) struct DemoUi {
     pub(crate) menu_open: bool,
     state: UiState,
+    focus: UiFocus,
     response: UiResponse,
 }
 
@@ -27,9 +30,13 @@ pub(crate) struct MenuUpdate {
 impl DemoUi {
     pub(crate) fn update(&mut self, input: &InputState, online: bool) -> MenuUpdate {
         let was_open = self.menu_open;
-        if input.button(InputButton::Key(KeyCode::Escape)).pressed {
+        if input.button(InputButton::Key(KeyCode::Escape)).pressed
+            || input.action(navigation::MENU).pressed
+            || (self.menu_open && input.action(navigation::BACK).pressed)
+        {
             self.menu_open = !self.menu_open;
             self.state.cancel();
+            self.focus.clear();
         }
         let mut quit = false;
         let mut leave_room = false;
@@ -38,6 +45,7 @@ impl DemoUi {
         if self.menu_open {
             let frame = menu(viewport(input), online, None);
             self.response = self.state.update(input, &frame);
+            navigation::handle(&mut self.focus, input, &frame, &mut self.response);
             match self.response.event {
                 Some(UiEvent::Clicked(RESUME)) => {
                     self.menu_open = false;
@@ -97,6 +105,7 @@ impl DemoUi {
 
         if self.menu_open {
             frame.items.extend(menu(viewport, online, save_code).items);
+            navigation::outline(&self.focus, &mut frame);
         }
         frame
     }
