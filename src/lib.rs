@@ -83,7 +83,7 @@ pub use render::render_2d::sprite::{NormalMap2d, Sprite};
 pub use render::render_2d::text::TextRun;
 pub use render::renderer::{
     DebugLine2d, Frame2d, FrameStatus, Mesh, PresentMode, RenderError, RenderOptions2d, Renderer,
-    RendererOptions, SceneRenderError2d, Vertex,
+    RendererOptions, SceneFrameProfile, SceneRenderError2d, Vertex,
 };
 pub use world::scene::{
     PrefabDocument, SceneDocument, SceneError, SceneInstance, SceneNode, SceneNodeComponents,

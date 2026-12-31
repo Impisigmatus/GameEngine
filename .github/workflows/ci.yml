@@ -19,6 +19,12 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
           CARGO_BUILD_JOBS: "1"
+      - name: Check frame benchmark without a GPU
+        run: |
+          cargo +stable test --locked --example frame-benchmark
+          cargo +stable run --locked --example frame-benchmark -- --headless > "$RUNNER_TEMP/frame-benchmark.json"
+          python3 tools/frame-benchmark/report.py summarize "$RUNNER_TEMP/frame-benchmark.json"
+          python3 tools/frame-benchmark/test_report.py
       - name: Run headless examples
         run: bash tools/ci/check-headless-examples.sh
       - name: Check platformer level export

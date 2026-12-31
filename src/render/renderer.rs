@@ -1,5 +1,8 @@
 use super::gpu_timer::{GpuFrameProfile, GpuTimer};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use thiserror::Error;
 use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
@@ -221,6 +224,17 @@ pub struct RenderOptions2d<'a> {
     pub effects: &'a [PostEffect2d<'a>],
     pub transition: Option<SceneTransition2d>,
     pub pixel_perfect: Option<PixelPerfect2d>,
+}
+
+/// Wall-clock timings of an explicitly synchronized 2D frame.
+#[derive(Clone, Copy, Debug)]
+pub struct SceneFrameProfile {
+    /// Validation, configuration and surface acquisition before encoding.
+    pub surface: Duration,
+    /// Renderer preparation, encoding and submission.
+    pub cpu: Duration,
+    /// Time after submission until the GPU completes the frame.
+    pub gpu_wait: Duration,
 }
 
 #[derive(Debug, Error)]
@@ -777,8 +791,40 @@ impl Renderer {
             Overlay::Ui(ui, response)
         });
         self.draw_frame(|renderer, surface_frame, window_size| {
-            renderer.present_scene_2d(surface_frame, window_size, frame, options, overlay)
+            renderer.present_scene_2d(surface_frame, window_size, frame, options, overlay, None)
         })
+    }
+
+    /// Measure this native frame with a bounded wait for its GPU submission
+    /// before presentation. Use the asynchronous renderer for display pacing.
+    /// Returns `None` if no surface frame was acquired.
+    pub fn render_scene_2d_profiled(
+        &mut self,
+        frame: Frame2d<'_>,
+        options: RenderOptions2d<'_>,
+    ) -> Result<Option<SceneFrameProfile>, SceneRenderError2d> {
+        let started = Instant::now();
+        let mut profile = None;
+        let overlay = frame.ui.map_or(Overlay::Text(&[]), |(ui, response)| {
+            Overlay::Ui(ui, response)
+        });
+        self.draw_frame(|renderer, surface_frame, window_size| {
+            let acquired = Instant::now();
+            let sample = profile.insert(SceneFrameProfile {
+                surface: acquired.duration_since(started),
+                cpu: Duration::ZERO,
+                gpu_wait: Duration::ZERO,
+            });
+            renderer.present_scene_2d(
+                surface_frame,
+                window_size,
+                frame,
+                options,
+                overlay,
+                Some((acquired, sample)),
+            )
+        })?;
+        Ok(profile)
     }
 
     /// Composite a scene and then draw the supplied widget list in logical pixels.
@@ -796,6 +842,7 @@ impl Renderer {
                 frame,
                 options,
                 Overlay::DrawList(ui),
+                None,
             )
         })
     }
@@ -807,6 +854,7 @@ impl Renderer {
         frame: Frame2d<'_>,
         options: RenderOptions2d<'_>,
         overlay: Overlay<'_>,
+        profile: Option<(Instant, &mut SceneFrameProfile)>,
     ) -> Result<(), SceneRenderError2d> {
         let format = surface_frame.texture.format();
         let overlay_format = if format.has_srgb_suffix() {
@@ -955,9 +1003,24 @@ impl Renderer {
         if let (Some(probe), Some(timer)) = (probe, timer.as_ref()) {
             timer.resolve(&mut encoder, probe, shadows.is_some());
         }
-        self.queue.submit([encoder.finish()]);
+        let submission = self.queue.submit([encoder.finish()]);
+        let submitted = profile.as_ref().map(|_| Instant::now());
         if let (Some(probe), Some(timer)) = (probe, timer.as_mut()) {
             timer.map(probe, shadows.is_some());
+        }
+        drop(timer);
+        if let (Some((acquired, sample)), Some(submitted)) = (profile, submitted) {
+            let submission = submission.ok_or_else(|| {
+                RenderError::Gpu("frame profiling submission was rejected".to_owned())
+            })?;
+            sample.cpu = submitted.duration_since(acquired);
+            self.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(Duration::from_secs(2)),
+                })
+                .map_err(|error| RenderError::Gpu(format!("frame profiling wait: {error}")))?;
+            sample.gpu_wait = submitted.elapsed();
         }
         self.check_gpu()?;
         self.window.pre_present_notify();

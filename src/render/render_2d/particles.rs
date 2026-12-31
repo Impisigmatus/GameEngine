@@ -33,6 +33,21 @@ pub struct ParticleSystem2d {
 }
 
 impl ParticleSystem2d {
+    /// Reserve an explicit capacity without the default constructor's cap.
+    /// Each emission is still limited to 64 particles.
+    pub fn try_with_capacity(
+        capacity: usize,
+        seed: u32,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        let mut particles = Vec::new();
+        particles.try_reserve_exact(capacity)?;
+        Ok(Self {
+            particles,
+            capacity,
+            random: seed.max(1),
+        })
+    }
+
     /// Capacity is capped at 4096. A zero capacity disables the system.
     pub fn new(capacity: usize, seed: u32) -> Self {
         Self {
@@ -96,6 +111,11 @@ impl ParticleSystem2d {
 
     pub fn is_empty(&self) -> bool {
         self.particles.is_empty()
+    }
+
+    /// Number of live particles.
+    pub fn len(&self) -> usize {
+        self.particles.len()
     }
 
     pub fn clear(&mut self) {

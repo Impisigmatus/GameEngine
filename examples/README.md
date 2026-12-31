@@ -25,6 +25,7 @@ cargo run --locked --example <имя>
 | Таймеры, твины и цепочки действий | [timeline](timeline/README.md) |
 | Консоль, пауза и одиночный шаг | [diagnostics](diagnostics/README.md) |
 | Профилирование | [profiling](profiling/README.md) |
+| Нагрузочные сцены и интервалы показа | [frame-benchmark](frame-benchmark/README.md) |
 
 ## 2D и мир
 
