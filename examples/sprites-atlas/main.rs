@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut assets = AssetStore::new(directory.path());
             let diamond = assets.load("diamond.png")?;
             let terrain = assets.load("terrain.png")?;
+            // Loading fills the asset store. Upload each image before drawing it.
             for id in [diamond, terrain] {
                 renderer.load_sprite_texture(&assets, id)?;
             }

@@ -1,3 +1,4 @@
+#[cfg(feature = "marker")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/game.proto");
     let mut config = prost_build::Config::new();
@@ -5,3 +6,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.compile_protos(&["proto/game.proto"], &["proto"])?;
     Ok(())
 }
+
+#[cfg(not(feature = "marker"))]
+fn main() {}

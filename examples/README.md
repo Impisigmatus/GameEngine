@@ -1,4 +1,4 @@
-# Примеры GameEngine 1.0
+# Примеры GameEngine
 
 В таблице указан каталог с командой запуска и ожидаемым результатом.
 Для Cargo-примеров команда выполняется из корня репозитория:
@@ -19,10 +19,12 @@ cargo run --locked --example <имя>
 | Загрузка ресурсов | [assets](assets/README.md) |
 | Сцены и префабы | [scenes-prefabs](scenes-prefabs/README.md) |
 | Интерфейс | [ui](ui/README.md) |
+| Виджеты, Unicode и локализация | [ui-localization](ui-localization/README.md) |
 | Звук | [audio](audio/README.md) |
 | Потоковое и позиционное аудио | [audio-2](audio-2/README.md) |
 | Таймеры, твины и цепочки действий | [timeline](timeline/README.md) |
-| Диагностика и профилирование | [profiling](profiling/README.md) |
+| Консоль, пауза и одиночный шаг | [diagnostics](diagnostics/README.md) |
+| Профилирование | [profiling](profiling/README.md) |
 
 ## 2D и мир
 
@@ -58,7 +60,7 @@ cargo run --locked --example <имя>
 | Лобби | [lobby](lobby/README.md) |
 | Переподключение | [reconnect](reconnect/README.md) |
 | Сохранение и восстановление | [save-restore](save-restore/README.md) |
-| Независимый сервер на Python | [external-2d](external-2d/README.md) |
+| Независимый сервер на Python | [external-2d](external-2d/README.md) · [расширение и шаблон проекта](../docs/extensions.md) |
 
 [Платформер](game/README.md) и [игра с видом сверху](topdown/README.md)
 показывают совместную работу нескольких систем. Инструкции для Go-серверов

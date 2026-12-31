@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut schedule = Schedule::new();
     schedule.add_system(movement_system);
+    // The movement system visits entities with both Transform and Velocity.
     schedule.run(&mut world, Duration::from_millis(500));
 
     assert_eq!(world.get::<Transform>(moving).unwrap().position, Vec3::X);

@@ -13,14 +13,23 @@ GameEngine — библиотека на Rust для разработки нас
 - **Сеть.** TCP-кадрирование, управление сетевой сессией и воспроизведение снимков. Схему сообщений и правила сервера определяет игра.
 - **Диагностика.** Замеры фаз игрового цикла на CPU и времени проходов на GPU на адаптерах с поддержкой timestamp queries.
 
-## Сборка и API
+## Установка
 
-Для сборки нужен Rust и Cargo. На Linux нужны заголовки ALSA, например
-`libasound2-dev` в Debian и Ubuntu.
+Установи Rust stable с Cargo через rustup. На Windows для стандартного
+тулчейна MSVC нужны Visual Studio Build Tools с компонентом «Разработка
+классических приложений на C++» и Windows SDK. На Debian и Ubuntu
+установи компоновщик, pkg-config и заголовки ALSA.
 
 ```bash
-cargo build --locked -p game-engine
-cargo doc --locked -p game-engine --no-deps --open
+sudo apt install build-essential pkg-config libasound2-dev
+```
+
+В манифесте своего проекта подключи локальный checkout движка. Путь ниже
+подходит, если каталоги проекта и движка расположены рядом.
+
+```toml
+[dependencies]
+game-engine = { path = "../GameEngine" }
 ```
 
 Поддержка геймпадов подключается фичей Cargo `gamepad`. Для сборки с этой
@@ -29,3 +38,9 @@ cargo doc --locked -p game-engine --no-deps --open
 Клавиатуру и геймпад можно привязать к одним и тем же игровым действиям.
 
 [Границы стабильного API](docs/stable-api.md) · [Дорожная карта](ROADMAP.md)
+
+## Документация
+
+- [Первый проект](docs/first-project.md)
+- [Карта компонентов](docs/README.md)
+- [Каталог примеров](examples/README.md)

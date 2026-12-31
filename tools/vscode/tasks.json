@@ -5,11 +5,69 @@
             "label": "Import platformer levels",
             "type": "process",
             "command": "cargo",
-            "args": ["run", "--locked", "--package", "import-platformer"],
+            "args": [
+                "run",
+                "--jobs",
+                "1",
+                "--locked",
+                "--package",
+                "import-platformer"
+            ],
             "options": {
                 "cwd": "${workspaceFolder}"
             },
-            "problemMatcher": ["$rustc"]
+            "problemMatcher": [
+                "$rustc"
+            ]
+        },
+        {
+            "label": "Build network platformer",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "build",
+                "--jobs",
+                "1",
+                "--locked",
+                "--package",
+                "game",
+                "--bin",
+                "game",
+                "--target-dir",
+                "target"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ],
+            "dependsOn": [
+                "Import platformer levels"
+            ]
+        },
+        {
+            "label": "Build network top-down",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "build",
+                "--jobs",
+                "1",
+                "--locked",
+                "--package",
+                "topdown",
+                "--bin",
+                "topdown",
+                "--target-dir",
+                "target"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ]
         }
     ]
 }

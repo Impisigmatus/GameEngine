@@ -4,8 +4,8 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     Animator, AssetId, AssetStore, Entity, Mat4, ParticleSystem2d, PhysicalSize, RenderError,
-    TextRun, Transform, UiFrame, UiItem, UiPanel, UiRect, UiResponse, Vec2, World,
-    logical_viewport,
+    TextRun, Transform, UiDrawItem, UiDrawList, UiFrame, UiItem, UiPanel, UiRect, UiResponse, Vec2,
+    World, logical_viewport,
 };
 
 use super::{
@@ -16,6 +16,7 @@ use super::{
         SpriteMaterial2d,
     },
     text,
+    unicode_text::GlyphKey,
 };
 
 const ATLAS_EXTENT: u32 = 512;
@@ -25,6 +26,7 @@ const FULL_UV: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
 pub(crate) enum Overlay<'a> {
     Text(&'a [TextRun<'a>]),
     Ui(&'a UiFrame<'a>, UiResponse),
+    DrawList(&'a UiDrawList<'a>),
 }
 
 impl Overlay<'_> {
@@ -32,6 +34,7 @@ impl Overlay<'_> {
         match self {
             Self::Text(text) => text.is_empty(),
             Self::Ui(frame, _) => frame.items.is_empty(),
+            Self::DrawList(list) => list.items.is_empty(),
         }
     }
 }
@@ -49,6 +52,15 @@ struct AtlasPage {
 enum Placement {
     Atlas { page: usize, rect: Rect },
     Dedicated(Texture),
+}
+
+const GLYPH_ATLAS_EXTENT: u32 = 1024;
+const MAX_GLYPH_PAGES: usize = 8;
+
+struct CachedGlyph {
+    page: usize,
+    rect: Rect,
+    offset: Vec2,
 }
 
 struct CachedTexture {
@@ -113,6 +125,8 @@ pub(crate) struct SpriteRenderer {
     textures: HashMap<AssetId, CachedTexture>,
     pages: Vec<Option<AtlasPage>>,
     font: Option<Texture>,
+    glyph_atlases: Vec<AtlasPage>,
+    glyphs: HashMap<GlyphKey, Option<CachedGlyph>>,
 }
 
 pub(crate) struct SpriteDraws<'a> {
@@ -229,6 +243,8 @@ impl SpriteRenderer {
             textures: HashMap::new(),
             pages: Vec::new(),
             font: None,
+            glyph_atlases: Vec::new(),
+            glyphs: HashMap::new(),
         }
     }
 
@@ -361,6 +377,93 @@ impl SpriteRenderer {
             );
             self.font = Some(texture);
         }
+    }
+
+    pub(crate) fn prepare_unicode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        overlay: Overlay<'_>,
+        scale: f64,
+    ) -> Result<(), RenderError> {
+        let Overlay::DrawList(list) = overlay else {
+            return Ok(());
+        };
+        let mut keys = Vec::new();
+        for entry in &list.items {
+            if let UiDrawItem::Unicode(run) = entry.item {
+                run.layout(|glyph| keys.push(GlyphKey::new(glyph, run.font_size, scale)));
+            }
+        }
+        // A long-running game may pass through many font sizes. Recycle the
+        // cache on overflow, retaining room for all glyphs in this frame.
+        if self.cache_glyphs(device, queue, &keys).is_err() {
+            self.glyphs.clear();
+            self.glyph_atlases.clear();
+            self.cache_glyphs(device, queue, &keys)?;
+        }
+        Ok(())
+    }
+
+    fn cache_glyphs(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        keys: &[GlyphKey],
+    ) -> Result<(), RenderError> {
+        for &key in keys {
+            if self.glyphs.contains_key(&key) {
+                continue;
+            }
+            let Some((offset, bitmap)) = key.rasterize() else {
+                self.glyphs.insert(key, None);
+                continue;
+            };
+            let (width, height) = bitmap.dimensions();
+            if width == 0 || height == 0 {
+                self.glyphs.insert(key, None);
+                continue;
+            }
+            let placement = self
+                .glyph_atlases
+                .iter_mut()
+                .enumerate()
+                .find_map(|(page, atlas)| {
+                    atlas
+                        .layout
+                        .allocate(width, height)
+                        .map(|rect| (page, rect))
+                });
+            let (page, rect) = if let Some(placement) = placement {
+                placement
+            } else {
+                if self.glyph_atlases.len() == MAX_GLYPH_PAGES {
+                    return Err(RenderError::TooManySprites);
+                }
+                let mut layout = AtlasLayout::new(GLYPH_ATLAS_EXTENT);
+                let rect = layout
+                    .allocate(width, height)
+                    .ok_or(RenderError::TooManySprites)?;
+                let texture = self.create_texture(
+                    device,
+                    GLYPH_ATLAS_EXTENT,
+                    GLYPH_ATLAS_EXTENT,
+                    "Unicode glyph atlas",
+                );
+                let page = self.glyph_atlases.len();
+                self.glyph_atlases.push(AtlasPage { texture, layout });
+                (page, rect)
+            };
+            upload_rect(
+                queue,
+                &self.glyph_atlases[page].texture.image,
+                rect,
+                &pad_image(&bitmap),
+            );
+            self.glyphs
+                .insert(key, Some(CachedGlyph { page, rect, offset }));
+        }
+        Ok(())
     }
 
     fn create_texture(
@@ -639,8 +742,11 @@ impl SpriteRenderer {
         if let Some(font) = &self.font
             && dimensions.cmpgt(Vec2::ZERO).all()
         {
-            let mut append = |rect: UiRect, uv, color: [f32; 4]| {
-                if !rect.is_visible() || !color.iter().all(|value| value.is_finite()) {
+            let mut append = |rect: UiRect, uv, color: [f32; 4], clip, texture| {
+                let Some((rect, uv)) = clip_ui_quad(rect, uv, clip) else {
+                    return Ok(());
+                };
+                if !color.iter().all(|value| value.is_finite()) {
                     return Ok(());
                 }
                 let center = rect.position + rect.size * 0.5;
@@ -653,7 +759,7 @@ impl SpriteRenderer {
                     &mut vertices,
                     &mut draws,
                     vertex_limit,
-                    (&font.group, &self.flat_normal.group, None),
+                    (texture, &self.flat_normal.group, None),
                     quad_vertices(
                         size,
                         Mat4::from_translation(translation.extend(0.0)),
@@ -663,19 +769,20 @@ impl SpriteRenderer {
                 )
             };
 
+            let mut append_bitmap = |rect, uv, color| append(rect, uv, color, None, &font.group);
             match overlay {
                 Overlay::Text(text) => {
                     for &run in text {
-                        append_text(run, &mut append)?;
+                        append_text(run, &mut append_bitmap)?;
                     }
                 }
                 Overlay::Ui(frame, response) => {
                     for item in &frame.items {
                         match *item {
                             UiItem::Panel(UiPanel { rect, color }) => {
-                                append(rect, text::WHITE_UV, color)?;
+                                append_bitmap(rect, text::WHITE_UV, color)?;
                             }
-                            UiItem::Text(run) => append_text(run, &mut append)?,
+                            UiItem::Text(run) => append_text(run, &mut append_bitmap)?,
                             UiItem::Button(button) => {
                                 let color = if response.pressed == Some(button.id) {
                                     button.pressed
@@ -684,8 +791,71 @@ impl SpriteRenderer {
                                 } else {
                                     button.normal
                                 };
-                                append(button.rect, text::WHITE_UV, color)?;
-                                append_text(button.label, &mut append)?;
+                                append_bitmap(button.rect, text::WHITE_UV, color)?;
+                                append_text(button.label, &mut append_bitmap)?;
+                            }
+                        }
+                    }
+                }
+                Overlay::DrawList(list) => {
+                    for entry in &list.items {
+                        let clip = entry.clip;
+                        match entry.item {
+                            UiDrawItem::Panel(UiPanel { rect, color }) => {
+                                append(rect, text::WHITE_UV, color, clip, &font.group)?;
+                            }
+                            UiDrawItem::Text(run) => append_text(run, &mut |rect, uv, color| {
+                                append(rect, uv, color, clip, &font.group)
+                            })?,
+                            UiDrawItem::Unicode(run) => {
+                                let mut result = Ok(());
+                                run.layout(|glyph| {
+                                    if result.is_err() {
+                                        return;
+                                    }
+                                    let key = GlyphKey::new(glyph, run.font_size, scale_factor);
+                                    if let Some(Some(cached)) = self.glyphs.get(&key) {
+                                        let scale = key.logical_scale(run.font_size);
+                                        let rect = UiRect {
+                                            position: glyph.origin + cached.offset * scale,
+                                            size: Vec2::new(
+                                                (cached.rect.width - 2) as f32,
+                                                (cached.rect.height - 2) as f32,
+                                            ) * scale,
+                                        };
+                                        result = append(
+                                            rect,
+                                            cached.rect.uv(GLYPH_ATLAS_EXTENT),
+                                            run.color,
+                                            clip,
+                                            &self.glyph_atlases[cached.page].texture.group,
+                                        );
+                                    }
+                                });
+                                result?;
+                            }
+                            UiDrawItem::NineSlice(slice) => {
+                                let Some(texture) = self.textures.get(&slice.texture) else {
+                                    return Err(RenderError::SpriteTextureNotUploaded(
+                                        slice.texture,
+                                    ));
+                                };
+                                let (group, uv) = match &texture.placement {
+                                    Placement::Atlas { page, rect } => (
+                                        &self.pages[*page].as_ref().unwrap().texture.group,
+                                        rect.uv(ATLAS_EXTENT),
+                                    ),
+                                    Placement::Dedicated(texture) => (&texture.group, FULL_UV),
+                                };
+                                for part in slice.parts() {
+                                    append(
+                                        part.rect,
+                                        frame_uv(uv, part.uv),
+                                        [1.0; 4],
+                                        clip,
+                                        group,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -758,6 +928,35 @@ pub(super) fn create_sprite_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+fn clip_ui_quad(
+    rect: UiRect,
+    uv: [[f32; 2]; 2],
+    clip: Option<UiRect>,
+) -> Option<(UiRect, [[f32; 2]; 2])> {
+    if !rect.is_visible() {
+        return None;
+    }
+    let Some(clip) = clip else {
+        return Some((rect, uv));
+    };
+    if !clip.is_visible() {
+        return None;
+    }
+    let start = rect.position.max(clip.position);
+    let end = (rect.position + rect.size).min(clip.position + clip.size);
+    let clipped = UiRect {
+        position: start,
+        size: end - start,
+    };
+    if !clipped.is_visible() {
+        return None;
+    }
+    let [minimum, maximum] = uv.map(Vec2::from_array);
+    let extent = maximum - minimum;
+    let map = |point: Vec2| (minimum + (point - rect.position) / rect.size * extent).to_array();
+    Some((clipped, [map(start), map(end)]))
 }
 
 fn append_text(
@@ -950,6 +1149,33 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/examples/game/resources/textures/diamond.png"
     ));
+
+    #[test]
+    fn clipping_keeps_texture_coordinates_aligned() {
+        let target = UiRect {
+            position: Vec2::new(4.0, 8.0),
+            size: Vec2::new(8.0, 4.0),
+        };
+        let clip = UiRect {
+            position: Vec2::new(6.0, 9.0),
+            size: Vec2::new(4.0, 2.0),
+        };
+        let (cropped, uv) = clip_ui_quad(target, [[0.25, 0.25], [0.75, 0.75]], Some(clip)).unwrap();
+        assert_eq!(cropped.position, clip.position);
+        assert_eq!(cropped.size, clip.size);
+        assert_eq!(uv, [[0.375, 0.375], [0.625, 0.625]]);
+        assert!(
+            clip_ui_quad(
+                target,
+                uv,
+                Some(UiRect {
+                    position: Vec2::ZERO,
+                    size: Vec2::ONE
+                })
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn png_decodes_opaque_translucent_and_transparent_pixels() {

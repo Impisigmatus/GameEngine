@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,17 +7,19 @@ use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     error::{EventLoopError, OsError},
-    event::WindowEvent,
+    event::{Ime, KeyEvent, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{Key, NamedKey, PhysicalKey},
+    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     window::{Theme, Window, WindowId},
 };
 
 use crate::{GamepadBinding, GamepadError, GamepadId, InputButton, InputState, RenderError};
 
-use super::{gamepad::GamepadBackend, timing::Timing};
+use super::{gamepad::GamepadBackend, input::TextEditInput, timing::Timing};
 
-const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+const WINDOW_STATE_INTERVAL: Duration = Duration::from_millis(250);
+const DEFAULT_FPS_LIMIT: Option<NonZeroU32> = NonZeroU32::new(60);
+const DEFAULT_FIXED_TIMESTEP: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
 /// Errors returned when starting or running the engine.
 #[derive(Debug, Error)]
@@ -74,11 +77,24 @@ pub struct Context {
     gamepad_backend: GamepadBackend,
     window: Option<Arc<Window>>,
     fixed_timestep: Duration,
+    fps_limit: Option<NonZeroU32>,
+    interpolation_alpha: f32,
     frame_time: Duration,
     frame_profile: FrameProfile,
     in_fixed_update: bool,
+    #[cfg(feature = "diagnostics")]
+    simulation: SimulationControl,
     exit_requested: bool,
     exit_error: Option<EngineError>,
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct SimulationControl {
+    paused: bool,
+    pause_requested: bool,
+    step_requested: bool,
+    show_current: bool,
 }
 
 impl Context {
@@ -114,6 +130,12 @@ impl Context {
         );
     }
 
+    /// Enable native input method events while a text editor has focus.
+    /// Input records committed text and does not insert provisional composition.
+    pub fn set_ime_allowed(&self, allowed: bool) {
+        self.window().set_ime_allowed(allowed);
+    }
+
     /// Window for presenting frames, available in every game callback.
     pub fn window(&self) -> Arc<Window> {
         Arc::clone(
@@ -126,15 +148,66 @@ impl Context {
     /// Duration of the current simulation step or variable frame.
     pub fn delta_time(&self) -> Duration {
         if self.in_fixed_update {
-            self.fixed_timestep
-        } else {
-            self.frame_time
+            return self.fixed_timestep;
         }
+        #[cfg(feature = "diagnostics")]
+        if self.simulation.paused {
+            return Duration::ZERO;
+        }
+        self.frame_time
+    }
+
+    /// Request a local fixed-simulation pause or resume for the next drawable frame.
+    /// Input, variable updates and rendering continue while the window is active.
+    #[cfg(feature = "diagnostics")]
+    pub fn set_simulation_paused(&mut self, paused: bool) {
+        self.simulation.pause_requested = paused;
+        if !paused {
+            self.simulation.step_requested = false;
+        }
+    }
+
+    /// Whether the current frame's fixed simulation is paused.
+    #[cfg(feature = "diagnostics")]
+    pub fn simulation_paused(&self) -> bool {
+        self.simulation.paused
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn can_edit_simulation(&self) -> bool {
+        self.simulation.paused && !self.in_fixed_update
+    }
+
+    /// Queue one fixed update on the next drawable frame. Repeated requests
+    /// coalesce, and a pending resume cancels the request.
+    #[cfg(feature = "diagnostics")]
+    pub fn request_fixed_step(&mut self) -> bool {
+        if !self.simulation.paused || !self.simulation.pause_requested {
+            return false;
+        }
+        self.simulation.step_requested = true;
+        true
     }
 
     /// Configured duration of a simulation step.
     pub fn fixed_timestep(&self) -> Duration {
         self.fixed_timestep
+    }
+
+    /// Current application frame limit. `None` lets the graphics backend pace frames.
+    pub fn fps_limit(&self) -> Option<NonZeroU32> {
+        self.fps_limit
+    }
+
+    /// Set the frame limit without changing the fixed simulation step.
+    pub fn set_fps_limit(&mut self, limit: Option<NonZeroU32>) {
+        self.fps_limit = limit;
+    }
+
+    /// Fraction of a fixed step accumulated for interpolation, in `[0, 1)`.
+    /// Interpolate previous and current simulation states for drawing only.
+    pub fn interpolation_alpha(&self) -> f32 {
+        self.interpolation_alpha
     }
 
     /// Time between the last two frames, zero on the first frame after a pause.
@@ -184,6 +257,7 @@ pub struct Engine {
     height: u32,
     fixed_timestep: Duration,
     max_fixed_steps: u32,
+    fps_limit: Option<NonZeroU32>,
 }
 
 impl Default for Engine {
@@ -196,7 +270,8 @@ impl Default for Engine {
             theme: None,
             width: 1280,
             height: 720,
-            fixed_timestep: FRAME_INTERVAL,
+            fixed_timestep: DEFAULT_FIXED_TIMESTEP,
+            fps_limit: DEFAULT_FPS_LIMIT,
             max_fixed_steps: 5,
         }
     }
@@ -230,6 +305,12 @@ impl Engine {
     /// Set the duration of a simulation step.
     pub fn with_fixed_timestep(mut self, timestep: Duration) -> Self {
         self.fixed_timestep = timestep;
+        self
+    }
+
+    /// Set a frame limit, independent of the simulation step. Defaults to 60 FPS.
+    pub fn with_fps_limit(mut self, limit: Option<NonZeroU32>) -> Self {
+        self.fps_limit = limit;
         self
     }
 
@@ -297,9 +378,13 @@ struct Application<G> {
     context: Context,
     timing: Timing,
     suspended: bool,
+    ime_composing: bool,
     occluded: bool,
     zero_size: bool,
-    next_frame: Option<Instant>,
+    minimized: bool,
+    hidden: bool,
+    next_window_probe: Option<Instant>,
+    last_frame: Option<Instant>,
     error: Option<EngineError>,
 }
 
@@ -317,24 +402,53 @@ impl<G: Game> Application<G> {
                 gamepad_backend: GamepadBackend::new(config.gamepad_enabled),
                 window: None,
                 fixed_timestep: config.fixed_timestep,
+                fps_limit: config.fps_limit,
+                interpolation_alpha: 0.0,
                 frame_time: Duration::ZERO,
                 frame_profile: FrameProfile::default(),
                 in_fixed_update: false,
+                #[cfg(feature = "diagnostics")]
+                simulation: SimulationControl::default(),
                 exit_requested: false,
                 exit_error: None,
             },
             config,
             game,
             suspended: true,
+            ime_composing: false,
             occluded: false,
             zero_size: false,
-            next_frame: None,
+            minimized: false,
+            hidden: false,
+            next_window_probe: None,
+            last_frame: None,
             error: None,
         }
     }
 
     fn paused(&self) -> bool {
-        self.suspended || self.occluded || self.zero_size
+        self.suspended || self.occluded || self.zero_size || self.minimized || self.hidden
+    }
+
+    fn refresh_window_state(&mut self, now: Instant) {
+        if self.suspended {
+            return;
+        }
+        if let Some(window) = &self.context.window {
+            self.observe_window_state(window.is_minimized(), window.is_visible(), now);
+        }
+    }
+
+    fn observe_window_state(
+        &mut self,
+        minimized: Option<bool>,
+        visible: Option<bool>,
+        now: Instant,
+    ) {
+        self.minimized = minimized == Some(true);
+        self.hidden = visible == Some(false);
+        self.next_window_probe =
+            (minimized.is_some() || visible.is_some()).then_some(now + WINDOW_STATE_INTERVAL);
     }
 
     fn update_pause(&mut self, was_paused: bool) {
@@ -347,9 +461,29 @@ impl<G: Game> Application<G> {
             self.context.input.discard_presses();
             self.context.frame_time = Duration::ZERO;
             self.context.frame_profile = FrameProfile::default();
-            self.next_frame = None;
-            tracing::debug!(paused = self.paused(), "changed game loop pause state");
+            self.last_frame = None;
+            self.context.interpolation_alpha = 0.0;
+            tracing::debug!(
+                paused = self.paused(),
+                suspended = self.suspended,
+                occluded = self.occluded,
+                zero_size = self.zero_size,
+                minimized = self.minimized,
+                hidden = self.hidden,
+                "changed game loop pause state"
+            );
         }
+    }
+
+    fn frame_deadline(&self) -> Option<Instant> {
+        let start = self.last_frame?;
+        let limit = self.context.fps_limit?;
+        let nanos = 1_000_000_000_u64.div_ceil(u64::from(limit.get()));
+        Some(start + Duration::from_nanos(nanos))
+    }
+
+    fn frame_is_due(&self, now: Instant) -> bool {
+        self.frame_deadline().is_none_or(|deadline| deadline <= now)
     }
 
     fn redraw(&mut self) {
@@ -357,9 +491,41 @@ impl<G: Game> Application<G> {
         // physical presses during a pause cannot trigger game actions.
         let drained = self.context.gamepad_backend.poll(&mut self.context.input);
         self.context.input.finish_gamepad_poll(drained);
-        let now = Instant::now();
+        self.run_frame(Instant::now());
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn advance_simulation(&mut self, now: Instant) -> (Duration, u32) {
+        let simulation = &mut self.context.simulation;
+        let changed = simulation.paused != simulation.pause_requested;
+        simulation.paused = simulation.pause_requested;
+        if simulation.paused || changed {
+            simulation.show_current = true;
+            self.context.input.finish_fixed();
+            let step = simulation.paused && std::mem::take(&mut simulation.step_requested);
+            return (self.timing.skip_simulation(now), u32::from(step));
+        }
+        let result = self.timing.advance(now);
+        if result.1 > 0 {
+            simulation.show_current = false;
+        }
+        result
+    }
+
+    fn run_frame(&mut self, now: Instant) {
+        #[cfg(feature = "diagnostics")]
+        let (elapsed, fixed_steps) = self.advance_simulation(now);
+        #[cfg(not(feature = "diagnostics"))]
         let (elapsed, fixed_steps) = self.timing.advance(now);
-        self.next_frame = Some(now + FRAME_INTERVAL);
+        if elapsed.is_zero() {
+            tracing::debug!(fixed_steps, "first frame after clock reset");
+        }
+        self.last_frame = Some(now);
+        self.context.interpolation_alpha = self.timing.interpolation_alpha();
+        #[cfg(feature = "diagnostics")]
+        if self.context.simulation.show_current {
+            self.context.interpolation_alpha = 1.0_f32.next_down();
+        }
         self.context.frame_time = elapsed;
 
         let fixed_start = Instant::now();
@@ -392,6 +558,45 @@ impl<G: Game> Application<G> {
     }
 }
 
+fn text_key(event: &KeyEvent, modifiers: ModifiersState) -> Option<TextEditInput> {
+    let extend = modifiers.shift_key();
+    let command = (modifiers.control_key() || modifiers.super_key()) && !modifiers.alt_key();
+    if command && let Key::Character(character) = &event.logical_key {
+        let shortcut = if character.is_ascii() {
+            match character.as_str().as_bytes() {
+                [key] => key.to_ascii_lowercase(),
+                _ => 0,
+            }
+        } else {
+            // Keyboard shortcuts remain available with a non-Latin layout.
+            match event.physical_key {
+                PhysicalKey::Code(KeyCode::KeyA) => b'a',
+                PhysicalKey::Code(KeyCode::KeyC) => b'c',
+                PhysicalKey::Code(KeyCode::KeyV) => b'v',
+                PhysicalKey::Code(KeyCode::KeyX) => b'x',
+                _ => 0,
+            }
+        };
+        return match shortcut {
+            b'a' => Some(TextEditInput::SelectAll),
+            b'c' => Some(TextEditInput::Copy),
+            b'x' => Some(TextEditInput::Cut),
+            b'v' => Some(TextEditInput::Paste),
+            _ => None,
+        };
+    }
+    match event.logical_key {
+        Key::Named(NamedKey::Backspace) => Some(TextEditInput::Backspace),
+        Key::Named(NamedKey::Delete) => Some(TextEditInput::Delete),
+        Key::Named(NamedKey::ArrowLeft) => Some(TextEditInput::Left(extend)),
+        Key::Named(NamedKey::ArrowRight) => Some(TextEditInput::Right(extend)),
+        Key::Named(NamedKey::Home) => Some(TextEditInput::Home(extend)),
+        Key::Named(NamedKey::End) => Some(TextEditInput::End(extend)),
+        Key::Named(NamedKey::Enter) => Some(TextEditInput::Submit),
+        _ => None,
+    }
+}
+
 impl<G: Game> ApplicationHandler for Application<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let was_paused = self.paused();
@@ -421,6 +626,7 @@ impl<G: Game> ApplicationHandler for Application<G> {
                 }
             }
         }
+        self.refresh_window_state(Instant::now());
         self.update_pause(was_paused);
         if self.context.exit_requested {
             event_loop.exit();
@@ -430,6 +636,8 @@ impl<G: Game> ApplicationHandler for Application<G> {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         let was_paused = self.paused();
         self.suspended = true;
+        self.next_window_probe = None;
+        self.ime_composing = false;
         self.context.input.set_focus(false);
         self.context.input.set_cursor(None);
         self.update_pause(was_paused);
@@ -452,9 +660,14 @@ impl<G: Game> ApplicationHandler for Application<G> {
         }
 
         let was_paused = self.paused();
+        if matches!(event, WindowEvent::Focused(_) | WindowEvent::Resized(_)) {
+            self.refresh_window_state(Instant::now());
+        }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
-            WindowEvent::RedrawRequested if !was_paused => self.redraw(),
+            WindowEvent::RedrawRequested if !was_paused && self.frame_is_due(Instant::now()) => {
+                self.redraw();
+            }
             WindowEvent::Resized(size) => {
                 self.zero_size = size.width == 0 || size.height == 0;
                 self.context.input.set_size(size);
@@ -465,6 +678,7 @@ impl<G: Game> ApplicationHandler for Application<G> {
             WindowEvent::Focused(focused) => {
                 self.context.input.set_focus(focused);
                 if !focused {
+                    self.ime_composing = false;
                     self.context.gamepad_backend.stop();
                 }
             }
@@ -477,11 +691,21 @@ impl<G: Game> ApplicationHandler for Application<G> {
                 is_synthetic: false,
                 ..
             } if !self.suspended => {
-                if event.state.is_pressed() {
-                    if event.logical_key == Key::Named(NamedKey::Backspace) {
-                        self.context.input.push_text("\u{8}");
-                    } else if let Some(text) = &event.text {
-                        self.context.input.push_text(text);
+                if event.state.is_pressed() && !self.ime_composing {
+                    let input = &mut self.context.input;
+                    match text_key(&event, input.modifiers()) {
+                        Some(TextEditInput::Backspace) => input.push_backspace(),
+                        Some(edit) => {
+                            if let Some(text) = &event.text {
+                                input.push_legacy_text(text);
+                            }
+                            input.push_text_edit(edit);
+                        }
+                        None => {
+                            if let Some(text) = &event.text {
+                                input.push_text(text);
+                            }
+                        }
                     }
                 }
                 if !event.repeat
@@ -492,12 +716,34 @@ impl<G: Game> ApplicationHandler for Application<G> {
                         .set_button(InputButton::Key(key), event.state.is_pressed());
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) if !self.suspended => {
+                self.context.input.set_modifiers(modifiers.state());
+            }
+            WindowEvent::MouseWheel { delta, .. } if !self.suspended => {
+                self.context.input.push_wheel(delta);
+            }
+            WindowEvent::Ime(event) if !self.suspended && self.context.input.is_focused() => {
+                match event {
+                    Ime::Preedit(text, _) => self.ime_composing = !text.is_empty(),
+                    Ime::Commit(text) => {
+                        self.ime_composing = false;
+                        self.context.input.push_text(&text);
+                    }
+                    Ime::Enabled | Ime::Disabled => self.ime_composing = false,
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } if !self.suspended => {
                 self.context
                     .input
                     .set_button(InputButton::Mouse(button), state.is_pressed());
             }
-            WindowEvent::Occluded(occluded) => self.occluded = occluded,
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded && self.hidden && !self.suspended {
+                    // X11 may publish visibility just after this callback.
+                    self.next_window_probe = Some(Instant::now());
+                }
+            }
             _ => {}
         }
         self.update_pause(was_paused);
@@ -510,20 +756,24 @@ impl<G: Game> ApplicationHandler for Application<G> {
         if event_loop.exiting() {
             return;
         }
+        let now = Instant::now();
+        if self.next_window_probe.is_some_and(|probe| probe <= now) {
+            let was_paused = self.paused();
+            self.refresh_window_state(now);
+            self.update_pause(was_paused);
+        }
+        let mut wake = self.next_window_probe;
         if let Some(window) = &self.context.window
             && !self.paused()
         {
-            let now = Instant::now();
-            let next_frame = self.next_frame.unwrap_or(now);
+            let next_frame = self.frame_deadline().unwrap_or(now);
             if next_frame <= now {
                 window.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
             } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame));
+                wake = Some(wake.map_or(next_frame, |probe| probe.min(next_frame)));
             }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
         }
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -533,6 +783,112 @@ mod tests {
 
     struct EmptyGame;
     impl Game for EmptyGame {}
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn simulation_pause_steps_once_and_drops_fixed_edges_without_stopping_frames() {
+        #[derive(Default)]
+        struct Recorder {
+            ticks: Vec<(Duration, bool)>,
+            updates: Vec<Duration>,
+            renders: u32,
+        }
+        impl Game for Recorder {
+            fn fixed_update(&mut self, ctx: &mut Context) {
+                self.ticks
+                    .push((ctx.delta_time(), ctx.input().action("jump").pressed));
+            }
+            fn update(&mut self, ctx: &mut Context) {
+                self.updates.push(ctx.delta_time());
+            }
+            fn render(&mut self, _: &mut Context) {
+                self.renders += 1;
+            }
+        }
+
+        let step = Duration::from_millis(10);
+        let button = InputButton::Key(KeyCode::Space);
+        let config = Engine::new()
+            .with_fixed_timestep(step)
+            .with_action_binding("jump", button);
+        let mut app = Application::new(config, Recorder::default());
+        let start = Instant::now();
+        let late = start + Duration::from_secs(30);
+        app.run_frame(start);
+        assert!(!app.context.request_fixed_step());
+        app.context.set_simulation_paused(true);
+        app.run_frame(start + step);
+        app.context.input.set_button(button, true);
+        app.run_frame(late);
+        assert!(app.game.ticks.is_empty());
+        assert_eq!(app.game.updates[2], Duration::ZERO);
+        assert_eq!(app.context.frame_time(), late - (start + step));
+        assert!(app.context.request_fixed_step());
+        assert!(app.context.request_fixed_step());
+        app.run_frame(late + step);
+        assert_eq!(app.game.ticks, [(step, false)]);
+        assert_eq!(app.context.interpolation_alpha(), 1.0_f32.next_down());
+        app.run_frame(late + 2 * step);
+        assert_eq!(app.game.ticks.len(), 1);
+        assert_eq!(app.game.renders, 5);
+        assert!(app.context.request_fixed_step());
+        app.context.set_simulation_paused(false);
+        app.run_frame(late + 3 * step);
+        assert_eq!(app.game.ticks.len(), 1);
+        app.run_frame(late + 4 * step);
+        assert_eq!(app.game.ticks, [(step, false), (step, false)]);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn console_edit_policy_requires_an_existing_writable_field_between_paused_ticks() {
+        use crate::{ConsoleMode, DebugConsole, FieldInspector, InspectorError, World};
+
+        let mut app = Application::new(Engine::new(), EmptyGame);
+        let mut world = World::new();
+        let entity = world.spawn();
+        world.insert(entity, 1.0_f32).unwrap();
+        let mut fields = FieldInspector::default();
+        let write: fn(&mut f32, f32) = |value, next| *value = next;
+        fields
+            .register_f32("speed", |value: &f32| *value, Some(write))
+            .unwrap();
+        assert_eq!(
+            fields.register_f32("speed", |value: &f32| *value, None),
+            Err(InspectorError::DuplicateField)
+        );
+        fields
+            .register_f32("x", |value: &f32| *value, None)
+            .unwrap();
+
+        let mut console = DebugConsole::new(ConsoleMode::Local, fields);
+        console.execute("set speed 2", &mut app.context, &mut world, entity);
+        assert_eq!(world.get::<f32>(entity), Some(&1.0));
+        console.execute("pause", &mut app.context, &mut world, entity);
+        app.run_frame(Instant::now());
+        console.execute("set speed 2", &mut app.context, &mut world, entity);
+        console.execute("set speed NaN", &mut app.context, &mut world, entity);
+        console.execute("set x 4", &mut app.context, &mut world, entity);
+        assert_eq!(world.get::<f32>(entity), Some(&2.0));
+        app.context.in_fixed_update = true;
+        console.execute("set speed 4", &mut app.context, &mut world, entity);
+        assert_eq!(world.get::<f32>(entity), Some(&2.0));
+        app.context.in_fixed_update = false;
+        assert!(world.despawn(entity));
+        console.execute("get speed", &mut app.context, &mut world, entity);
+        assert_eq!(
+            console.history().last(),
+            Some("entity or component is missing")
+        );
+        assert_eq!(console.history().count(), 6);
+
+        let mut read_only = DebugConsole::new(ConsoleMode::ReadOnly, FieldInspector::default());
+        for line in ["pause", "step", "resume", "set speed 4"] {
+            read_only.execute(line, &mut app.context, &mut world, entity);
+            assert_eq!(read_only.history().last(), Some("Read-only console"));
+        }
+        assert!(!app.context.simulation.step_requested);
+    }
 
     #[test]
     fn pause_reasons_reset_clock_only_after_the_window_is_ready() {
@@ -558,5 +914,52 @@ mod tests {
             app.timing.advance(start + Duration::from_secs(30)),
             (Duration::ZERO, 0)
         );
+    }
+
+    #[test]
+    fn window_queries_keep_pause_reasons_independent_of_focus() {
+        let mut app = Application::new(Engine::new(), EmptyGame);
+        let start = Instant::now();
+        app.suspended = false;
+        app.context.input.set_focus(false);
+        app.observe_window_state(Some(false), Some(true), start);
+        assert!(!app.paused());
+        assert_eq!(app.next_window_probe, Some(start + WINDOW_STATE_INTERVAL));
+        app.timing.advance(start);
+
+        app.observe_window_state(Some(true), Some(true), start);
+        app.update_pause(false);
+        assert!(app.paused());
+        app.observe_window_state(Some(false), Some(false), start);
+        app.update_pause(true);
+        assert!(app.paused());
+        app.observe_window_state(None, None, start);
+        app.update_pause(true);
+        assert!(!app.paused());
+        assert_eq!(app.next_window_probe, None);
+        assert_eq!(
+            app.timing.advance(start + Duration::from_secs(30)),
+            (Duration::ZERO, 0)
+        );
+    }
+
+    #[test]
+    fn changing_frame_limit_reuses_last_frame_without_resetting_simulation() {
+        let mut app = Application::new(Engine::new(), EmptyGame);
+        let start = Instant::now();
+        app.last_frame = Some(start);
+        app.timing.advance(start);
+        app.timing.advance(start + Duration::from_millis(6));
+        assert_eq!(app.context.fps_limit(), NonZeroU32::new(60));
+        assert!(!app.frame_is_due(start + Duration::from_millis(10)));
+        app.context.set_fps_limit(NonZeroU32::new(200));
+        assert_eq!(app.frame_deadline(), Some(start + Duration::from_millis(5)));
+        assert!(app.frame_is_due(start + Duration::from_millis(5)));
+        assert!(app.timing.interpolation_alpha() > 0.0);
+        app.context.set_fps_limit(NonZeroU32::new(u32::MAX));
+        assert_eq!(app.frame_deadline(), Some(start + Duration::from_nanos(1)));
+        app.context.set_fps_limit(None);
+        assert!(app.frame_is_due(start));
+        assert_eq!(app.context.fixed_timestep(), DEFAULT_FIXED_TIMESTEP);
     }
 }

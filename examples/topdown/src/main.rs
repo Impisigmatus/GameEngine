@@ -621,8 +621,9 @@ impl Game for TopDown {
             },
         );
         let caption = format!(
-            "{}  /  E OPEN CHEST  /  I INVENTORY  /  {time}",
-            self.status
+            "{}  /  FPS: {:.0}\nE OPEN CHEST  /  I INVENTORY  /  {time}",
+            self.status,
+            ctx.fps()
         );
         let ambient = reading.map_or([1.0; 3], clock::ambient);
         let mut ui = UiFrame {

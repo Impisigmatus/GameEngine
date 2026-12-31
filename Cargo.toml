@@ -1,6 +1,6 @@
 [package]
 name = "game-engine"
-version = "1.5.0"
+version = "1.7.0"
 edition = "2024"
 description = "A desktop 2D game engine with ECS, rendering, audio, and networking"
 repository = "https://github.com/Impisigmatus/GameEngine"
@@ -11,9 +11,13 @@ members = ["examples/game", "examples/topdown", "tools/import-platformer"]
 resolver = "3"
 
 [features]
+diagnostics = []
 gamepad = ["dep:gilrs"]
 
 [dependencies]
+ab_glyph = "0.2.33"
+arboard = { version = "3", default-features = false }
+unicode-segmentation = "1"
 gilrs = { version = "0.11", optional = true, default-features = false, features = ["xinput"] }
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.30", features = ["serde"] }
@@ -31,3 +35,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+
+[[example]]
+name = "diagnostics"
+path = "examples/diagnostics/main.rs"
+required-features = ["diagnostics"]

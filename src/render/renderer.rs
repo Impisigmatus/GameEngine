@@ -7,7 +7,7 @@ use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::{
     AssetId, AssetStore, Lighting2d, LightingError, Mat4, OrthographicCamera, ParticleSystem2d,
-    TextRun, UiFrame, UiResponse, Vec2, World,
+    TextRun, UiDrawList, UiFrame, UiResponse, Vec2, World,
 };
 
 use super::render_2d::{
@@ -53,6 +53,34 @@ pub struct Mesh {
 pub enum FrameStatus {
     Presented,
     Skipped,
+}
+
+/// Requested method for presenting a window frame.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PresentMode {
+    /// Queue frames in order and synchronize presentation to the display.
+    #[default]
+    Fifo,
+    /// Use the newest queued frame at the next refresh when supported.
+    Mailbox,
+    /// Present without waiting for the next refresh when supported.
+    Immediate,
+}
+
+impl PresentMode {
+    fn select(self, supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+        let requested = match self {
+            Self::Fifo => wgpu::PresentMode::Fifo,
+            Self::Mailbox => wgpu::PresentMode::Mailbox,
+            Self::Immediate => wgpu::PresentMode::Immediate,
+        };
+        if supported.contains(&requested) {
+            requested
+        } else {
+            wgpu::PresentMode::Fifo
+        }
+    }
 }
 
 /// Errors initializing the renderer, preparing geometry, or drawing a frame.
@@ -224,7 +252,12 @@ pub struct Renderer {
     transform_bind_group: wgpu::BindGroup,
     pipeline_layout: wgpu::PipelineLayout,
     configuration: Option<wgpu::SurfaceConfiguration>,
+    requested_present_mode: PresentMode,
     pending_recovery: Option<SurfaceRecovery>,
+    #[cfg(test)]
+    simulate_surface_loss: bool,
+    #[cfg(test)]
+    surface_recreations: usize,
     pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     line_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
 }
@@ -334,12 +367,42 @@ impl Renderer {
             transform_bind_group,
             pipeline_layout,
             configuration: None,
+            requested_present_mode: PresentMode::default(),
             pending_recovery: None,
+            #[cfg(test)]
+            simulate_surface_loss: false,
+            #[cfg(test)]
+            surface_recreations: 0,
             pipeline: None,
             line_pipeline: None,
         };
         renderer.check_gpu()?;
         Ok(renderer)
+    }
+
+    /// Request a presentation mode for the next rendered frame.
+    /// Unsupported requests fall back to FIFO.
+    pub fn set_present_mode(&mut self, mode: PresentMode) {
+        if self.requested_present_mode != mode {
+            self.requested_present_mode = mode;
+            self.configuration = None;
+        }
+    }
+
+    /// The requested mode, even when the surface uses the FIFO fallback.
+    pub fn present_mode(&self) -> PresentMode {
+        self.requested_present_mode
+    }
+
+    /// Mode of the current configured surface, if configured.
+    pub fn active_present_mode(&self) -> Option<PresentMode> {
+        self.configuration
+            .as_ref()
+            .map(|config| match config.present_mode {
+                wgpu::PresentMode::Immediate => PresentMode::Immediate,
+                wgpu::PresentMode::Mailbox => PresentMode::Mailbox,
+                _ => PresentMode::Fifo,
+            })
     }
 
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {
@@ -544,6 +607,25 @@ impl Renderer {
         self.render_tilemap_with_ui(clear, (world, None), camera, lines, ui, response)
     }
 
+    /// Draw world sprites and lines followed by a clipped widget draw list.
+    pub fn render_sprites_with_widgets(
+        &mut self,
+        clear: [f64; 4],
+        world: &World,
+        camera: &OrthographicCamera,
+        lines: &[DebugLine2d],
+        ui: &UiDrawList<'_>,
+    ) -> Result<FrameStatus, RenderError> {
+        self.draw_scene(
+            clear,
+            (world, None),
+            camera,
+            lines,
+            Overlay::DrawList(ui),
+            (None, None),
+        )
+    }
+
     /// Draw a tilemap and sprites in layer order, then debug lines and UI.
     pub fn render_tilemap_with_ui(
         &mut self,
@@ -691,8 +773,30 @@ impl Renderer {
         frame: Frame2d<'_>,
         options: RenderOptions2d<'_>,
     ) -> Result<FrameStatus, SceneRenderError2d> {
+        let overlay = frame.ui.map_or(Overlay::Text(&[]), |(ui, response)| {
+            Overlay::Ui(ui, response)
+        });
         self.draw_frame(|renderer, surface_frame, window_size| {
-            renderer.present_scene_2d(surface_frame, window_size, frame, options)
+            renderer.present_scene_2d(surface_frame, window_size, frame, options, overlay)
+        })
+    }
+
+    /// Composite a scene and then draw the supplied widget list in logical pixels.
+    /// The widget list takes the place of the legacy UI overlay in the frame.
+    pub fn render_scene_with_widgets_2d(
+        &mut self,
+        frame: Frame2d<'_>,
+        options: RenderOptions2d<'_>,
+        ui: &UiDrawList<'_>,
+    ) -> Result<FrameStatus, SceneRenderError2d> {
+        self.draw_frame(|renderer, surface_frame, window_size| {
+            renderer.present_scene_2d(
+                surface_frame,
+                window_size,
+                frame,
+                options,
+                Overlay::DrawList(ui),
+            )
         })
     }
 
@@ -702,6 +806,7 @@ impl Renderer {
         window_size: PhysicalSize<u32>,
         frame: Frame2d<'_>,
         options: RenderOptions2d<'_>,
+        overlay: Overlay<'_>,
     ) -> Result<(), SceneRenderError2d> {
         let format = surface_frame.texture.format();
         let overlay_format = if format.has_srgb_suffix() {
@@ -737,9 +842,15 @@ impl Renderer {
             .ok_or(RenderError::InvalidCamera)?;
         self.sprites.configure(&self.device, SCENE_FORMAT);
         self.sprites.configure(&self.device, overlay_format);
-        if frame.ui.is_some() || frame.particles.is_some() {
+        if !overlay.is_empty() || frame.particles.is_some() {
             self.sprites.ensure_font(&self.device, &self.queue);
         }
+        self.sprites.prepare_unicode(
+            &self.device,
+            &self.queue,
+            overlay,
+            self.window.scale_factor(),
+        )?;
         let debug = if frame.debug_lines.is_empty() {
             None
         } else {
@@ -794,12 +905,12 @@ impl Renderer {
                 transition,
                 options.pixel_perfect,
             )?;
-        let overlay = if let Some((ui, response)) = frame.ui {
+        let overlay = if !overlay.is_empty() {
             self.sprites.prepare(
                 &self.device,
                 (&World::new(), None),
                 Mat4::IDENTITY,
-                (Overlay::Ui(ui, response), None, false),
+                (overlay, None, false),
                 (window_size, self.window.scale_factor(), overlay_format),
             )?
         } else {
@@ -937,6 +1048,12 @@ impl Renderer {
                     .sprites
                     .ensure_font(&renderer.device, &renderer.queue);
             }
+            renderer.sprites.prepare_unicode(
+                &renderer.device,
+                &renderer.queue,
+                overlay,
+                renderer.window.scale_factor(),
+            )?;
             let shadows = lighting
                 .map(|lighting| {
                     renderer.sprites.lighting.prepare(
@@ -1057,10 +1174,18 @@ impl Renderer {
             if let Some(recovery) = recovery {
                 if recovery == SurfaceRecovery::Recreate {
                     self.surface = self.instance.create_surface(Arc::clone(&self.window))?;
+                    #[cfg(test)]
+                    {
+                        self.surface_recreations += 1;
+                    }
                 }
                 self.configuration = None;
             }
             self.configure(size)?;
+            #[cfg(test)]
+            if std::mem::take(&mut self.simulate_surface_loss) {
+                return Ok(FrameAction::from(CurrentSurfaceTexture::Lost));
+            }
             Ok(FrameAction::from(self.surface.get_current_texture()))
         });
         self.pending_recovery = pending;
@@ -1103,7 +1228,7 @@ impl Renderer {
             .get_default_config(&self.adapter, size.width, size.height)
             .ok_or(RenderError::IncompatibleSurface)?;
         config.format = format;
-        config.present_mode = wgpu::PresentMode::Fifo;
+        config.present_mode = self.requested_present_mode.select(&caps.present_modes);
         self.surface.configure(&self.device, &config);
         if self
             .pipeline
@@ -1395,5 +1520,116 @@ mod tests {
         );
         assert_eq!(surface_format(&[Bgra8Unorm]), Some(Bgra8Unorm));
         assert_eq!(surface_format(&[]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an X11 display and a compatible graphics adapter"]
+    fn injected_surface_loss_recovers_real_x11_window() {
+        use winit::{
+            application::ApplicationHandler,
+            event::WindowEvent,
+            event_loop::{ActiveEventLoop, EventLoop},
+            platform::x11::EventLoopBuilderExtX11,
+            window::WindowId,
+        };
+
+        #[derive(Default)]
+        struct Smoke {
+            renderer: Option<Renderer>,
+            presentations: usize,
+            attempts: usize,
+        }
+
+        impl ApplicationHandler for Smoke {
+            fn resumed(&mut self, events: &ActiveEventLoop) {
+                let attributes = Window::default_attributes()
+                    .with_title("Surface recovery")
+                    .with_inner_size(PhysicalSize::new(320, 180));
+                let window = Arc::new(events.create_window(attributes).unwrap());
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                self.renderer = Some(runtime.block_on(Renderer::new(window.clone())).unwrap());
+                window.request_redraw();
+            }
+
+            fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+                if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+                    events.exit();
+                    return;
+                }
+                if !matches!(event, WindowEvent::RedrawRequested) {
+                    return;
+                }
+                self.attempts += 1;
+                assert!(self.attempts <= 60, "surface never resumed presentation");
+                let renderer = self.renderer.as_mut().unwrap();
+                let color = if self.presentations == 0 {
+                    [1.0, 0.0, 0.0, 1.0]
+                } else {
+                    [0.0, 1.0, 0.0, 1.0]
+                };
+                if renderer.render(color, None).unwrap() == FrameStatus::Presented {
+                    self.presentations += 1;
+                    if self.presentations == 1 {
+                        assert_eq!(renderer.active_present_mode(), Some(PresentMode::Fifo));
+                        renderer.set_present_mode(PresentMode::Mailbox);
+                        assert_eq!(renderer.present_mode(), PresentMode::Mailbox);
+                    } else if self.presentations == 2 {
+                        let caps = renderer.surface.get_capabilities(&renderer.adapter);
+                        assert_eq!(
+                            renderer.configuration.as_ref().unwrap().present_mode,
+                            PresentMode::Mailbox.select(&caps.present_modes)
+                        );
+                        renderer.simulate_surface_loss = true;
+                    } else {
+                        assert!(!renderer.simulate_surface_loss);
+                        assert_eq!(renderer.surface_recreations, 1);
+                        let caps = renderer.surface.get_capabilities(&renderer.adapter);
+                        assert_eq!(
+                            renderer.configuration.as_ref().unwrap().present_mode,
+                            PresentMode::Mailbox.select(&caps.present_modes)
+                        );
+                    }
+                    if self.presentations == 4 {
+                        events.exit();
+                        return;
+                    }
+                }
+                renderer.window.request_redraw();
+            }
+        }
+
+        let events = EventLoop::builder()
+            .with_x11()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let mut smoke = Smoke::default();
+        events.run_app(&mut smoke).unwrap();
+        assert_eq!(smoke.presentations, 4);
+    }
+
+    #[test]
+    fn presentation_mode_uses_supported_request_or_fifo() {
+        let caps = [wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox];
+        assert_eq!(
+            PresentMode::default().select(&caps),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            PresentMode::Mailbox.select(&caps),
+            wgpu::PresentMode::Mailbox
+        );
+        assert_eq!(
+            PresentMode::Immediate.select(&caps),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            PresentMode::Immediate.select(&[wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate]),
+            wgpu::PresentMode::Immediate
+        );
     }
 }

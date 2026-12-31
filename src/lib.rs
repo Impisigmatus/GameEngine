@@ -22,6 +22,7 @@
 
 mod assets;
 mod audio;
+mod localization;
 mod math;
 mod network;
 mod physics;
@@ -58,12 +59,13 @@ pub use runtime::gamepad::{
     GamepadAxis, GamepadBinding, GamepadButton, GamepadDeadZones, GamepadError, GamepadId,
 };
 pub use runtime::input::{
-    ButtonState, InputButton, InputState, KeyCode, LogicalPosition, MouseButton, PhysicalPosition,
-    PhysicalSize,
+    ButtonState, InputButton, InputState, KeyCode, LogicalPosition, ModifiersState, MouseButton,
+    PhysicalPosition, PhysicalSize,
 };
 pub use world::ecs::{Entity, EntityError, Schedule, Velocity, World, movement_system};
 pub use world::inventory::{Inventory, InventoryCommand, InventoryError, ItemId, ItemStack};
 
+pub use localization::{LocaleCatalog, LocaleError, Localizer};
 pub use math::{Mat4, OrthographicCamera, Quat, Transform, Vec2, Vec3};
 pub use physics::combat::{
     CombatError2d, CombatState2d, Combatant2d, HitEvent2d, Hitbox2d, Hurtbox2d,
@@ -80,7 +82,7 @@ pub use render::gpu_timer::GpuFrameProfile;
 pub use render::render_2d::sprite::{NormalMap2d, Sprite};
 pub use render::render_2d::text::TextRun;
 pub use render::renderer::{
-    DebugLine2d, Frame2d, FrameStatus, Mesh, RenderError, RenderOptions2d, Renderer,
+    DebugLine2d, Frame2d, FrameStatus, Mesh, PresentMode, RenderError, RenderOptions2d, Renderer,
     RendererOptions, SceneRenderError2d, Vertex,
 };
 pub use world::scene::{
@@ -92,6 +94,19 @@ pub use network::session::{Reconnect, SessionWorker};
 pub use network::snapshot::{SnapshotBuffer, SnapshotPair};
 pub use network::{MAX_MESSAGE_SIZE, TcpConnection};
 
+pub use render::render_2d::unicode_text::UnicodeTextRun;
+pub use ui::layout::{
+    UiAxis, UiContainer, UiDrawEntry, UiDrawItem, UiDrawList, UiNineSlice, UiScrollState,
+    UiSliceQuad,
+};
+pub use ui::text_edit::{
+    SystemClipboard, UiClipboard, UiClipboardError, UiTextEditResponse, UiTextEditState,
+};
+pub use ui::widgets::{
+    UiModal, UiTheme, UiWidget, UiWidgetEvent, UiWidgetKind, UiWidgetResponse, UiWidgetState,
+    UiWidgets,
+};
+
 pub use ui::{
     InventoryGrid, MinimapArea, MinimapMarker, MinimapView, UiButton, UiColumn, UiEvent, UiFocus,
     UiFrame, UiId, UiItem, UiNavInput, UiPanel, UiRect, UiResponse, UiState, logical_viewport,
@@ -101,3 +116,8 @@ pub use render::render_2d::tilemap::{TileLayer, TileSet, Tilemap, TilemapDraw, T
 
 pub use world::navigation::{NavigationGrid, PathSearch, PathStatus};
 pub use world::scene_2d::{BodyNode2d, SceneBindingError, SpriteNode2d, bind_2d_components};
+
+#[cfg(feature = "diagnostics")]
+pub use runtime::diagnostics::{
+    ConsoleMode, DebugConsole, FieldInspector, InspectorError, write_panic_report,
+};

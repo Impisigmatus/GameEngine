@@ -1,6 +1,9 @@
 mod focus;
 mod inventory;
+pub(crate) mod layout;
 mod minimap;
+pub(crate) mod text_edit;
+pub(crate) mod widgets;
 pub use focus::{UiFocus, UiNavInput};
 pub use inventory::InventoryGrid;
 pub use minimap::{MinimapArea, MinimapMarker, MinimapView};
@@ -24,6 +27,20 @@ impl UiRect {
             && self.size.is_finite()
             && self.size.cmpgt(Vec2::ZERO).all()
             && (self.position + self.size).is_finite()
+    }
+
+    /// Return the positive-area intersection in logical pixels.
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        if !self.is_visible() || !other.is_visible() {
+            return None;
+        }
+        let position = self.position.max(other.position);
+        let end = (self.position + self.size).min(other.position + other.size);
+        let result = Self {
+            position,
+            size: end - position,
+        };
+        result.is_visible().then_some(result)
     }
 
     /// Test the rectangle, excluding its right and bottom edges.

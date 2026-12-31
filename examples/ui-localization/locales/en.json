@@ -1,0 +1,17 @@
+{
+  "title": "Settings",
+  "description": "Use Tab to change focus and the mouse wheel to scroll.",
+  "language": "Language: English",
+  "volume": "Volume",
+  "fullscreen": "Fullscreen preference",
+  "name": "Player name",
+  "details": "A longer line demonstrates automatic wrapping inside the scrollable container when the window is resized.",
+  "dialog": "Open dialog",
+  "dialog_title": "Confirm settings",
+  "dialog_message": "These preferences take effect in this example. Save them to keep them for the next launch.",
+  "save": "Save",
+  "cancel": "Cancel",
+  "saved": "Settings saved.",
+  "clipboard_error": "The system clipboard is unavailable.",
+  "exit": "Exit"
+}

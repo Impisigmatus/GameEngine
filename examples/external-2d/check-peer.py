@@ -1,9 +1,8 @@
 """Run cross-language tests from a standalone copy of the Rust example."""
-import json
+import argparse
 import os
 from pathlib import Path
 import selectors
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,26 +13,31 @@ def run(args, cwd, **kwargs):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-only", action="store_true")
+    args = parser.parse_args()
     source = Path(__file__).resolve().parent
     engine = source.parents[1]
     environment = os.environ.copy()
     environment["CARGO_TARGET_DIR"] = str(engine / "target")
     with tempfile.TemporaryDirectory(prefix="engine-external-2d-") as directory:
         project = Path(directory) / "client"
-        shutil.copytree(
-            source,
-            project,
-            ignore=shutil.ignore_patterns("target", "__pycache__", "game_pb2.py"),
-        )
-        manifest = project / "Cargo.toml"
-        manifest.write_text(
-            manifest.read_text(encoding="utf-8").replace('"../.."', json.dumps(str(engine))),
-            encoding="utf-8",
-        )
+        run([sys.executable, str(source / "create-project.py"), str(project),
+             "--engine", str(engine)], source)
+        run(["cargo", "fmt", "--all", "--", "--check"], project, env=environment)
+        run(["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--",
+             "-D", "warnings"], project, env=environment)
+        run(["cargo", "test", "--workspace", "--locked"], project, env=environment)
+        run(["cargo", "clippy", "-p", "external-2d", "--all-targets",
+             "--no-default-features", "--locked", "--", "-D", "warnings"],
+            project, env=environment)
+        run(["cargo", "build", "--no-default-features", "--locked"], project, env=environment)
+        run(["cargo", "build", "--locked"], project, env=environment)
+        if args.build_only:
+            return
+
         run(["protoc", "--proto_path=proto", "--python_out=.", "proto/game.proto"], project)
         run([sys.executable, "server.py", "--check-fixtures"], project)
-        run(["cargo", "test", "--locked"], project, env=environment)
-        run(["cargo", "build", "--locked"], project, env=environment)
 
         with subprocess.Popen(
             [sys.executable, "server.py", "--port", "0", "--connections", "4"],

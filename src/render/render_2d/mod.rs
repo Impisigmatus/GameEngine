@@ -10,3 +10,5 @@ pub(crate) mod sprite;
 pub(crate) mod target;
 pub(crate) mod text;
 pub(crate) mod tilemap;
+
+pub(crate) mod unicode_text;

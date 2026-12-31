@@ -8,6 +8,7 @@ struct InputDemo {
 
 impl Game for InputDemo {
     fn update(&mut self, ctx: &mut Context) {
+        // Count press edges so holding Space does not repeat the action.
         if ctx.input().action("count").pressed {
             self.presses += 1;
             ctx.window()

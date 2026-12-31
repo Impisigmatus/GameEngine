@@ -5,14 +5,29 @@ edition = "2024"
 publish = false
 
 [workspace]
+members = ["marker-module"]
+resolver = "3"
+
+[workspace.dependencies]
+game-engine = { path = "../.." }
+
+[features]
+default = ["marker"]
+marker = [
+    "dep:marker-module",
+    "dep:prost",
+    "dep:tokio",
+    "dep:prost-build",
+    "dep:protoc-bin-vendored",
+]
 
 [dependencies]
-game-engine = { path = "../.." }
+game-engine.workspace = true
+marker-module = { path = "marker-module", optional = true }
 pollster = "0.4"
-prost = "0.14"
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros"] }
+prost = { version = "0.14", optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros"], optional = true }
 
 [build-dependencies]
-prost-build = "0.14"
-protoc-bin-vendored = "3"
+prost-build = { version = "0.14", optional = true }
+protoc-bin-vendored = { version = "3", optional = true }

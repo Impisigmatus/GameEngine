@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::Vec2;
+use winit::event::MouseScrollDelta;
+
 #[cfg(any(feature = "gamepad", test))]
 use super::gamepad::GamepadSample;
 use super::gamepad::{
@@ -9,7 +12,7 @@ use super::gamepad::{
 pub use winit::{
     dpi::{LogicalPosition, PhysicalPosition, PhysicalSize},
     event::MouseButton,
-    keyboard::KeyCode,
+    keyboard::{KeyCode, ModifiersState},
 };
 
 /// A physical keyboard key or mouse button.
@@ -79,6 +82,22 @@ impl Action {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum TextEditInput {
+    Commit(String),
+    Backspace,
+    Delete,
+    Left(bool),
+    Right(bool),
+    Home(bool),
+    End(bool),
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    Submit,
+}
+
 /// Input and window state for the current game callback.
 ///
 /// Frame and fixed-update transitions are consumed independently. A press and a
@@ -100,6 +119,9 @@ pub struct InputState {
     lost_focus: bool,
     fixed: bool,
     text: String,
+    text_edits: Vec<TextEditInput>,
+    wheel: Vec2,
+    modifiers: ModifiersState,
 }
 
 impl InputState {
@@ -125,6 +147,9 @@ impl InputState {
             lost_focus: false,
             fixed: false,
             text: String::new(),
+            text_edits: Vec::new(),
+            wheel: Vec2::ZERO,
+            modifiers: ModifiersState::empty(),
         }
     }
 
@@ -135,11 +160,67 @@ impl InputState {
     }
 
     pub(crate) fn push_text(&mut self, text: &str) {
+        self.push_legacy_text(text);
+        // Keep complete commits for the editor even when the legacy text
+        // buffer has filled. The per-frame queue bounds the number of events.
+        if !text.is_empty() && self.text_edits.len() < 512 {
+            self.push_text_edit(TextEditInput::Commit(text.to_owned()));
+        }
+    }
+
+    pub(crate) fn push_legacy_text(&mut self, text: &str) {
         for character in text.chars() {
             if self.text.len() + character.len_utf8() > 256 {
                 break;
             }
             self.text.push(character);
+        }
+    }
+
+    pub(crate) fn push_text_edit(&mut self, edit: TextEditInput) {
+        if self.text_edits.len() < 512 {
+            self.text_edits.push(edit);
+        }
+    }
+
+    pub(crate) fn push_backspace(&mut self) {
+        if self.text.len() < 256 {
+            self.text.push('\u{8}');
+        }
+        self.push_text_edit(TextEditInput::Backspace);
+    }
+
+    pub(crate) fn text_edits(&self) -> impl Iterator<Item = &TextEditInput> {
+        self.text_edits.iter().filter(|_| !self.fixed)
+    }
+
+    /// Accumulated scroll for the current variable frame in logical pixels.
+    /// Positive vertical values scroll up. A wheel notch is 32 logical pixels.
+    /// Fixed updates receive zero.
+    pub fn wheel_delta_logical(&self) -> Vec2 {
+        if self.fixed { Vec2::ZERO } else { self.wheel }
+    }
+
+    /// The latest reported keyboard modifier state.
+    pub fn modifiers(&self) -> ModifiersState {
+        self.modifiers
+    }
+
+    pub(crate) fn set_modifiers(&mut self, modifiers: ModifiersState) {
+        self.modifiers = modifiers;
+    }
+
+    pub(crate) fn push_wheel(&mut self, delta: MouseScrollDelta) {
+        let delta = match delta {
+            MouseScrollDelta::LineDelta(x, y) => Vec2::new(x, y) * 32.0,
+            MouseScrollDelta::PixelDelta(delta) => {
+                let delta = delta.to_logical::<f64>(self.scale_factor);
+                Vec2::new(delta.x as f32, delta.y as f32)
+            }
+        };
+        let accumulated = self.wheel + delta;
+        if accumulated.is_finite() {
+            self.wheel = accumulated;
         }
     }
 
@@ -393,6 +474,9 @@ impl InputState {
             self.reset_buttons();
             self.release_gamepads();
             self.text.clear();
+            self.text_edits.clear();
+            self.wheel = Vec2::ZERO;
+            self.modifiers = ModifiersState::empty();
         }
         self.focused = focused;
     }
@@ -449,6 +533,8 @@ impl InputState {
 
     pub(crate) fn finish_frame(&mut self) {
         self.text.clear();
+        self.text_edits.clear();
+        self.wheel = Vec2::ZERO;
         self.lost_focus = false;
         self.left_press = None;
         self.left_release = None;
@@ -718,6 +804,38 @@ mod tests {
         }
         input.set_focus(true);
         assert!(!input.action("fire").held);
+    }
+
+    #[test]
+    fn wheel_and_text_are_frame_local_and_cleared_on_focus_loss() {
+        let mut input = InputState::new(vec![]);
+        input.set_focus(true);
+        input.set_scale_factor(2.0);
+        input.push_wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
+        input.push_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            8.0, -16.0,
+        )));
+        input.push_text("Я");
+        input.push_backspace();
+        assert_eq!(input.wheel_delta_logical(), Vec2::new(4.0, 24.0));
+        assert_eq!(input.text(), "Я\u{8}");
+        assert_eq!(input.text_edits().count(), 2);
+        input.set_fixed(true);
+        assert_eq!(input.wheel_delta_logical(), Vec2::ZERO);
+        assert_eq!(input.text_edits().count(), 0);
+        input.set_fixed(false);
+        input.finish_frame();
+        assert_eq!(input.wheel_delta_logical(), Vec2::ZERO);
+        assert_eq!(input.text_edits().count(), 0);
+
+        input.push_text("x");
+        input.push_wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
+        input.set_modifiers(ModifiersState::SHIFT);
+        input.set_focus(false);
+        assert!(input.text().is_empty());
+        assert_eq!(input.text_edits().count(), 0);
+        assert_eq!(input.wheel_delta_logical(), Vec2::ZERO);
+        assert_eq!(input.modifiers(), ModifiersState::empty());
     }
 
     #[test]
