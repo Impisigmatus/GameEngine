@@ -11,7 +11,7 @@ use serde::{
 
 use super::{PrefabDocument, SceneDocument, SceneError, SceneNode, validate_indexed};
 
-/// An error in a scene or prefab file, with a path to the offending field.
+/// An error in a level, scene or prefab file, with a path to the offending field.
 #[derive(Debug, thiserror::Error)]
 #[error("{file:?} → {field} → {reason}")]
 pub struct DocumentError {

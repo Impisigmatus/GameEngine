@@ -122,3 +122,8 @@ pub use world::scene_2d::{BodyNode2d, SceneBindingError, SpriteNode2d, bind_2d_c
 pub use runtime::diagnostics::{
     ConsoleMode, DebugConsole, FieldInspector, InspectorError, write_panic_report,
 };
+
+pub use world::tiled::{
+    TiledImportOptions, TiledLayer, TiledMap, TiledObject, TiledProperties, TiledProperty,
+    TiledShape,
+};
