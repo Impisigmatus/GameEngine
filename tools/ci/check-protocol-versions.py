@@ -5,6 +5,10 @@ import sys
 
 
 PROFILES = {
+    "materials": (
+        ("examples/materials/src/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
+        ("examples/server/cmd/materials/main.go", r"^const version = ([0-9_]+)$"),
+    ),
     "platformer": (
         ("examples/game/src/multiplayer/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
         ("examples/server/server.go", r"^\s*protocolVersion[ \t]+=[ \t]+([0-9_]+)$"),

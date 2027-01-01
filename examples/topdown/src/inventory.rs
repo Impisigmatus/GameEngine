@@ -307,7 +307,15 @@ fn load_local(
         }
         Err(error) => return Err(error.into()),
     };
-    let document: LocalSave = serde_json::from_slice(&bytes)?;
+    decode_local(&bytes, map, level)
+}
+
+fn decode_local(
+    bytes: &[u8],
+    map: &str,
+    level: &Level,
+) -> Result<(BTreeSet<String>, Inventory), Error> {
+    let document: LocalSave = serde_json::from_slice(bytes)?;
     let opened: BTreeSet<_> = document.opened.iter().cloned().collect();
     let inventory = Inventory::from_json(&serde_json::to_vec(&document.inventory)?, limit)?;
     if document.version != 1
@@ -480,4 +488,34 @@ mod tests {
         assert_eq!(fs::read_to_string(profile).unwrap(), "first token");
         fs::remove_dir_all(directory).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn decoder_local_save_cases() {
+    let level = Level::parse(crate::level::LOCAL_MAP).unwrap();
+    let inventory = Inventory::new(SLOTS);
+    let valid = serde_json::to_vec(&LocalSave {
+        version: 1,
+        map: level.id.clone(),
+        opened: vec!["west-lockbox".into()],
+        inventory: serde_json::from_slice(&inventory.to_json().unwrap()).unwrap(),
+    })
+    .unwrap();
+    let wrong_map = br#"{"version":1,"map":"other","opened":[],"inventory":{"version":1,"slots":[null,null,null,null,null,null,null,null]}}"#;
+    assert_eq!(
+        decode_local(&valid, &level.id, &level).unwrap().1,
+        inventory
+    );
+    assert!(decode_local(wrong_map, &level.id, &level).is_err());
+    crate::decoder_cases::exercise(&[&valid, wrong_map], 256 * 1024, |_, bytes| {
+        if let Ok((opened, inventory)) = decode_local(bytes, &level.id, &level) {
+            assert!(opened.iter().all(|id| level.has_chest(id)));
+            assert_eq!(inventory.slots().len(), SLOTS);
+            assert_eq!(
+                Inventory::from_json(&inventory.to_json().unwrap(), limit).unwrap(),
+                inventory
+            );
+        }
+    });
 }

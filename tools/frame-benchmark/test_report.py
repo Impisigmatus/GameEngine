@@ -83,6 +83,18 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             summarize(raw)
 
+    def test_mixed_effects_workload_is_distinct(self):
+        raw = self.run_data()
+        raw.update(scene="mixed-effects", counts={"sprites": 10003, "lights": 4,
+                                                  "occluders": 96, "particles": 10000})
+        raw["shadow_mask_ns"] = [90000] * len(raw["samples"])
+        report = summarize(raw)
+        self.assertTrue(report["qualified"])
+        self.assertEqual(report["config"]["scene"], "mixed-effects")
+        raw["scene"] = "mixed"
+        with self.assertRaises(ValueError):
+            summarize(raw)
+
     def test_display_budget_and_wrong_refresh(self):
         raw = self.run_data()
         raw.update(mode="display", present_mode="Fifo", main_pass_ns=[])

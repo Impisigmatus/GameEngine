@@ -173,7 +173,15 @@ func (s *saveStore) load(code string) (savedProgress, error) {
 	defer file.Close()
 
 	data, err := io.ReadAll(io.LimitReader(file, maxSaveBytes+1))
-	if err != nil || len(data) > maxSaveBytes {
+	if err != nil {
+		return progress, errors.New("INVALID SAVE")
+	}
+	return decodeProgress(data)
+}
+
+func decodeProgress(data []byte) (savedProgress, error) {
+	var progress savedProgress
+	if len(data) > maxSaveBytes {
 		return progress, errors.New("INVALID SAVE")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))

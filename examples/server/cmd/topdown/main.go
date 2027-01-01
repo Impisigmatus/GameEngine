@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os/signal"
 	"strconv"
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	version      = 6
+	version      = 7
 	maxMessage   = 64 * 1024
 	tickInterval = time.Second / wallTicksPerSecond
 	inputTimeout = 250 * time.Millisecond
@@ -30,6 +31,7 @@ const (
 )
 
 type actor struct {
+	stepDistance      float32
 	order             moveOrder
 	id                uint64
 	p                 vec
@@ -56,6 +58,7 @@ type simulation struct {
 	saves                  *worldSaves
 	npcs                   []npc
 	navCursor, navWork     int
+	sightCursor, sightWork int
 	orderCursor, orderWork int
 	clock                  worldClock
 	rates                  worldRates
@@ -117,6 +120,10 @@ func (s *simulation) step(now time.Time) {
 	defer s.mu.Unlock()
 	s.tick++
 	players := s.orderedActors()
+	var before [maxPlayers]vec
+	for i, player := range players {
+		before[i] = player.p
+	}
 	s.clock.advance(s.rates.clock)
 	night := s.clock.night()
 	for _, player := range players {
@@ -146,6 +153,18 @@ func (s *simulation) step(now time.Time) {
 			s.moveNPC(i, players)
 		}
 	}
+	var sounds [maxPlayers]footstep
+	count := 0
+	for i, player := range players {
+		dx, dy := player.p.x-before[i].x, player.p.y-before[i].y
+		player.stepDistance += float32(math.Sqrt(float64(dx*dx + dy*dy)))
+		if player.stepDistance >= stepDistance {
+			player.stepDistance = float32(math.Mod(float64(player.stepDistance), stepDistance))
+			sounds[count] = footstep{position: player.p}
+			count++
+		}
+	}
+	s.perceive(players, sounds[:count])
 	for _, player := range players {
 		packet := &protocol.Packet{Body: &protocol.Packet_Snapshot{Snapshot: s.snapshotFor(player, players)}}
 		// Keep only the most recent snapshot when a connection writes slowly.

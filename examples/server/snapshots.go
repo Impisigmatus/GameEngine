@@ -19,6 +19,7 @@ const (
 type snapshotStream struct {
 	simulationHz uint64
 	baseline     *protocol.WorldSnapshot
+	visible      *protocol.WorldSnapshot
 	fullTick     uint64
 	zoneSequence uint64
 }
@@ -35,10 +36,19 @@ func (stream *snapshotStream) encode(id uint64, state *protocol.WorldSnapshot, f
 			oldPlayers[player.GetId()] = player
 		}
 	}
+	visiblePlayers := oldPlayers
+	if stream.visible != nil && stream.visible != previous {
+		visiblePlayers = make(map[uint64]*protocol.PlayerState)
+		if stream.visible.GetTransition() == state.GetTransition() {
+			for _, player := range stream.visible.GetPlayers() {
+				visiblePlayers[player.GetId()] = player
+			}
+		}
+	}
 	own := state.GetPrediction()
 	for _, player := range state.GetPlayers() {
 		radius := enterRadius
-		if oldPlayers[player.GetId()] != nil {
+		if visiblePlayers[player.GetId()] != nil {
 			radius = leaveRadius
 		}
 		if player.GetId() == id || math.Abs(float64(player.GetX())-own.GetX()) <= radius {

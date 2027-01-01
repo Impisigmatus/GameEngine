@@ -307,3 +307,24 @@ mod navigation_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn decoder_topdown_level_cases() {
+    let invalid = br#"{"version":1,"id":"bad","rows":["S..","..","..."]}"#;
+    assert!(Level::parse(LOCAL_MAP).is_ok());
+    assert!(Level::parse(invalid).is_err());
+    crate::decoder_cases::exercise(&[LOCAL_MAP, invalid], 256 * 1024, |_, bytes| {
+        if let Ok(level) = Level::parse(bytes) {
+            assert!(!level.spawns.is_empty());
+            for spawn in level.spawns {
+                let (x, y) = level.layout.cell_at(spawn).unwrap();
+                assert!(
+                    level
+                        .navigation
+                        .is_walkable(level.navigation.cell(x as usize, y as usize).unwrap())
+                );
+            }
+        }
+    });
+}

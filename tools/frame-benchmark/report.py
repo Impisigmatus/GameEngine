@@ -84,7 +84,9 @@ def summarize(run, capture=None, hz=None, swapchain=None):
         if run["scenes"] != SCENES:
             raise ValueError("headless workload does not match the benchmark contract")
         return {"schema": 1, "mode": "headless", "scenes": run["scenes"]}
-    if run["mode"] not in ("work", "display") or run["counts"] != SCENES.get(run["scene"]):
+    expected = ({"sprites": 10003, "lights": 4, "occluders": 96, "particles": 10000}
+                if run["scene"] == "mixed-effects" else SCENES.get(run["scene"]))
+    if run["mode"] not in ("work", "display") or run["counts"] != expected:
         raise ValueError("invalid mode or scene counts")
 
     samples = run["samples"]

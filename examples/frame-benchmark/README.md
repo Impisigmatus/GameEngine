@@ -15,7 +15,7 @@ cargo run --release --locked --example frame-benchmark -- mixed work 300 3001 19
 ```
 
 Аргументы идут в порядке `SCENE MODE WARMUP SAMPLES WIDTH HEIGHT DELAY_MS`.
-Доступны `sprites`, `lights`, `particles` и `mixed`. Режим `work`
+Доступны `sprites`, `lights`, `particles`, `mixed` и `mixed-effects`. Режим `work`
 собирает время до завершения работы GPU, режим `display` подаёт кадры
 в FIFO для внешней записи показа. Последний аргумент задерживает запуск
 окна, чтобы успел подключиться сборщик трассы. Оба режима выводят один
@@ -23,3 +23,6 @@ JSON в stdout. В режиме `--interpolation` сравниваются по�
 обновления положения спрайтов без окна.
 
 [Методика замеров и сравнение отчётов](../../docs/frame-benchmark.md)
+
+`--headless` проверяет четыре базовые нагрузки. `mixed-effects` доступен
+в оконных режимах `work` и `display`.

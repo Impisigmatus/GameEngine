@@ -17,6 +17,8 @@ const (
 	chunkSize = 8
 )
 
+const maxNPCs = 16
+
 type vec struct{ x, y float32 }
 type box struct{ min, max vec }
 
@@ -97,7 +99,7 @@ func buildLevel(document mapDocument) (level, error) {
 		coord := chunkCoord{chest.Column / chunkSize, chest.Row / chunkSize}
 		result.chests[coord] = append(result.chests[coord], chest)
 	}
-	if len(document.Patrols) > 16 {
+	if len(document.Patrols) > maxNPCs {
 		return level{}, invalid
 	}
 	for _, route := range document.Patrols {

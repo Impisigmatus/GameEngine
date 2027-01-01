@@ -21,7 +21,7 @@ pub(crate) mod protocol {
 
 use protocol::{Hello, Input, InventoryCommand, Packet, Snapshot, Welcome, packet::Body};
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -86,7 +86,11 @@ async fn receive(connection: &mut TcpConnection) -> io::Result<Body> {
     let payload = connection.recv().await?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::UnexpectedEof, "top-down server disconnected")
     })?;
-    Packet::decode(payload.as_slice())?
+    decode_packet(&payload)
+}
+
+fn decode_packet(payload: &[u8]) -> io::Result<Body> {
+    Packet::decode(payload)?
         .body
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing top-down packet body"))
 }
@@ -201,7 +205,7 @@ async fn session(
                     let mut npc_ids = std::collections::BTreeSet::new();
                     if snapshot.npcs.len() > 16 || snapshot.npcs.iter().any(|npc| {
                         npc.id == 0 || !npc_ids.insert(npc.id)
-                            || !npc.x.is_finite() || !npc.y.is_finite() || (npc.resting && !npc.waiting)
+                            || !crate::perception::valid(npc, layout) || (npc.resting && !npc.waiting)
                     }) {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid top-down NPC snapshot"));
                     }
@@ -460,6 +464,90 @@ mod tests {
             Instant::now(),
         )));
         result
+    }
+
+    async fn same_sense_tick(
+        first: &mut Network,
+        second: &mut Network,
+        mut tick: u64,
+        awareness: protocol::Awareness,
+    ) -> (Snapshot, Snapshot) {
+        time::timeout(TIMEOUT, async {
+            loop {
+                let ready = |snapshot: &Snapshot| {
+                    snapshot.tick >= tick
+                        && snapshot
+                            .npcs
+                            .iter()
+                            .any(|npc| npc.id == 1 && npc.awareness() == awareness)
+                };
+                let (a, b) = tokio::join!(
+                    wait_for_snapshot(first, ready),
+                    wait_for_snapshot(second, ready)
+                );
+                if a.tick == b.tick {
+                    return (a, b);
+                }
+                tick = a.tick.max(b.tick);
+            }
+        })
+        .await
+        .expect("clients did not observe the same perception tick")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Go server binary at TOPDOWN_SERVER_BIN"]
+    async fn two_clients_share_npc_detection_and_lost_position() {
+        use protocol::Awareness;
+        let binary = std::env::var_os("TOPDOWN_SERVER_BIN").expect("test server binary");
+        let (_server, address) = launch(&binary, Path::new("")).await;
+        let (mut first, first_worker) = Network::start(address).unwrap();
+        wait_for_snapshot(&mut first, |snapshot| !snapshot.npcs.is_empty()).await;
+        let (mut second, second_worker) = Network::start(address).unwrap();
+        wait_for_snapshot(&mut second, |snapshot| snapshot.players.len() == 2).await;
+
+        let moving = |x| Input {
+            x,
+            y: 0,
+            interact: 0,
+            move_order: None,
+        };
+        let has = |snapshot: &Snapshot, state| {
+            snapshot
+                .npcs
+                .iter()
+                .any(|npc| npc.id == 1 && npc.awareness() == state)
+        };
+        let detected = drive_until(&mut first, moving(1), |snapshot| {
+            has(snapshot, Awareness::Detected)
+        })
+        .await;
+        let patrol = |snapshot: &Snapshot| {
+            snapshot
+                .npcs
+                .iter()
+                .find(|npc| npc.id == 1)
+                .cloned()
+                .unwrap()
+        };
+        let (first_detected, other_detected) =
+            same_sense_tick(&mut first, &mut second, detected.tick, Awareness::Detected).await;
+        assert_eq!(patrol(&first_detected), patrol(&other_detected));
+
+        let lost = drive_until(&mut first, moving(-1), |snapshot| {
+            has(snapshot, Awareness::Lost)
+        })
+        .await;
+        let (first_lost, other_lost) =
+            same_sense_tick(&mut first, &mut second, lost.tick + 2, Awareness::Lost).await;
+        assert_eq!(patrol(&first_lost), patrol(&other_lost));
+        let known = patrol(&lost).last_known;
+        assert!(known.is_some());
+        assert_eq!(patrol(&first_lost).last_known, known);
+
+        drop((first, second));
+        first_worker.join().unwrap();
+        second_worker.join().unwrap();
     }
 
     #[tokio::test]
@@ -964,4 +1052,40 @@ mod tests {
         drop(restored);
         worker.join().unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn decoder_topdown_packet_cases() {
+    let seed = Packet {
+        body: Some(Body::Hello(Hello {
+            version: VERSION,
+            ..Default::default()
+        })),
+    }
+    .encode_to_vec();
+    let partial = &seed[..seed.len() - 1];
+    assert!(matches!(decode_packet(&seed), Ok(Body::Hello(_))));
+    assert!(decode_packet(partial).is_err());
+    assert!(decode_packet(&[]).is_err());
+    crate::decoder_cases::exercise(
+        &[&seed, partial, &[]],
+        game_engine::MAX_MESSAGE_SIZE,
+        |_, bytes| {
+            if let Ok(body) = decode_packet(bytes) {
+                let encoded = Packet {
+                    body: Some(body.clone()),
+                }
+                .encode_to_vec();
+                let restored = decode_packet(&encoded).unwrap();
+                assert_eq!(
+                    Packet {
+                        body: Some(restored)
+                    }
+                    .encode_to_vec(),
+                    encoded
+                );
+            }
+        },
+    );
 }

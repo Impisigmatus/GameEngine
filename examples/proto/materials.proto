@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package game.materials.v1;
+
+option go_package = "github.com/Impisigmatus/GameEngine/examples/server/cmd/materials/protocol";
+
+message Packet {
+  oneof body {
+    Hello hello = 1;
+    Paint paint = 2;
+    Resync resync = 3;
+    Snapshot snapshot = 4;
+    Welcome welcome = 5;
+  }
+}
+
+message Hello {
+  uint32 version = 1;
+  uint32 catalog_revision = 2;
+}
+
+message Welcome {
+  uint32 version = 1;
+  uint32 catalog_revision = 2;
+}
+
+message Paint {
+  uint64 sequence = 1;
+  uint32 x = 2;
+  uint32 y = 3;
+  uint32 material = 4;
+}
+
+message Resync {}
+
+// A transaction is count frames with identical tick, base and full.
+// Chunks are sent in strictly increasing order. Chunk 64 is the empty delta.
+message Snapshot {
+  uint64 tick = 1;
+  uint64 base = 2;
+  bool full = 3;
+  uint32 count = 4;
+  uint32 chunk = 5;
+  bool dense = 6;
+  // Dense: 1024 material bytes. Sparse: ordered big-endian u16 offset, u8 ID.
+  bytes cells = 7;
+}

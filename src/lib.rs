@@ -54,8 +54,9 @@ pub use render::render_2d::lighting::{
 };
 #[cfg(feature = "desktop")]
 pub use render::render_2d::material::{
-    Material2dId, MaterialError2d, MaterialParameters2d, SpriteMaterial2d,
+    Material2dId, MaterialError2d, MaterialInputError2d, MaterialParameters2d, SpriteMaterial2d,
 };
+pub use render::render_2d::parallax::ParallaxLayer2d;
 pub use render::render_2d::particles::{ParticleBurst2d, ParticleSystem2d};
 #[cfg(feature = "desktop")]
 pub use render::render_2d::post::{
@@ -151,4 +152,14 @@ pub use world::tiled::{
     TILED_CHUNK_SIZE, TiledCache, TiledCacheError, TiledChunk, TiledDiff, TiledImportOptions,
     TiledLayer, TiledMap, TiledObject, TiledProperties, TiledProperty, TiledShape, TiledWindow,
     TiledWindowTiming,
+};
+
+pub use world::materials::{
+    MATERIAL_CHUNK_SIZE, MATERIAL_SIDE, MaterialCatalog, MaterialChunk, MaterialError,
+    MaterialGrid, MaterialStep,
+};
+
+pub use world::perception::{
+    GridSight2d, Noise2d, PerceptionMemory, PerceptionState, PerceptionThresholds, VisionCone2d,
+    VisionObservation, grid_sight_2d,
 };

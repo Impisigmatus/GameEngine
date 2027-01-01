@@ -76,6 +76,7 @@ pub struct NormalMap2d(pub AssetId);
 
 struct NormalTexture {
     revision: u64,
+    warned_mismatch: Cell<bool>,
     image: wgpu::Texture,
     group: wgpu::BindGroup,
 }
@@ -572,6 +573,34 @@ impl SpriteRenderer {
         )
     }
 
+    pub(crate) fn set_material_input(
+        &mut self,
+        device: &wgpu::Device,
+        id: Material2dId,
+        input: Option<(crate::RenderTarget2dId, &wgpu::TextureView)>,
+    ) -> Result<(), MaterialError2d> {
+        self.materials.set_input(device, id, input)
+    }
+
+    pub(crate) fn detach_material_input(
+        &mut self,
+        device: &wgpu::Device,
+        id: crate::RenderTarget2dId,
+    ) {
+        self.materials.detach_input(device, id);
+    }
+
+    pub(crate) fn samples_target(&self, world: &World, target: crate::RenderTarget2dId) -> bool {
+        self.materials.has_input(target)
+            && world.query::<SpriteMaterial2d>().any(|(entity, material)| {
+                self.materials
+                    .get(material.0)
+                    .is_some_and(|material| material.input == Some(target))
+                    && world.get::<Sprite>(entity).is_some()
+                    && world.get::<Transform>(entity).is_some()
+            })
+    }
+
     pub(crate) fn set_material_parameters(
         &self,
         queue: &wgpu::Queue,
@@ -692,9 +721,18 @@ impl SpriteRenderer {
                 bounds
             }).unwrap_or(FULL_UV);
             let normal = normal
-                .and_then(|id| self.normals.get(&id))
-                .filter(|texture| {
-                    lit && texture.image.width() == width && texture.image.height() == height
+                .filter(|_| lit)
+                .and_then(|id| self.normals.get(&id).map(|normal| (id, normal)))
+                .and_then(|(id, normal)| {
+                    let actual = (normal.image.width(), normal.image.height());
+                    if actual == (width, height) {
+                        return Some(normal);
+                    }
+                    if !normal.warned_mismatch.replace(true) {
+                        tracing::warn!(normal = ?id, sprite = ?texture_id, ?actual,
+                            expected = ?(width, height), "normal map dimensions differ from sprite; using a flat normal");
+                    }
+                    None
                 })
                 .unwrap_or(&self.flat_normal);
             let mut quad = quad_vertices(
@@ -1111,6 +1149,7 @@ fn create_normal_texture(
         }],
     });
     NormalTexture {
+        warned_mismatch: Cell::new(false),
         image,
         group,
         revision,

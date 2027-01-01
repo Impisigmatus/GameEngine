@@ -145,3 +145,52 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../examples/support/decoder_cases.rs"]
+mod decoder_cases;
+
+#[cfg(test)]
+#[test]
+fn decoder_frame_cases() {
+    let plain = &[0, 0, 0, 3, 5, 6, 7];
+    let partial = &[0, 0, 0, 3, 5, 6];
+    let mut codec = MessageCodec;
+    assert_eq!(
+        codec.decode_eof(&mut BytesMut::from(&plain[..])).unwrap(),
+        Some(vec![5, 6, 7])
+    );
+    assert!(codec.decode_eof(&mut BytesMut::from(&partial[..])).is_err());
+    let large = ((MAX_MESSAGE_SIZE + 1) as u32).to_be_bytes();
+    assert!(codec.decode(&mut BytesMut::from(&large[..])).is_err());
+    let mut maximum = BytesMut::from(&(MAX_MESSAGE_SIZE as u32).to_be_bytes()[..]);
+    maximum.resize(MAX_MESSAGE_SIZE + 4, 17);
+    assert_eq!(
+        codec.decode_eof(&mut maximum).unwrap().unwrap().len(),
+        MAX_MESSAGE_SIZE
+    );
+
+    decoder_cases::exercise(
+        &[plain, partial, &large, &[0; 4]],
+        MAX_MESSAGE_SIZE + 4,
+        |_, input| {
+            let mut bytes = BytesMut::from(input);
+            let mut codec = MessageCodec;
+            while !bytes.is_empty() {
+                let previous = bytes.len();
+                match codec.decode_eof(&mut bytes) {
+                    Ok(Some(frame)) => {
+                        assert!((1..=MAX_MESSAGE_SIZE).contains(&frame.len()));
+                        assert_eq!(previous - bytes.len(), frame.len() + 4);
+                    }
+                    Ok(None) => {
+                        assert!(bytes.is_empty());
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            assert_eq!(codec.decode_eof(&mut BytesMut::new()).unwrap(), None);
+        },
+    );
+}

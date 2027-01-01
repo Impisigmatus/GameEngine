@@ -68,3 +68,10 @@ Minor добавляет совместимые точки входа. Удал�
 Фичи `gamepad` и `diagnostics` включают `desktop`.
 В workspace запускай команды с `-p game-engine`: сборка клиентских
 пакетов включает их настольные зависимости.
+
+Модуль материальной среды доступен в headless-сборке через
+`MaterialCatalog`, `MaterialGrid`, `MaterialChunk` и `MaterialStep`.
+[Свойства, границы и сохранения](materials.md).
+
+Headless API восприятия включает `VisionCone2d`, `grid_sight_2d`,
+`Noise2d` и `PerceptionMemory`. [Пороги и обработка пропущенных проверок](perception.md).

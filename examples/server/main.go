@@ -13,7 +13,8 @@ import (
 )
 
 func main() {
-	address := flag.String("listen", "127.0.0.1:7777", "TCP listen address")
+	address := flag.String("listen", "127.0.0.1:7777", "listen address")
+	transport := flag.String("transport", "tcp", "tcp or experimental quic (build tag quic)")
 	certificate := flag.String("tls-cert", "", "TLS certificate chain in PEM format")
 	key := flag.String("tls-key", "", "TLS private key in PEM format")
 	saveDir := flag.String("save-dir", "saves", "directory for saved progress")
@@ -63,12 +64,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", *address)
+	listener, err := listenTransport(*transport, *address, tlsConfig)
 	if err != nil {
 		log.Fatal(err)
-	}
-	if tlsConfig != nil {
-		listener = tls.NewListener(listener, tlsConfig)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -87,5 +85,23 @@ func main() {
 	}
 	if err != nil {
 		log.Fatal(err)
+	}
+}
+
+func listenTransport(transport, address string, config *tls.Config) (net.Listener, error) {
+	switch transport {
+	case "tcp":
+		listener, err := net.Listen("tcp", address)
+		if err != nil {
+			return nil, err
+		}
+		if config != nil {
+			return tls.NewListener(listener, config), nil
+		}
+		return listener, nil
+	case "quic":
+		return listenQUIC(address, config)
+	default:
+		return nil, fmt.Errorf("unknown transport %q", transport)
 	}
 }

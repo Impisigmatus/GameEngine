@@ -6,6 +6,7 @@ use crate::{
     chunks::{ChunkView, MapLayout},
     level::{HALF_SIZE, Level, TILE},
     network::protocol::Npc,
+    perception::{Footsteps, SIGHT_BUDGET, Sense},
 };
 
 const SEARCH_BUDGET: usize = 32;
@@ -23,6 +24,7 @@ struct Patrol {
     cooldown: usize,
     waiting: bool,
     resting: bool,
+    sense: Sense,
 }
 
 #[derive(Default)]
@@ -30,6 +32,8 @@ pub(crate) struct Patrols {
     agents: Vec<Patrol>,
     cursor: usize,
     night: bool,
+    tick: u64,
+    footsteps: Footsteps,
 }
 
 impl Patrols {
@@ -49,10 +53,11 @@ impl Patrols {
                     cooldown: 0,
                     waiting: true,
                     resting: false,
+                    sense: Sense::default(),
                 })
                 .collect(),
             cursor: 0,
-            night: false,
+            ..Self::default()
         }
     }
 
@@ -61,14 +66,21 @@ impl Patrols {
             .iter()
             .enumerate()
             .filter(|(_, npc)| chunks.is_active(npc.position))
-            .map(|(index, npc)| Npc {
-                id: index as u64 + 1,
-                x: npc.position.x,
-                y: npc.position.y,
-                waiting: npc.waiting,
-                resting: npc.resting,
+            .map(|(index, npc)| {
+                npc.sense
+                    .snapshot(index as u64 + 1, npc.position, npc.waiting, npc.resting)
             })
             .collect()
+    }
+
+    pub(crate) fn perceive(&mut self, chunks: &ChunkView, before: Vec2, player: Vec2) {
+        self.tick += 1;
+        let noise = self.footsteps.update(before, player);
+        let mut budget = SIGHT_BUDGET;
+        for npc in &mut self.agents {
+            npc.sense
+                .update(self.tick, npc.position, player, noise, chunks, &mut budget);
+        }
     }
 
     pub(crate) fn plan(&mut self, level: &Level, chunks: &ChunkView, night: bool) {
@@ -201,6 +213,7 @@ impl Patrols {
                 }
                 continue;
             }
+            npc.sense.moved(next - npc.position);
             npc.position = next;
             npc.waiting = false;
             npc.blocked_ticks = 0;

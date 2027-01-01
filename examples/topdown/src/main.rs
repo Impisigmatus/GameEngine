@@ -1,5 +1,8 @@
 mod chunks;
 mod clock;
+#[cfg(test)]
+#[path = "../../support/decoder_cases.rs"]
+mod decoder_cases;
 mod generation;
 mod inventory;
 mod level;
@@ -7,6 +10,7 @@ mod minimap;
 mod network;
 mod npc;
 mod orders;
+mod perception;
 mod tls;
 
 use std::{
@@ -121,6 +125,8 @@ struct TopDown {
     avatars: BTreeMap<u64, Avatar>,
     npcs: BTreeMap<u64, Avatar>,
     patrols: Patrols,
+    perception: Vec<Npc>,
+    perception_debug: bool,
     own: Option<u64>,
     network: Option<Network>,
     graphics: Option<Graphics>,
@@ -183,6 +189,7 @@ impl TopDown {
         let Some(graphics) = &self.graphics else {
             return;
         };
+        self.perception.clone_from(&states);
         self.resting_npcs = states.iter().filter(|state| state.resting).count();
         let present: BTreeSet<_> = states.iter().map(|state| state.id).collect();
         self.npcs.retain(|id, avatar| {
@@ -420,6 +427,7 @@ impl TopDown {
                 );
                 eprintln!("{}", self.status);
                 self.network = None;
+                self.perception.clear();
                 self.orders = orders::Orders::default();
                 self.peer_orders.clear();
                 self.minimap = minimap::Minimap::default();
@@ -430,6 +438,7 @@ impl TopDown {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 self.status = "DISCONNECTED".into();
                 self.network = None;
+                self.perception.clear();
                 self.orders = orders::Orders::default();
                 self.peer_orders.clear();
                 self.minimap = minimap::Minimap::default();
@@ -627,6 +636,7 @@ impl Game for TopDown {
                 self.patrols
                     .step(level, &self.chunks, next, ctx.delta_time());
             }
+            self.patrols.perceive(&self.chunks, avatar.target, next);
             self.minimap.track(next - avatar.target);
             avatar.from = avatar.target;
             avatar.target = next;
@@ -641,6 +651,9 @@ impl Game for TopDown {
     fn update(&mut self, ctx: &mut Context) {
         let now = Instant::now();
         self.update_network(now);
+        if ctx.input().button(InputButton::Key(KeyCode::F3)).pressed {
+            self.perception_debug = !self.perception_debug;
+        }
         self.update_inventory_ui(ctx);
         if let Some(avatar) = self.avatars.get(&0) {
             self.update_local_chunks(avatar.target);
@@ -690,11 +703,22 @@ impl Game for TopDown {
             },
         );
         let mut caption = format!(
-            "{}  /  FPS: {:.0}\nRMB MOVE  /  E OPEN CHEST  /  I INVENTORY  /  {time}",
+            "{}  /  FPS: {:.0}\nRMB MOVE  /  E OPEN CHEST  /  I INVENTORY  /  F3 SENSES  /  {time}",
             self.status,
             ctx.fps()
         );
         let mut lines = Vec::new();
+        if self.perception_debug {
+            for npc in &self.perception {
+                if let Some(position) = self.npcs.get(&npc.id).and_then(|avatar| {
+                    self.world
+                        .get::<Transform>(avatar.entity)
+                        .map(|transform| transform.position.truncate())
+                }) {
+                    perception::debug_lines(&self.chunks, npc, position, &mut lines);
+                }
+            }
+        }
         for (index, (id, result)) in self
             .orders
             .result
@@ -929,6 +953,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         avatars: BTreeMap::new(),
         npcs: BTreeMap::new(),
         patrols,
+        perception: Vec::new(),
+        perception_debug: false,
         own: local.then_some(0),
         network,
         graphics: None,

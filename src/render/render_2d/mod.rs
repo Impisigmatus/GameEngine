@@ -7,6 +7,7 @@ pub(crate) mod feel;
 pub(crate) mod lighting;
 #[cfg(feature = "desktop")]
 pub(crate) mod material;
+pub(crate) mod parallax;
 pub(crate) mod particles;
 #[cfg(feature = "desktop")]
 pub(crate) mod post;
@@ -20,3 +21,6 @@ pub(crate) mod tilemap;
 
 #[cfg(feature = "desktop")]
 pub(crate) mod unicode_text;
+
+#[cfg(all(test, feature = "desktop"))]
+mod golden;

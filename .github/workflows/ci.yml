@@ -25,6 +25,12 @@ jobs:
           cargo +stable run --locked --example frame-benchmark -- --headless > "$RUNNER_TEMP/frame-benchmark.json"
           python3 tools/frame-benchmark/report.py summarize "$RUNNER_TEMP/frame-benchmark.json"
           python3 tools/frame-benchmark/test_report.py
+      - name: Check materials prototype
+        run: cargo +stable test --locked --example materials-benchmark
+      - name: Check experimental QUIC snapshot recovery
+        run: |
+          cargo +stable test -p game --features quinn --locked datagrams_recover
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/network-timing/test_ab.py
       - name: Run headless examples
         run: bash tools/ci/check-headless-examples.sh
       - name: Check platformer level export
@@ -39,6 +45,7 @@ jobs:
           python3 -c 'import json, pathlib; print(json.dumps({"Replace": {str(pathlib.Path("levels/platformer.v1.json").resolve()): str(pathlib.Path("testdata/platformer.v1.json").resolve())}}))' > "$RUNNER_TEMP/platformer-overlay.json"
           go build -overlay "$RUNNER_TEMP/platformer-overlay.json" -o "$RUNNER_TEMP/game-server" .
           go build -o "$RUNNER_TEMP/topdown-server" ./cmd/topdown
+          go build -o "$RUNNER_TEMP/materials-server" ./cmd/materials
       - run: cargo +stable test --workspace --locked
       - name: Check developer diagnostics
         run: |
@@ -50,6 +57,7 @@ jobs:
           cargo +stable clippy -j 1 -p game --features gamepad --all-targets --locked -- -D warnings
           cargo +stable test -j 1 -p game-engine -p game --lib --bins --features gamepad --locked
       - run: GAME_SERVER_BIN="$RUNNER_TEMP/game-server" cargo +stable test --locked -p game rust_and_go_exchange_protobuf -- --ignored
+      - run: MATERIALS_SERVER_BIN="$RUNNER_TEMP/materials-server" cargo +stable test --locked -p materials -- --ignored
       - run: TOPDOWN_SERVER_BIN="$RUNNER_TEMP/topdown-server" cargo +stable test --locked -p topdown -- --ignored
 
       - name: Check external 2D client with Python peer
@@ -73,6 +81,7 @@ jobs:
       - run: cargo +stable clippy -p game-engine --locked --no-default-features --all-targets -- -D warnings
       - run: cargo +stable test -p game-engine --locked --no-default-features
       - run: cargo +stable run -p game-engine --locked --no-default-features --example headless
+      - run: cargo +stable test --locked --no-default-features --example materials-benchmark
 
   windows:
     runs-on: windows-latest
@@ -112,3 +121,4 @@ jobs:
       - run: go vet ./...
       - run: go build ./...
       - run: go test ./...
+      - run: go test -tags quic . -run TestDatagramSnapshotsRetainReliableAnchor

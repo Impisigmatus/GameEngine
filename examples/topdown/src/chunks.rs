@@ -276,6 +276,18 @@ impl ChunkView {
         self.active.contains_key(&self.layout.chunk_at(position))
     }
 
+    pub(crate) fn tile_at(&self, x: u32, y: u32) -> Option<u8> {
+        if x >= self.layout.width || y >= self.layout.height {
+            return None;
+        }
+        let chunk = self.active.get(&(x / CHUNK_SIZE, y / CHUNK_SIZE))?;
+        chunk
+            .data
+            .cells
+            .get(((y % CHUNK_SIZE) * CHUNK_SIZE + x % CHUNK_SIZE) as usize)
+            .copied()
+    }
+
     pub(crate) fn collision(&self, position: Vec2) -> Option<Vec<Aabb2>> {
         let (x, y) = self.layout.chunk_at(position);
         if !self.active.contains_key(&(x, y)) {

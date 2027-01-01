@@ -1,6 +1,8 @@
 pub(crate) mod ecs;
 pub(crate) mod inventory;
+pub(crate) mod materials;
 pub(crate) mod navigation;
+pub(crate) mod perception;
 pub(crate) mod scene;
 #[cfg(feature = "desktop")]
 pub(crate) mod scene_2d;

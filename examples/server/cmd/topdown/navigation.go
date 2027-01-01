@@ -154,6 +154,7 @@ func (s *navSearch) tracePath(budget *int, bounded bool) ([]int, bool) {
 }
 
 type npc struct {
+	sense                           sense
 	p                               vec
 	patrol                          []int
 	goal                            int
@@ -311,6 +312,7 @@ func (s *simulation) moveNPC(index int, players []*actor) {
 		wait(target)
 		return
 	}
+	n.sense.face(next.x-n.p.x, next.y-n.p.y)
 	n.p = next
 	n.waiting = false
 	n.waitingTicks = 0
@@ -322,7 +324,14 @@ func (s *simulation) visibleNPCs(visible map[chunkCoord]bool) []*protocol.Npc {
 	var result []*protocol.Npc
 	for i, n := range s.npcs {
 		if visible[s.level.chunkAt(n.p)] {
-			result = append(result, &protocol.Npc{Id: uint64(i + 1), X: n.p.x, Y: n.p.y, Waiting: n.waiting, Resting: n.resting})
+			wire := n.snapshot(uint64(i + 1))
+			if point := wire.LastKnown; point != nil && !visible[s.level.chunkAt(vec{point.X, point.Y})] {
+				wire.LastKnown = nil
+			}
+			if point := wire.HeardAt; point != nil && !visible[s.level.chunkAt(vec{point.X, point.Y})] {
+				wire.HeardAt = nil
+			}
+			result = append(result, wire)
 		}
 	}
 	return result

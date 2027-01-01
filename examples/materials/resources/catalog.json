@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "revision": 1,
+  "materials": [
+    {"id": 1, "kind": "liquid", "viscosity": 0, "spread": 15},
+    {"id": 2, "kind": "liquid", "viscosity": 8, "spread": 5},
+    {"id": 3, "kind": "granular", "viscosity": 0, "spread": 12},
+    {"id": 4, "kind": "granular", "viscosity": 0, "spread": 7},
+    {"id": 5, "kind": "granular", "viscosity": 5, "spread": 4},
+    {"id": 6, "kind": "solid", "viscosity": 0, "spread": 0}
+  ]
+}

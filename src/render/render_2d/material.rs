@@ -9,14 +9,25 @@ use wgpu::util::DeviceExt;
 
 use crate::{AssetId, AssetStore};
 
-use super::sprite::create_sprite_pipeline;
+use super::{
+    sprite::create_sprite_pipeline,
+    target::{RenderTarget2dId, RenderTargetError},
+};
 
 pub(crate) const MATERIAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SPRITE_SHADER: &str = include_str!("shaders/sprite.wgsl");
 const DEFAULT_FRAGMENT: &str = "return sprite_color(input);";
 const MATERIAL_FRAGMENT: &str = "return material_color(sprite_color(input), input.uv, input.local_uv, input.world.xy, material_parameters);";
-const MATERIAL_BINDINGS: &str =
-    "\n@group(3) @binding(0) var<uniform> material_parameters: array<vec4<f32>, 4>;\n";
+const MATERIAL_BINDINGS: &str = r#"
+@group(3) @binding(0) var<uniform> material_parameters: array<vec4<f32>, 4>;
+@group(3) @binding(1) var material_input_texture: texture_2d<f32>;
+
+fn material_sample_input(uv: vec2<f32>) -> vec4<f32> {
+    let size = textureDimensions(material_input_texture);
+    let texel = vec2<u32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(size));
+    return textureLoad(material_input_texture, vec2<i32>(min(texel, size - vec2<u32>(1u))), 0);
+}
+"#;
 static NEXT_MATERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Identifies a material owned by a renderer.
@@ -49,9 +60,19 @@ pub enum MaterialError2d {
     IdExhausted,
 }
 
+/// Could not bind a render target to a material.
+#[derive(Debug, Error)]
+pub enum MaterialInputError2d {
+    #[error(transparent)]
+    Material(#[from] MaterialError2d),
+    #[error(transparent)]
+    Target(#[from] RenderTargetError),
+}
+
 pub(super) struct MaterialGpu {
     pub(super) layout: wgpu::BindGroupLayout,
     materials: HashMap<Material2dId, Material>,
+    empty_input: wgpu::TextureView,
 }
 
 pub(super) struct Material {
@@ -60,28 +81,60 @@ pub(super) struct Material {
     pub(super) pipeline: wgpu::RenderPipeline,
     pub(super) group: wgpu::BindGroup,
     parameters: wgpu::Buffer,
+    pub(super) input: Option<RenderTarget2dId>,
 }
 
 impl MaterialGpu {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sprite material layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(
-                        size_of::<MaterialParameters2d>() as u64
-                    ),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            size_of::<MaterialParameters2d>() as u64
+                        ),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
+        // WebGPU zero-initializes textures before their first read.
+        let empty_input = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("empty material input"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         Self {
             layout,
             materials: HashMap::new(),
+            empty_input,
         }
     }
 
@@ -107,14 +160,7 @@ impl MaterialGpu {
             contents: bytemuck::bytes_of(&values),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sprite material bind group"),
-            layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: parameters.as_entire_binding(),
-            }],
-        });
+        let group = input_group(device, &self.layout, &parameters, &self.empty_input);
         self.materials.insert(
             id,
             Material {
@@ -123,9 +169,50 @@ impl MaterialGpu {
                 pipeline,
                 group,
                 parameters,
+                input: None,
             },
         );
         Ok(id)
+    }
+
+    pub(super) fn set_input(
+        &mut self,
+        device: &wgpu::Device,
+        id: Material2dId,
+        input: Option<(RenderTarget2dId, &wgpu::TextureView)>,
+    ) -> Result<(), MaterialError2d> {
+        let material = self
+            .materials
+            .get_mut(&id)
+            .ok_or(MaterialError2d::UnknownMaterial(id))?;
+        let (target, view) = input.map_or((None, &self.empty_input), |(id, view)| (Some(id), view));
+        if material.input != target {
+            material.group = input_group(device, &self.layout, &material.parameters, view);
+            material.input = target;
+        }
+        Ok(())
+    }
+
+    pub(super) fn detach_input(&mut self, device: &wgpu::Device, id: RenderTarget2dId) {
+        for material in self
+            .materials
+            .values_mut()
+            .filter(|material| material.input == Some(id))
+        {
+            material.group = input_group(
+                device,
+                &self.layout,
+                &material.parameters,
+                &self.empty_input,
+            );
+            material.input = None;
+        }
+    }
+
+    pub(super) fn has_input(&self, id: RenderTarget2dId) -> bool {
+        self.materials
+            .values()
+            .any(|material| material.input == Some(id))
     }
 
     pub(super) fn set_parameters(
@@ -171,6 +258,28 @@ impl MaterialGpu {
     pub(super) fn remove(&mut self, id: Material2dId) -> bool {
         self.materials.remove(&id).is_some()
     }
+}
+
+fn input_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    parameters: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sprite material bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: parameters.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+        ],
+    })
 }
 
 fn validate_parameters(values: &MaterialParameters2d) -> Result<(), MaterialError2d> {

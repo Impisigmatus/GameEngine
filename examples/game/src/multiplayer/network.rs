@@ -234,26 +234,11 @@ pub(crate) struct ServerTls {
 
 impl ServerTls {
     pub(crate) fn load(ca: &Path, name: Option<String>) -> io::Result<Self> {
-        let mut roots = RootCertStore::empty();
-        for certificate in CertificateDer::pem_file_iter(ca).map_err(io::Error::other)? {
-            roots
-                .add(certificate.map_err(io::Error::other)?)
-                .map_err(io::Error::other)?;
-        }
-        if roots.is_empty() {
-            return Err(invalid("TLS CA file contains no certificates"));
-        }
         let name = name
             .map(ServerName::try_from)
             .transpose()
             .map_err(io::Error::other)?;
-        #[expect(deprecated, reason = "use the ring provider for the MinGW cross-build")]
-        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-        let config = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = client_tls_config(ca)?;
         Ok(Self {
             connector: TlsConnector::from(Arc::new(config)),
             name,
@@ -271,6 +256,26 @@ impl ServerTls {
             self.connector.connect(name, stream).await?,
         ))
     }
+}
+
+fn client_tls_config(ca: &Path) -> io::Result<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(ca).map_err(io::Error::other)? {
+        roots
+            .add(certificate.map_err(io::Error::other)?)
+            .map_err(io::Error::other)?;
+    }
+    if roots.is_empty() {
+        return Err(invalid("TLS CA file contains no certificates"));
+    }
+    #[expect(deprecated, reason = "use the ring provider for the MinGW cross-build")]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(config)
 }
 
 #[derive(Clone)]
@@ -619,26 +624,7 @@ impl SnapshotAssembler {
                 self.waiting_for_full = true;
                 return Ok(SnapshotUpdate::RequestFull);
             };
-            if update.scene.is_some() {
-                return Err(invalid("delta contains scene geometry"));
-            }
-            update.scene.clone_from(&baseline.scene);
-
-            let mut players = baseline.players.clone();
-            players.retain(|p| {
-                !update.removed_players.contains(&p.id)
-                    && !update.players.iter().any(|change| change.id == p.id)
-            });
-            players.append(&mut update.players);
-            update.players = players;
-
-            let mut platforms = baseline.platforms.clone();
-            platforms.retain(|p| {
-                !update.removed_platforms.contains(&p.id)
-                    && !update.platforms.iter().any(|change| change.id == p.id)
-            });
-            platforms.append(&mut update.platforms);
-            update.platforms = platforms;
+            merge_snapshot_delta(&mut update, baseline)?;
         } else if update.scene.is_none() {
             return Err(invalid("full snapshot missing scene geometry"));
         }
@@ -660,6 +646,30 @@ impl SnapshotAssembler {
         self.latest = Some(update);
         Ok(SnapshotUpdate::Applied)
     }
+}
+
+fn merge_snapshot_delta(update: &mut WorldSnapshot, baseline: &WorldSnapshot) -> io::Result<()> {
+    if update.scene.is_some() {
+        return Err(invalid("delta contains scene geometry"));
+    }
+    update.scene.clone_from(&baseline.scene);
+
+    let mut players = baseline.players.clone();
+    players.retain(|p| {
+        !update.removed_players.contains(&p.id)
+            && !update.players.iter().any(|change| change.id == p.id)
+    });
+    players.append(&mut update.players);
+    update.players = players;
+
+    let mut platforms = baseline.platforms.clone();
+    platforms.retain(|p| {
+        !update.removed_platforms.contains(&p.id)
+            && !update.platforms.iter().any(|change| change.id == p.id)
+    });
+    platforms.append(&mut update.platforms);
+    update.platforms = platforms;
+    Ok(())
 }
 
 fn enqueue_zone(
@@ -706,7 +716,11 @@ async fn receive_tagged(connection: &mut TcpConnection) -> io::Result<(u64, Body
         .recv()
         .await?
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "server closed connection"))?;
-    let packet = Packet::decode(payload.as_slice())
+    decode_packet(&payload)
+}
+
+fn decode_packet(payload: &[u8]) -> io::Result<(u64, Body)> {
+    let packet = Packet::decode(payload)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let body = packet.body.ok_or_else(|| invalid("missing message body"))?;
     if let Body::Disconnect(message) = body {
@@ -2029,3 +2043,46 @@ mod tests {
 #[cfg(test)]
 #[path = "network_scenario.rs"]
 mod network_scenario;
+
+#[cfg(test)]
+#[path = "../../../support/decoder_cases.rs"]
+mod decoder_cases;
+
+#[cfg(test)]
+#[test]
+fn decoder_platformer_packet_cases() {
+    let seed = Packet {
+        membership: 7,
+        body: Some(Body::Hello(Hello {
+            protocol_version: VERSION,
+            ..Default::default()
+        })),
+    }
+    .encode_to_vec();
+    let partial = &seed[..seed.len() - 1];
+    assert!(matches!(decode_packet(&seed), Ok((7, Body::Hello(_)))));
+    assert!(decode_packet(partial).is_err());
+    assert!(decode_packet(&[]).is_err());
+    decoder_cases::exercise(
+        &[&seed, partial, &[]],
+        game_engine::MAX_MESSAGE_SIZE,
+        |_, bytes| {
+            if let Ok((membership, body)) = decode_packet(bytes) {
+                let encoded = Packet {
+                    membership,
+                    body: Some(body.clone()),
+                }
+                .encode_to_vec();
+                let (restored_membership, restored) = decode_packet(&encoded).unwrap();
+                assert_eq!(
+                    Packet {
+                        membership: restored_membership,
+                        body: Some(restored)
+                    }
+                    .encode_to_vec(),
+                    encoded
+                );
+            }
+        },
+    );
+}

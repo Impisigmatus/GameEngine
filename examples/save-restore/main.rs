@@ -106,3 +106,30 @@ async fn query_restored_server(progress: Progress) -> io::Result<()> {
     tokio::try_join!(server, client)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../support/decoder_cases.rs"]
+mod decoder_cases;
+
+#[cfg(test)]
+#[test]
+fn decoder_progress_cases() {
+    let legacy = br#"{"version":1,"checkpoint":3}"#;
+    let migrated =
+        br#"{"version":2,"checkpoint":{"scene":"example/level","node":"checkpoint-west"}}"#;
+    let invalid = br#"{"version":1,"checkpoint":99}"#;
+    assert_eq!(
+        Progress::restore(legacy).unwrap(),
+        Progress::restore(migrated).unwrap()
+    );
+    assert!(Progress::restore(invalid).is_err());
+    decoder_cases::exercise(&[legacy, migrated, invalid], 256 * 1024, |_, bytes| {
+        if let Ok(progress) = Progress::restore(bytes) {
+            assert_eq!(progress.version, 2);
+            assert_eq!(
+                Progress::restore(&serde_json::to_vec(&progress).unwrap()).unwrap(),
+                progress
+            );
+        }
+    });
+}

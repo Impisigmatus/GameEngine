@@ -7,7 +7,7 @@ repository = "https://github.com/Impisigmatus/GameEngine"
 readme = "README.md"
 
 [workspace]
-members = ["examples/game", "examples/topdown", "tools/import-platformer"]
+members = ["examples/game", "examples/topdown", "examples/materials", "tools/import-platformer"]
 resolver = "3"
 
 [features]
@@ -144,3 +144,12 @@ required-features = ["desktop"]
 name = "animation"
 path = "examples/animation/main.rs"
 required-features = ["desktop"]
+
+[[example]]
+name = "parallax-effects"
+path = "examples/parallax-effects/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "materials-benchmark"
+path = "examples/materials-benchmark/main.rs"

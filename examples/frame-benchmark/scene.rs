@@ -12,6 +12,7 @@ pub enum Kind {
     Lights,
     Particles,
     Mixed,
+    MixedEffects,
 }
 
 impl Kind {
@@ -23,6 +24,7 @@ impl Kind {
             Self::Lights => "lights",
             Self::Particles => "particles",
             Self::Mixed => "mixed",
+            Self::MixedEffects => "mixed-effects",
         }
     }
 }
@@ -50,7 +52,7 @@ pub struct Scene {
 impl Scene {
     pub fn new(kind: Kind, texture: AssetId) -> Result<Self, Box<dyn Error>> {
         let mut world = World::new();
-        let sprites = if matches!(kind, Kind::Sprites | Kind::Mixed) {
+        let sprites = if matches!(kind, Kind::Sprites | Kind::Mixed | Kind::MixedEffects) {
             COUNT
         } else {
             1
@@ -90,7 +92,7 @@ impl Scene {
         }
         let mut lights = Vec::new();
         let mut occluders = Vec::new();
-        if matches!(kind, Kind::Lights | Kind::Mixed) {
+        if matches!(kind, Kind::Lights | Kind::Mixed | Kind::MixedEffects) {
             for position in [
                 Vec2::new(-1.60, -0.85),
                 Vec2::new(1.60, -0.85),
@@ -115,7 +117,7 @@ impl Scene {
             }
         }
         let mut particles = ParticleSystem2d::new(0, 35);
-        if matches!(kind, Kind::Particles | Kind::Mixed) {
+        if matches!(kind, Kind::Particles | Kind::Mixed | Kind::MixedEffects) {
             particles = ParticleSystem2d::try_with_capacity(COUNT, 35)?;
             for (index, start) in (0..COUNT).step_by(64).enumerate() {
                 let origin = Vec2::new(
@@ -148,6 +150,13 @@ impl Scene {
                 height: 2.0,
             },
         })
+    }
+
+    pub fn world_mut(&mut self) -> &mut World {
+        &mut self.world
+    }
+    pub fn camera(&self) -> OrthographicCamera {
+        self.camera
     }
 
     pub fn counts(&self) -> Counts {

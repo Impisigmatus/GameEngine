@@ -15,7 +15,7 @@ use crate::{
 
 use super::render_2d::{
     lighting::{MultiLighting2d, PreparedShadows},
-    material::{Material2dId, MaterialError2d, MaterialParameters2d},
+    material::{Material2dId, MaterialError2d, MaterialInputError2d, MaterialParameters2d},
     post::{
         PixelPerfect2d, PostEffect2d, PostError, PostProcessor, SceneTransition2d,
         pixel_destination,
@@ -723,6 +723,21 @@ impl Renderer {
             .set_material_parameters(&self.queue, id, parameters)
     }
 
+    /// Bind an offscreen linear texture read by `material_sample_input` in WGSL.
+    /// Passing `None` supplies a transparent black pixel.
+    pub fn set_material_input_2d(
+        &mut self,
+        material: Material2dId,
+        input: Option<RenderTarget2dId>,
+    ) -> Result<(), MaterialInputError2d> {
+        let input = input
+            .map(|id| self.targets.get(id).map(|target| (id, &target.view)))
+            .transpose()?;
+        self.sprites
+            .set_material_input(&self.device, material, input)?;
+        Ok(())
+    }
+
     /// Replace the shader only after successful validation of the new asset revision.
     pub fn reload_material_2d(
         &mut self,
@@ -745,6 +760,7 @@ impl Renderer {
     }
 
     pub fn remove_render_target_2d(&mut self, id: RenderTarget2dId) -> bool {
+        self.sprites.detach_material_input(&self.device, id);
         self.targets.remove(id)
     }
 
@@ -757,6 +773,9 @@ impl Renderer {
     ) -> Result<(), SceneRenderError2d> {
         self.check_gpu()?;
         let target = self.targets.get(id)?;
+        if self.sprites.samples_target(frame.world, id) {
+            return Err(RenderTargetError::AliasedTarget.into());
+        }
         let size = target.size;
         let projection = frame
             .camera
@@ -803,6 +822,18 @@ impl Renderer {
         frame: Frame2d<'_>,
         options: RenderOptions2d<'_>,
     ) -> Result<Option<SceneFrameProfile>, SceneRenderError2d> {
+        self.render_scene_2d_profiled_with_targets(frame, options, [])
+    }
+
+    /// Profile the scene and an ordered sequence of offscreen passes as one
+    /// frame. Offscreen passes start after acquisition so their GPU work is
+    /// included in the measured interval even if acquiring the surface stalls.
+    pub fn render_scene_2d_profiled_with_targets<'a>(
+        &mut self,
+        frame: Frame2d<'_>,
+        options: RenderOptions2d<'_>,
+        inputs: impl IntoIterator<Item = (RenderTarget2dId, Frame2d<'a>)>,
+    ) -> Result<Option<SceneFrameProfile>, SceneRenderError2d> {
         let started = Instant::now();
         let mut profile = None;
         let overlay = frame.ui.map_or(Overlay::Text(&[]), |(ui, response)| {
@@ -815,6 +846,9 @@ impl Renderer {
                 cpu: Duration::ZERO,
                 gpu_wait: Duration::ZERO,
             });
+            for (target, input) in inputs {
+                renderer.render_scene_to_target_2d(target, input)?;
+            }
             renderer.present_scene_2d(
                 surface_frame,
                 window_size,

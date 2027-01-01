@@ -1,0 +1,22 @@
+[
+  {"tick":1,"observation":"seen","point":[1,0],"state":"suspicious"},
+  {"tick":2,"observation":"skipped","state":"suspicious"},
+  {"tick":3,"observation":"seen","point":[0,1],"state":"detected","known":[0,1]},
+  {"tick":4,"observation":"occluded","state":"detected","known":[0,1]},
+  {"tick":5,"observation":"skipped","state":"detected","known":[0,1]},
+  {"tick":6,"observation":"occluded","state":"detected","known":[0,1]},
+  {"tick":7,"observation":"occluded","state":"lost","known":[0,1]},
+  {"tick":8,"observation":"seen","point":[1,0],"state":"lost","known":[0,1]},
+  {"tick":9,"observation":"seen","point":[1,0],"state":"detected","known":[1,0]},
+  {"tick":10,"observation":"occluded","state":"detected","known":[1,0]},
+  {"tick":11,"observation":"occluded","state":"detected","known":[1,0]},
+  {"tick":12,"observation":"occluded","state":"lost","known":[1,0]},
+  {"tick":62,"observation":"skipped","state":"idle"},
+  {"tick":63,"observation":"seen","state":"suspicious","point":[1,0]},
+  {"tick":64,"observation":"seen","state":"detected","point":[1,0],"known":[1,0]},
+  {"tick":65,"observation":"occluded","state":"detected","known":[1,0]},
+  {"tick":66,"observation":"occluded","state":"detected","known":[1,0]},
+  {"tick":67,"observation":"occluded","state":"lost","known":[1,0]},
+  {"tick":116,"observation":"seen","state":"lost","point":[0,1],"known":[1,0]},
+  {"tick":117,"observation":"seen","state":"detected","point":[0,1],"known":[0,1]}
+]

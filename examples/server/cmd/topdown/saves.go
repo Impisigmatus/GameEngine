@@ -15,6 +15,7 @@ import (
 )
 
 const saveVersion = 2
+const maxSaveBytes = 256 * 1024
 
 type worldChanges struct {
 	Version    int                  `json:"version"`
@@ -92,33 +93,49 @@ func loadChanges(path string, scene level, opened map[string]bool, profiles map[
 		return err
 	}
 	defer file.Close()
-	const maxSaveBytes = 256 * 1024
 	data, err := io.ReadAll(io.LimitReader(file, maxSaveBytes+1))
 	if err != nil {
 		return err
 	}
+	saved, err := decodeChanges(data, scene)
+	if err != nil {
+		return err
+	}
+	for _, id := range saved.Opened {
+		if opened[id] {
+			return errors.New("unknown or duplicate chest in top-down save")
+		}
+	}
+	for _, id := range saved.Opened {
+		opened[id] = true
+	}
+	maps.Copy(profiles, saved.Profiles)
+	return nil
+}
+
+func decodeChanges(data []byte, scene level) (worldChanges, error) {
 	if len(data) > maxSaveBytes {
-		return errors.New("top-down save exceeds size limit")
+		return worldChanges{}, errors.New("top-down save exceeds size limit")
 	}
 	var saved worldChanges
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&saved); err != nil {
-		return err
+		return worldChanges{}, err
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return errors.New("unexpected trailing data in top-down save")
+		return worldChanges{}, errors.New("unexpected trailing data in top-down save")
 	}
 	if (saved.Version != 1 && saved.Version != saveVersion) || saved.MapID != scene.id || saved.MapVersion != scene.version ||
 		!sameGeneration(saved.Generation, scene.generation) {
-		return errors.New("top-down save does not match the map version")
+		return worldChanges{}, errors.New("top-down save does not match the map version")
 	}
 	if (saved.Version == 1 && len(saved.Profiles) != 0) || len(saved.Profiles) > maxInventoryProfiles {
-		return errors.New("invalid top-down inventory profiles")
+		return worldChanges{}, errors.New("invalid top-down inventory profiles")
 	}
 	for token, items := range saved.Profiles {
 		if !validResumeToken(token) || !items.valid() {
-			return errors.New("invalid top-down inventory profile")
+			return worldChanges{}, errors.New("invalid top-down inventory profile")
 		}
 	}
 	known := make(map[string]bool)
@@ -128,13 +145,12 @@ func loadChanges(path string, scene level, opened map[string]bool, profiles map[
 		}
 	}
 	for _, id := range saved.Opened {
-		if !known[id] || opened[id] {
-			return errors.New("unknown or duplicate chest in top-down save")
+		if !known[id] {
+			return worldChanges{}, errors.New("unknown or duplicate chest in top-down save")
 		}
-		opened[id] = true
+		delete(known, id)
 	}
-	maps.Copy(profiles, saved.Profiles)
-	return nil
+	return saved, nil
 }
 
 func sameGeneration(a, b *generationKey) bool {

@@ -1,0 +1,39 @@
+name: Decoder checks
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '21 2 * * 1'
+
+jobs:
+  decoders:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [rust-engine, rust-platformer, rust-topdown, rust-save, go-platformer, go-topdown]
+    steps:
+      - uses: actions/checkout@v4
+      - if: startsWith(matrix.group, 'rust-')
+        run: rustup toolchain install stable --profile minimal
+      - if: matrix.group == 'rust-platformer' || matrix.group == 'rust-topdown' || matrix.group == 'rust-save'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
+      - if: startsWith(matrix.group, 'go-')
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: examples/server/go.mod
+          cache: false
+      - name: Run bounded decoder checks
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          SECONDS_PER_DECODER: ${{ github.event_name == 'schedule' && '600' || '60' }}
+        run: python3 tools/ci/check-decoders.py --group "${{ matrix.group }}" --seconds "$SECONDS_PER_DECODER"
+      - name: Save Go regression inputs
+        if: failure() && startsWith(matrix.group, 'go-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: decoder-regressions-${{ matrix.group }}
+          path: examples/server/**/testdata/fuzz/**
+          if-no-files-found: ignore

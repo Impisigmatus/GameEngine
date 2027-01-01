@@ -97,6 +97,23 @@ message Npc {
   float y = 3;
   bool waiting = 4;
   bool resting = 5;
+  float facing_x = 6;
+  float facing_y = 7;
+  Awareness awareness = 8;
+  PerceivedPoint last_known = 9;
+  PerceivedPoint heard_at = 10;
+}
+
+enum Awareness {
+  AWARENESS_IDLE = 0;
+  AWARENESS_SUSPICIOUS = 1;
+  AWARENESS_DETECTED = 2;
+  AWARENESS_LOST = 3;
+}
+
+message PerceivedPoint {
+  float x = 1;
+  float y = 2;
 }
 
 message InventorySlot {

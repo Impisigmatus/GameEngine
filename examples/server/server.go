@@ -158,14 +158,8 @@ func handleClientTimed(conn net.Conn, lobby *lobby, hz uint64) error {
 					}
 					stream.zoneSequence = event.GetSequence()
 				}
-				next, encoded := stream.encode(client.id, state, forceFull)
-				packet := &protocol.Packet{Membership: membership, Body: &protocol.Packet_WorldSnapshot{WorldSnapshot: encoded}}
-				if writePacket(conn, packet) != nil {
+				if err := writeSnapshot(conn, &stream, client.id, membership, state, forceFull); err != nil {
 					return
-				}
-				stream.baseline = next
-				if encoded.GetBaselineTick() == 0 {
-					stream.fullTick = encoded.GetTick()
 				}
 				forceFull = false
 			}
@@ -228,7 +222,44 @@ func handleClientTimed(conn net.Conn, lobby *lobby, hz uint64) error {
 	}
 }
 
+type snapshotDatagrams interface {
+	writeSnapshotDatagram(packet *protocol.Packet) (bool, error)
+}
+
+func writeSnapshot(conn net.Conn, stream *snapshotStream, id, membership uint64, state *protocol.WorldSnapshot, forceFull bool) error {
+	next, encoded := stream.encode(id, state, forceFull)
+	datagrams, unreliable := conn.(snapshotDatagrams)
+	packet := &protocol.Packet{Membership: membership, Body: &protocol.Packet_WorldSnapshot{WorldSnapshot: encoded}}
+	if unreliable && encoded.GetBaselineTick() != 0 {
+		sent, err := datagrams.writeSnapshotDatagram(packet)
+		if err != nil {
+			return err
+		}
+		if sent {
+			stream.visible = next
+			return nil
+		}
+		// The stream carries a new complete anchor when a delta exceeds the path MTU.
+		encoded = next
+		packet.Body = &protocol.Packet_WorldSnapshot{WorldSnapshot: next}
+	}
+	if err := writePacket(conn, packet); err != nil {
+		return err
+	}
+	stream.baseline = next
+	if unreliable {
+		stream.visible = next
+	}
+	if encoded.GetBaselineTick() == 0 {
+		stream.fullTick = encoded.GetTick()
+	}
+	return nil
+}
+
 func trustedTransport(conn net.Conn) bool {
+	if _, ok := conn.(snapshotDatagrams); ok {
+		return true
+	}
 	if _, ok := conn.(*tls.Conn); ok {
 		return true
 	}

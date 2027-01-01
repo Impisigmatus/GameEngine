@@ -1,3 +1,5 @@
+#[path = "../support/parallax_effects.rs"]
+mod effects;
 #[path = "../support/embedded_assets.rs"]
 mod embedded_assets;
 mod scene;
@@ -49,6 +51,7 @@ struct Benchmark {
     settings: Settings,
     renderer: Renderer,
     scene: Scene,
+    effects: Option<effects::Effects>,
     expected: Counts,
     device: Device,
     monitor: Option<winit::monitor::MonitorHandle>,
@@ -79,18 +82,48 @@ impl Benchmark {
         }
         let start = Instant::now();
         self.scene.update(self.attempts as u32);
+        if let Some(effects) = &mut self.effects {
+            let phase = self.attempts as f32 * 0.025;
+            effects.mark(Some(game_engine::Vec2::new(0.5 + phase.sin() * 0.29, 0.6)));
+            let camera = self.scene.camera();
+            effects.prepare(
+                &mut self.renderer,
+                self.scene.world_mut(),
+                &camera,
+                self.settings.size,
+                phase,
+            )?;
+        }
         let frame = self.scene.frame();
+        let frame_camera = frame.camera;
         let scene_cpu_ns = ns(start.elapsed());
         let profile = if self.settings.work {
-            let Some(profile) = self
-                .renderer
-                .render_scene_2d_profiled(frame, Default::default())?
-            else {
+            let profile = if let Some(effects) = &mut self.effects {
+                let profile = self.renderer.render_scene_2d_profiled_with_targets(
+                    frame,
+                    Default::default(),
+                    effects.inputs(frame_camera),
+                )?;
+                if profile.is_some() {
+                    effects.inputs_drawn();
+                }
+                profile
+            } else {
+                self.renderer
+                    .render_scene_2d_profiled(frame, Default::default())?
+            };
+            let Some(profile) = profile else {
                 self.skipped += 1;
                 return Ok(());
             };
             Some(profile)
         } else {
+            if let Some(effects) = &mut self.effects {
+                for (target, input) in effects.inputs(frame_camera) {
+                    self.renderer.render_scene_to_target_2d(target, input)?;
+                }
+                effects.inputs_drawn();
+            }
             if self.renderer.render_scene_2d(frame, Default::default())? != FrameStatus::Presented {
                 self.skipped += 1;
                 return Ok(());
@@ -213,7 +246,12 @@ impl Application {
             PresentMode::Fifo
         });
         renderer.load_sprite_texture(&self.assets, self.texture)?;
-        let scene = Scene::new(settings.kind, self.texture)?;
+        let mut scene = Scene::new(settings.kind, self.texture)?;
+        let effects = if settings.kind == Kind::MixedEffects {
+            Some(effects::Effects::new(&mut renderer, scene.world_mut())?)
+        } else {
+            None
+        };
         let capacity = settings.samples;
         Ok(Benchmark {
             run_id: format!(
@@ -223,6 +261,7 @@ impl Application {
             ),
             expected: scene.counts(),
             scene,
+            effects,
             renderer,
             device,
             monitor,
@@ -325,6 +364,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let kind = Kind::ALL
         .into_iter()
+        .chain([Kind::MixedEffects])
         .find(|kind| kind.name() == scene)
         .ok_or("unknown scene")?;
     let work = match mode.as_str() {
