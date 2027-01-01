@@ -1,4 +1,5 @@
 mod benchmark;
+mod nested;
 
 use std::path::Path;
 
@@ -41,5 +42,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Vec3::new(2.0, 1.0, 0.0)
     );
     println!("The attached prefab inherited its parent's position");
+    nested::run()?;
     Ok(())
 }

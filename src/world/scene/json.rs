@@ -21,7 +21,7 @@ pub struct DocumentError {
 }
 
 impl DocumentError {
-    fn new(file: &Path, field: impl Into<String>, reason: impl ToString) -> Self {
+    pub(super) fn new(file: &Path, field: impl Into<String>, reason: impl ToString) -> Self {
         Self {
             file: file.into(),
             field: field.into(),
@@ -50,7 +50,7 @@ fn join_field(base: &str, field: &str) -> String {
     }
 }
 
-fn decode<'a, T: Deserialize<'a>>(
+pub(super) fn decode<'a, T: Deserialize<'a>>(
     source: &Path,
     base: &str,
     bytes: &'a [u8],
@@ -76,7 +76,7 @@ fn decode<'a, T: Deserialize<'a>>(
     Ok(value)
 }
 
-fn validate_key(source: &Path, key: &str) -> Result<(), DocumentError> {
+pub(super) fn validate_key(source: &Path, key: &str) -> Result<(), DocumentError> {
     if key.is_empty()
         || !key.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
@@ -151,7 +151,7 @@ fn take_json<'a, T: Deserialize<'a>>(
     Ok((value, value_text))
 }
 
-fn members<'a>(
+pub(super) fn members<'a>(
     file: &Path,
     field: &str,
     raw: &'a [u8],
@@ -178,7 +178,11 @@ fn members<'a>(
     Ok(values)
 }
 
-fn elements<'a>(file: &Path, field: &str, raw: &'a [u8]) -> Result<Vec<&'a [u8]>, DocumentError> {
+pub(super) fn elements<'a>(
+    file: &Path,
+    field: &str,
+    raw: &'a [u8],
+) -> Result<Vec<&'a [u8]>, DocumentError> {
     let mut text = raw
         .trim_ascii_start()
         .strip_prefix(b"[")
@@ -197,7 +201,7 @@ fn elements<'a>(file: &Path, field: &str, raw: &'a [u8]) -> Result<Vec<&'a [u8]>
     Ok(values)
 }
 
-fn member<'a>(
+pub(super) fn member<'a>(
     file: &Path,
     field: &str,
     raw: &'a [u8],
@@ -210,7 +214,7 @@ fn member<'a>(
         .ok_or_else(|| DocumentError::new(file, join_field(field, name), "missing JSON member"))
 }
 
-fn canonical(
+pub(super) fn canonical(
     file: &Path,
     field: &str,
     raw: &[u8],

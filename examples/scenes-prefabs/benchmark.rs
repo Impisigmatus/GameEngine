@@ -53,6 +53,61 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
         print_stats("read/validate", &mut read_times);
         print_stats("instantiate", &mut build_times);
+        run_nested(count)?;
+    }
+    Ok(())
+}
+
+fn run_nested(count: usize) -> Result<(), Box<dyn Error>> {
+    use game_engine::{SceneError, SceneSource};
+
+    let nodes: Vec<_> = (0..100)
+        .map(|index| json!({"id":format!("node-{index}"),"parent":(index != 0).then_some("node-0"),"data":{"active":true}}))
+        .collect();
+    let prefab_bytes = serde_json::to_vec(&json!({"version":3,"key":"bench/chunk","nodes":nodes}))?;
+    let instances: Vec<_> = (0..count / 100)
+        .map(|index| json!({"id":format!("instance-{index}"),"prefab":"bench/chunk"}))
+        .collect();
+    let scene_bytes = serde_json::to_vec(
+        &json!({"version":3,"key":"bench/map","nodes":[],"instances":instances}),
+    )?;
+    let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for index in 0..(WARMUP + SAMPLES) {
+        let start = Instant::now();
+        let scene = SceneSource::from_json(
+            Path::new("bench-scene.json"),
+            black_box(&scene_bytes),
+            "bench/map",
+        )?;
+        let prefab = SceneSource::from_json(
+            Path::new("bench-prefab.json"),
+            black_box(&prefab_bytes),
+            "bench/chunk",
+        )?;
+        let read = start.elapsed();
+        let resolve_start = Instant::now();
+        let scene = scene.resolve::<Value>(std::slice::from_ref(&prefab))?;
+        let resolve = resolve_start.elapsed();
+        let build_start = Instant::now();
+        let instance = scene.try_instantiate::<SceneError>(|_, _| Ok(()))?;
+        let build = build_start.elapsed();
+        let total = start.elapsed();
+        assert_eq!(black_box(&instance).0.entities().count(), count);
+        if index >= WARMUP {
+            for (samples, duration) in times.iter_mut().zip([read, resolve, build, total]) {
+                samples.push(duration.as_nanos());
+            }
+        }
+    }
+    println!(
+        "nested {count} nodes, {} bytes, {WARMUP} warmups, {SAMPLES} samples",
+        scene_bytes.len() + prefab_bytes.len()
+    );
+    for (label, samples) in ["read/validate", "resolve", "instantiate", "total"]
+        .into_iter()
+        .zip(&mut times)
+    {
+        print_stats(label, samples);
     }
     Ok(())
 }

@@ -10,7 +10,9 @@ use thiserror::Error;
 use crate::{Entity, Mat4, Transform, World};
 
 mod json;
+mod nested;
 pub use json::{DocumentError, PrefabFile, SceneFile};
+pub use nested::{ResolvedScene, SceneSource};
 
 /// Composed transform of a scene entity, including its ancestors.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -187,12 +189,19 @@ impl<K, T> SceneSlot<K, T> {
 #[derive(Default)]
 pub struct SceneInstance {
     nodes: HashMap<String, Entity>,
+    prefab_nodes: HashMap<std::sync::Arc<[String]>, HashMap<String, Entity>>,
     hierarchy: Vec<(Entity, Option<Entity>)>,
 }
 
 impl SceneInstance {
     pub fn entity(&self, id: &str) -> Option<Entity> {
         self.nodes.get(id).copied()
+    }
+
+    /// Find a node in a resolved prefab by its instance path and local ID.
+    pub fn prefab_entity(&self, instances: &[&str], node: &str) -> Option<Entity> {
+        let path: Vec<_> = instances.iter().map(|id| (*id).to_owned()).collect();
+        self.prefab_nodes.get(path.as_slice())?.get(node).copied()
     }
 
     pub fn parent(&self, entity: Entity) -> Option<Entity> {
@@ -210,6 +219,10 @@ impl SceneInstance {
     /// Call [Self::update_transforms] to publish the detached world matrices.
     pub fn prune_despawned(&mut self, world: &World) {
         self.nodes.retain(|_, entity| world.contains(*entity));
+        self.prefab_nodes.retain(|_, nodes| {
+            nodes.retain(|_, entity| world.contains(*entity));
+            !nodes.is_empty()
+        });
         self.hierarchy.retain(|(entity, _)| world.contains(*entity));
         for (_, parent) in &mut self.hierarchy {
             if parent.is_some_and(|entity| !world.contains(entity)) {
