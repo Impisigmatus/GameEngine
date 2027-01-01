@@ -7,19 +7,50 @@ use tokio::{net::TcpListener, time::timeout};
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Progress {
     version: u32,
-    checkpoint: u32,
+    checkpoint: Checkpoint,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Checkpoint {
+    scene: String,
+    node: String,
 }
 
 impl Progress {
     fn restore(bytes: &[u8]) -> io::Result<Self> {
-        let progress: Self = serde_json::from_slice(bytes)?;
-        if progress.version != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported save version",
-            ));
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
         }
-        Ok(progress)
+        #[derive(Deserialize)]
+        struct Legacy {
+            checkpoint: u32,
+        }
+        fn invalid(message: &'static str) -> io::Error {
+            io::Error::new(io::ErrorKind::InvalidData, message)
+        }
+        let checkpoint = match serde_json::from_slice::<Header>(bytes)?.version {
+            1 => {
+                let legacy = serde_json::from_slice::<Legacy>(bytes)?;
+                let (scene, node) = match legacy.checkpoint {
+                    3 => ("example/level", "checkpoint-west"),
+                    _ => return Err(invalid("unknown legacy checkpoint")),
+                };
+                Checkpoint {
+                    scene: scene.into(),
+                    node: node.into(),
+                }
+            }
+            2 => serde_json::from_slice::<Self>(bytes)?.checkpoint,
+            _ => return Err(invalid("unsupported save version")),
+        };
+        if checkpoint.scene != "example/level" || checkpoint.node != "checkpoint-west" {
+            return Err(invalid("unknown checkpoint reference"));
+        }
+        Ok(Self {
+            version: 2,
+            checkpoint,
+        })
     }
 }
 
@@ -37,18 +68,18 @@ async fn main() -> io::Result<()> {
         std::env::temp_dir().join(format!("game-engine-save-example-{}", std::process::id()));
     fs::create_dir(&path)?;
     let scratch = Scratch(path);
-    let progress = Progress {
-        version: 1,
-        checkpoint: 3,
-    };
     let save_path = scratch.0.join("progress.json");
-    fs::write(&save_path, serde_json::to_vec(&progress)?)?;
+    fs::write(&save_path, br#"{"version":1,"checkpoint":3}"#)?;
 
-    // A new server instance can reconstruct its checkpoint from the saved bytes.
+    // Migration is explicit: load the old save and then write the new format.
+    let migrated = Progress::restore(&fs::read(&save_path)?)?;
+    assert_eq!(migrated.version, 2);
+    fs::write(&save_path, serde_json::to_vec_pretty(&migrated)?)?;
     let restored = Progress::restore(&fs::read(save_path)?)?;
-    assert_eq!(restored, progress);
+    assert_eq!(restored, migrated);
     timeout(Duration::from_secs(3), query_restored_server(restored)).await??;
-    assert!(Progress::restore(br#"{"version":2,"checkpoint":3}"#).is_err());
+    assert!(Progress::restore(br#"{"version":3,"checkpoint":3}"#).is_err());
+    assert!(Progress::restore(br#"{"version":1,"checkpoint":99}"#).is_err());
     println!("Restored checkpoint and synchronized it with a new client");
     Ok(())
 }
@@ -69,7 +100,7 @@ async fn query_restored_server(progress: Progress) -> io::Result<()> {
             .recv()
             .await?
             .ok_or(io::ErrorKind::UnexpectedEof)?;
-        assert_eq!(Progress::restore(&bytes)?.checkpoint, 3);
+        assert_eq!(Progress::restore(&bytes)?, progress);
         Ok(())
     };
     tokio::try_join!(server, client)?;

@@ -1,6 +1,6 @@
 use game_engine::{
-    AssetId, AssetStore, BodyNode2d, Collider2d, Entity, PrefabDocument, RigidBody2d,
-    SceneDocument, SceneInstance, SceneNodeComponents, SpriteNode2d, Transform, Vec2, World,
+    AssetId, AssetStore, BodyNode2d, Collider2d, DocumentError, Entity, PrefabFile, RigidBody2d,
+    SceneFile, SceneInstance, SceneNodeComponents, SpriteNode2d, Transform, Vec2, World,
     bind_2d_components,
 };
 use serde::Deserialize;
@@ -9,6 +9,9 @@ pub(crate) const LEVELS: [(&str, &str); 2] = [
     ("scenes/level-one.json", "LEVEL ONE"),
     ("scenes/level-two.json", "LEVEL TWO"),
 ];
+
+const LEVEL_KEYS: [&str; 2] = ["platformer/level-one", "platformer/level-two"];
+const BEACON_PATH: &str = "prefabs/beacon.json";
 
 #[derive(Deserialize)]
 struct NodeData {
@@ -38,25 +41,52 @@ impl LocalScene {
         texture: AssetId,
         level: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let scene = SceneDocument::<NodeData>::from_json(&read(store, LEVELS[level].0)?)?;
-        let prefab = PrefabDocument::<NodeData>::from_json(&read(store, "prefabs/beacon.json")?)?;
+        let path = LEVELS[level].0;
+        let scene_file = SceneFile::<NodeData>::from_json(
+            path.as_ref(),
+            &read(store, path)?,
+            LEVEL_KEYS[level],
+        )?;
+        let prefab_file = PrefabFile::<NodeData>::from_json(
+            BEACON_PATH.as_ref(),
+            &read(store, BEACON_PATH)?,
+            "platformer/beacon",
+        )?;
+        let scene = scene_file.document();
+        let prefab = prefab_file.document();
         let player = scene
             .nodes
             .iter()
             .find(|node| node.id == "player" && node.data.body == Some(Body::Dynamic))
-            .ok_or("level needs a dynamic player")?;
+            .ok_or_else(|| DocumentError {
+                file: path.into(),
+                field: "nodes".into(),
+                reason: "level needs a dynamic player".into(),
+            })?;
         let spawn = player.local;
 
-        for node in &scene.nodes {
-            node.data.validate()?;
+        for (index, node) in scene.nodes.iter().enumerate() {
+            node.data
+                .validate()
+                .map_err(|reason| node_error(path, index, "size", reason))?;
             if node.parent.is_some() && node.data.body.is_some() {
-                return Err("physics bodies must be scene roots".into());
+                return Err(
+                    node_error(path, index, "body", "physics bodies must be scene roots").into(),
+                );
             }
         }
-        for node in &prefab.nodes {
-            node.data.validate()?;
+        for (index, node) in prefab.nodes.iter().enumerate() {
+            node.data
+                .validate()
+                .map_err(|reason| node_error(BEACON_PATH, index, "size", reason))?;
             if node.data.body.is_some() {
-                return Err("the beacon prefab cannot contain physics bodies".into());
+                return Err(node_error(
+                    BEACON_PATH,
+                    index,
+                    "body",
+                    "the beacon prefab cannot contain physics bodies",
+                )
+                .into());
             }
         }
 
@@ -80,15 +110,9 @@ impl LocalScene {
         let (mut world, mut instance) = scene.try_instantiate(bind)?;
         for anchor in ["beacon-left", "beacon-right"] {
             let parent = instance.entity(anchor).ok_or("missing beacon anchor")?;
-            instance.instantiate_prefab(
-                &mut world,
-                &prefab,
-                Some(parent),
-                |components, data| {
-                    bind(components, data)
-                        .expect("scene checked the shared texture and prefab sizes");
-                },
-            )?;
+            instance.instantiate_prefab(&mut world, prefab, Some(parent), |components, data| {
+                bind(components, data).expect("scene checked the shared texture and prefab sizes");
+            })?;
         }
         let player = instance.entity("player").expect("validated player");
         Ok(Self {
@@ -113,6 +137,14 @@ impl NodeData {
             return Err("physics body needs a size");
         }
         Ok(())
+    }
+}
+
+fn node_error(path: &str, index: usize, field: &str, reason: &str) -> DocumentError {
+    DocumentError {
+        file: path.into(),
+        field: format!("nodes[{index}].data.{field}"),
+        reason: reason.into(),
     }
 }
 

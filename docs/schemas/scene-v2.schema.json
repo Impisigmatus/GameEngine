@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GameEngine scene or prefab v2",
+  "type": "object",
+  "required": ["version", "key", "nodes"],
+  "properties": {
+    "version": { "const": 2 },
+    "key": {
+      "type": "string",
+      "pattern": "^(?!\\.\\.?(/|$))[A-Za-z0-9._:-]+(/(?!\\.\\.?(/|$))[A-Za-z0-9._:-]+)*$"
+    },
+    "nodes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/node" }
+    }
+  },
+  "$defs": {
+    "node": {
+      "type": "object",
+      "required": ["id", "data"],
+      "properties": {
+        "id": { "type": "string", "pattern": "\\S" },
+        "parent": { "type": ["string", "null"] },
+        "local": {
+          "type": "object",
+          "properties": {
+            "position": { "$ref": "#/$defs/vec3" },
+            "rotation": {
+              "type": "array", "items": { "type": "number" },
+              "minItems": 4, "maxItems": 4
+            },
+            "scale": { "$ref": "#/$defs/vec3" }
+          }
+        },
+        "data": {}
+      }
+    },
+    "vec3": {
+      "type": "array", "items": { "type": "number" },
+      "minItems": 3, "maxItems": 3
+    }
+  }
+}

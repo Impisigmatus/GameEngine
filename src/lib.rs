@@ -86,8 +86,8 @@ pub use render::renderer::{
     RendererOptions, SceneFrameProfile, SceneRenderError2d, Vertex,
 };
 pub use world::scene::{
-    PrefabDocument, SceneDocument, SceneError, SceneInstance, SceneNode, SceneNodeComponents,
-    SceneSlot, WorldTransform,
+    DocumentError, PrefabDocument, PrefabFile, SceneDocument, SceneError, SceneFile, SceneInstance,
+    SceneNode, SceneNodeComponents, SceneSlot, WorldTransform,
 };
 
 pub use network::session::{Reconnect, SessionWorker};

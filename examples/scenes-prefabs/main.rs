@@ -1,4 +1,8 @@
-use game_engine::{PrefabDocument, SceneDocument, Vec3, WorldTransform};
+mod benchmark;
+
+use std::path::Path;
+
+use game_engine::{PrefabFile, SceneFile, Vec3, WorldTransform};
 
 const SCENE: &[u8] = br#"{
   "version": 1,
@@ -11,11 +15,23 @@ const PREFAB: &[u8] = br#"{
 }"#;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let scene = SceneDocument::<()>::from_json(SCENE)?;
-    let prefab = PrefabDocument::<()>::from_json(PREFAB)?;
-    let (mut world, mut instance) = scene.instantiate(|_, _| {})?;
+    if std::env::args().nth(1).as_deref() == Some("--bench") {
+        return benchmark::run();
+    }
+    let scene = SceneFile::<()>::from_json(Path::new("scene-v1.json"), SCENE, "example/level")?;
+    let prefab =
+        PrefabFile::<()>::from_json(Path::new("prefab-v1.json"), PREFAB, "example/marker")?;
+    let scene_json = scene.to_json()?;
+    let prefab_json = prefab.to_json()?;
+    let scene = SceneFile::<()>::from_json(Path::new("scene-v2.json"), &scene_json, scene.key())?;
+    let prefab =
+        PrefabFile::<()>::from_json(Path::new("prefab-v2.json"), &prefab_json, prefab.key())?;
+    assert_eq!(scene_json, scene.to_json()?);
+    assert_eq!(prefab_json, prefab.to_json()?);
+    let (mut world, mut instance) = scene.document().instantiate(|_, _| {})?;
     let root = instance.entity("root").expect("root node");
-    let nodes = instance.instantiate_prefab(&mut world, &prefab, Some(root), |_, _| {})?;
+    let nodes =
+        instance.instantiate_prefab(&mut world, prefab.document(), Some(root), |_, _| {})?;
     let matrix = world
         .get::<WorldTransform>(nodes["marker"])
         .expect("marker matrix")

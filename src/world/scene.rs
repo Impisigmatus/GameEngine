@@ -9,6 +9,9 @@ use thiserror::Error;
 
 use crate::{Entity, Mat4, Transform, World};
 
+mod json;
+pub use json::{DocumentError, PrefabFile, SceneFile};
+
 /// Composed transform of a scene entity, including its ancestors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldTransform(pub Mat4);
@@ -322,13 +325,20 @@ impl SceneInstance {
 }
 
 fn validate<T>(version: u32, nodes: &[SceneNode<T>]) -> Result<Vec<usize>, SceneError> {
+    validate_indexed(version, nodes).map_err(|(_, error)| error)
+}
+
+fn validate_indexed<T>(
+    version: u32,
+    nodes: &[SceneNode<T>],
+) -> Result<Vec<usize>, (Option<usize>, SceneError)> {
     if version != 1 {
-        return Err(SceneError::Version(version));
+        return Err((None, SceneError::Version(version)));
     }
     let mut ids = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
         if node.id.trim().is_empty() || ids.insert(node.id.as_str(), index).is_some() {
-            return Err(SceneError::NodeId(node.id.clone()));
+            return Err((Some(index), SceneError::NodeId(node.id.clone())));
         }
         let transform = node.local;
         if !transform.position.is_finite()
@@ -337,7 +347,7 @@ fn validate<T>(version: u32, nodes: &[SceneNode<T>]) -> Result<Vec<usize>, Scene
             || !transform.rotation.is_normalized()
             || !transform.matrix().is_finite()
         {
-            return Err(SceneError::Transform(node.id.clone()));
+            return Err((Some(index), SceneError::Transform(node.id.clone())));
         }
     }
 
@@ -347,9 +357,14 @@ fn validate<T>(version: u32, nodes: &[SceneNode<T>]) -> Result<Vec<usize>, Scene
         match node.parent.as_deref() {
             None => ready.push_back(index),
             Some(parent) => {
-                let parent = *ids.get(parent).ok_or_else(|| SceneError::MissingParent {
-                    node: node.id.clone(),
-                    parent: parent.to_owned(),
+                let parent = *ids.get(parent).ok_or_else(|| {
+                    (
+                        Some(index),
+                        SceneError::MissingParent {
+                            node: node.id.clone(),
+                            parent: parent.to_owned(),
+                        },
+                    )
                 })?;
                 children[parent].push(index);
             }
@@ -361,9 +376,10 @@ fn validate<T>(version: u32, nodes: &[SceneNode<T>]) -> Result<Vec<usize>, Scene
         ready.extend(children[index].iter().copied());
     }
     if order.len() != nodes.len() {
-        return Err(SceneError::Cycle);
+        return Err((None, SceneError::Cycle));
     }
-    validate_composition(nodes, &order, Mat4::IDENTITY)?;
+    validate_composition_indexed(nodes, &order, Mat4::IDENTITY)
+        .map_err(|(index, error)| (Some(index), error))?;
     Ok(order)
 }
 
@@ -372,13 +388,21 @@ fn validate_composition<T>(
     order: &[usize],
     root: Mat4,
 ) -> Result<(), SceneError> {
+    validate_composition_indexed(nodes, order, root).map_err(|(_, error)| error)
+}
+
+fn validate_composition_indexed<T>(
+    nodes: &[SceneNode<T>],
+    order: &[usize],
+    root: Mat4,
+) -> Result<(), (usize, SceneError)> {
     let mut matrices = HashMap::new();
     for &index in order {
         let node = &nodes[index];
         let parent = node.parent.as_deref().map_or(root, |id| matrices[id]);
         let matrix = parent * node.local.matrix();
         if !matrix.is_finite() {
-            return Err(SceneError::Transform(node.id.clone()));
+            return Err((index, SceneError::Transform(node.id.clone())));
         }
         matrices.insert(node.id.as_str(), matrix);
     }
