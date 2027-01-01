@@ -1,5 +1,8 @@
 use std::{cmp::Reverse, collections::BinaryHeap};
 
+mod route;
+pub use route::{RouteOptions, RouteSearch, RouteStatus};
+
 /// A finite row-major grid. Zero means blocked, other values are entry costs.
 #[derive(Clone, Debug)]
 pub struct NavigationGrid {
@@ -69,6 +72,7 @@ pub struct PathSearch {
     scores: Vec<u32>,
     previous: Vec<usize>,
     done: bool,
+    trace: Option<Vec<usize>>,
 }
 
 impl PathSearch {
@@ -81,6 +85,7 @@ impl PathSearch {
             scores: vec![u32::MAX; grid.costs.len()],
             previous: vec![usize::MAX; grid.costs.len()],
             done: false,
+            trace: None,
         };
         if grid.is_walkable(origin) && grid.is_walkable(goal) && blocked != Some(goal) {
             search.scores[origin] = 0;
@@ -94,8 +99,20 @@ impl PathSearch {
     /// Advance the search and debit a shared caller-supplied work budget.
     /// A completed search is consumed. Subsequent calls return Unreachable.
     pub fn advance(&mut self, grid: &NavigationGrid, budget: &mut usize) -> PathStatus {
+        self.advance_inner(grid, budget, false)
+    }
+
+    fn advance_inner(
+        &mut self,
+        grid: &NavigationGrid,
+        budget: &mut usize,
+        for_route: bool,
+    ) -> PathStatus {
         if self.done || self.scores.len() != grid.costs.len() {
             return PathStatus::Unreachable;
+        }
+        if self.trace.is_some() {
+            return self.trace_path(budget, for_route);
         }
         while *budget > 0 {
             let Some(Reverse((_, cell, cost))) = self.open.pop() else {
@@ -106,13 +123,8 @@ impl PathSearch {
                 continue;
             }
             if cell == self.goal {
-                let mut path = vec![cell];
-                while *path.last().unwrap() != self.origin {
-                    path.push(self.previous[*path.last().unwrap()]);
-                }
-                path.reverse();
-                self.done = true;
-                return PathStatus::Found(path);
+                self.trace = Some(vec![cell]);
+                return self.trace_path(budget, for_route);
             }
             let (x, y) = grid.coordinates(cell).unwrap();
             let walkable = |dx, dy| {
@@ -128,11 +140,17 @@ impl PathSearch {
                     let Some(next) = walkable(dx, dy) else {
                         continue;
                     };
-                    if diagonal && (walkable(dx, 0).is_none() || walkable(0, dy).is_none()) {
-                        continue;
+                    let mut weight = grid.costs[next];
+                    if diagonal {
+                        let (Some(side_x), Some(side_y)) = (walkable(dx, 0), walkable(0, dy))
+                        else {
+                            continue;
+                        };
+                        if for_route {
+                            weight = weight.max(grid.costs[side_x]).max(grid.costs[side_y]);
+                        }
                     }
-                    let next_cost =
-                        cost + if diagonal { 14 } else { 10 } * u32::from(grid.costs[next]);
+                    let next_cost = cost + if diagonal { 14 } else { 10 } * u32::from(weight);
                     if next_cost < self.scores[next] {
                         self.scores[next] = next_cost;
                         self.previous[next] = cell;
@@ -151,5 +169,21 @@ impl PathSearch {
         } else {
             PathStatus::InProgress
         }
+    }
+    fn trace_path(&mut self, budget: &mut usize, bounded: bool) -> PathStatus {
+        let path = self.trace.as_mut().unwrap();
+        while *path.last().unwrap() != self.origin {
+            if bounded {
+                if *budget == 0 {
+                    return PathStatus::InProgress;
+                }
+                *budget -= 1;
+            }
+            path.push(self.previous[*path.last().unwrap()]);
+        }
+        let mut path = self.trace.take().unwrap();
+        path.reverse();
+        self.done = true;
+        PathStatus::Found(path)
     }
 }

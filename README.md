@@ -2,7 +2,8 @@
 
 GameEngine — библиотека на Rust для разработки настольных 2D-игр.
 Движок управляет окном, вводом и игровым циклом и предоставляет API
-для отрисовки, симуляции и сетевого обмена.
+для отрисовки, симуляции и сетевого обмена. Симуляцию можно запускать
+без окна и графического устройства.
 
 ## Возможности
 
@@ -17,8 +18,8 @@ GameEngine — библиотека на Rust для разработки нас
 
 Установи Rust stable с Cargo через rustup. На Windows для стандартного
 тулчейна MSVC нужны Visual Studio Build Tools с компонентом «Разработка
-классических приложений на C++» и Windows SDK. На Debian и Ubuntu
-установи компоновщик, pkg-config и заголовки ALSA.
+классических приложений на C++» и Windows SDK. Для настольной сборки
+на Debian и Ubuntu установи компоновщик, pkg-config и заголовки ALSA.
 
 ```bash
 sudo apt install build-essential pkg-config libasound2-dev
@@ -31,6 +32,10 @@ sudo apt install build-essential pkg-config libasound2-dev
 [dependencies]
 game-engine = { path = "../GameEngine" }
 ```
+
+Для сборки симуляции без окна укажи `default-features = false` у
+зависимости `game-engine`. ECS, физика и TCP остаются доступны. На Linux
+эта конфигурация собирается без заголовков ALSA и libudev.
 
 Поддержка геймпадов подключается фичей Cargo `gamepad`. Для сборки с этой
 фичей на Linux также нужен `libudev-dev`. Включи её у зависимости

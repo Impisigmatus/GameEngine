@@ -59,6 +59,21 @@ jobs:
           "$RUNNER_TEMP/external-2d-python/bin/pip" install -r examples/external-2d/requirements.txt
           "$RUNNER_TEMP/external-2d-python/bin/python" examples/external-2d/check-peer.py
 
+  headless:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Check headless dependencies
+        run: |
+          cargo +stable tree -p game-engine --locked --no-default-features -e normal,build --prefix none > "$RUNNER_TEMP/headless-tree.txt"
+          if grep -E '^(winit|wgpu[^ ]*|rodio|cpal|alsa(-sys)?|gilrs[^ ]*|libudev(-sys)?|arboard|ab_glyph|image) v' "$RUNNER_TEMP/headless-tree.txt"; then
+            exit 1
+          fi
+      - run: cargo +stable clippy -p game-engine --locked --no-default-features --all-targets -- -D warnings
+      - run: cargo +stable test -p game-engine --locked --no-default-features
+      - run: cargo +stable run -p game-engine --locked --no-default-features --example headless
+
   windows:
     runs-on: windows-latest
     steps:

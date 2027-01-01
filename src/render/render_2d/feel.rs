@@ -104,12 +104,14 @@ fn shake_sample(seed: u64, step: u64) -> Vec2 {
 
 /// An ECS component that blends a sprite toward a linear RGB color,
 /// preserving its original alpha. The caller advances it with visual time.
+#[cfg(feature = "desktop")]
 #[derive(Clone, Copy, Debug)]
 pub struct SpriteFlash2d {
     color: [f32; 3],
     fade: Fade,
 }
 
+#[cfg(feature = "desktop")]
 impl SpriteFlash2d {
     pub fn new(color: [f32; 3], duration: Duration) -> Self {
         Self {
@@ -241,6 +243,7 @@ mod tests {
         assert_eq!(split.offset(), Vec2::ZERO);
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn flash_fades_and_can_be_cleared() {
         let mut flash = SpriteFlash2d::new([1.0, 0.4, 0.0], Duration::from_millis(200));

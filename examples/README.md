@@ -11,6 +11,7 @@ cargo run --locked --example <имя>
 
 | Возможность | Пример |
 | --- | --- |
+| Симуляция без окна и сверка replay | [headless](headless/README.md) |
 | Фиксированный шаг и отрисовка | [fixed-step](fixed-step/README.md) |
 | Ввод, привязки и режим окна | [input-window](input-window/README.md) |
 | Геймпад, переназначение и меню | [Сценарий платформера](game/README.md#геймпад) |

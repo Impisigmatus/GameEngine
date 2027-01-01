@@ -11,25 +11,33 @@ members = ["examples/game", "examples/topdown", "tools/import-platformer"]
 resolver = "3"
 
 [features]
-diagnostics = []
-gamepad = ["dep:gilrs"]
+default = ["desktop"]
+desktop = [
+    "dep:ab_glyph", "dep:arboard", "dep:bytemuck", "dep:image", "dep:rodio",
+    "dep:tracing", "dep:unicode-segmentation", "dep:wgpu", "dep:winit",
+]
+diagnostics = ["desktop"]
+gamepad = ["desktop", "dep:gilrs"]
 
 [dependencies]
-ab_glyph = "0.2.33"
-arboard = { version = "3", default-features = false }
-unicode-segmentation = "1"
+dpi = "0.1.2"
+ab_glyph = { version = "0.2.33", optional = true }
+arboard = { version = "3", default-features = false, optional = true }
+unicode-segmentation = { version = "1", optional = true }
 gilrs = { version = "0.11", optional = true, default-features = false, features = ["xinput"] }
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+flate2 = "1"
+crc32fast = "1"
 glam = { version = "0.30", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
-image = { version = "0.25", default-features = false, features = ["png"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "vorbis"] }
-wgpu = "31"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "vorbis"], optional = true }
+wgpu = { version = "31", optional = true }
 thiserror = "2"
-tracing = "0.1"
-winit = "0.30"
+tracing = { version = "0.1", optional = true }
+winit = { version = "0.30", optional = true }
 tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -41,3 +49,98 @@ tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 name = "diagnostics"
 path = "examples/diagnostics/main.rs"
 required-features = ["diagnostics"]
+
+[[example]]
+name = "audio"
+path = "examples/audio/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "audio-2"
+path = "examples/audio-2/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "combat-2d"
+path = "examples/combat-2d/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "fixed-step"
+path = "examples/fixed-step/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "frame-benchmark"
+path = "examples/frame-benchmark/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "game-feel"
+path = "examples/game-feel/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "input-window"
+path = "examples/input-window/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "lighting"
+path = "examples/lighting/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "materials-post"
+path = "examples/materials-post/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "minimap"
+path = "examples/minimap/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "particles"
+path = "examples/particles/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "physics-shapes"
+path = "examples/physics-shapes/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "profiling"
+path = "examples/profiling/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "sprites-atlas"
+path = "examples/sprites-atlas/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "tiled-import"
+path = "examples/tiled-import/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "tilemap"
+path = "examples/tilemap/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "ui"
+path = "examples/ui/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "ui-localization"
+path = "examples/ui-localization/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "animation"
+path = "examples/animation/main.rs"
+required-features = ["desktop"]

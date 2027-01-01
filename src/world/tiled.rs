@@ -5,8 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+
+mod cache;
+pub use cache::{
+    TILED_CHUNK_SIZE, TiledCache, TiledCacheError, TiledChunk, TiledDiff, TiledWindow,
+    TiledWindowTiming,
+};
 
 use crate::{Aabb2, DocumentError, SpriteFrame, TileLayer, TileSet, Tilemap, Vec2};
 
@@ -15,6 +21,16 @@ pub struct TiledImportOptions {
     /// Position of world zero in Tiled pixels.
     pub origin_px: Vec2,
     pub pixels_per_unit: f32,
+}
+
+impl TiledImportOptions {
+    fn point(self, x: f64, y: f64) -> Vec2 {
+        let scale = f64::from(self.pixels_per_unit);
+        Vec2::new(
+            ((x - f64::from(self.origin_px.x)) / scale) as f32,
+            ((f64::from(self.origin_px.y) - y) / scale) as f32,
+        )
+    }
 }
 
 impl Default for TiledImportOptions {
@@ -26,7 +42,7 @@ impl Default for TiledImportOptions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TiledProperty {
     Bool(bool),
     Int(i64),
@@ -90,7 +106,7 @@ struct Map {
     tilewidth: u32,
     tileheight: u32,
     tilesets: [TilesetRef; 1],
-    layers: Vec<Value>,
+    layers: Vec<Layer>,
     #[serde(default)]
     properties: Vec<Property>,
 }
@@ -271,6 +287,15 @@ impl TiledMap {
         tsj: &[u8],
         options: TiledImportOptions,
     ) -> Result<Self, DocumentError> {
+        Self::import(path, tmj, tsj, options).map(|(map, _)| map)
+    }
+
+    fn import(
+        path: &Path,
+        tmj: &[u8],
+        tsj: &[u8],
+        options: TiledImportOptions,
+    ) -> Result<(Self, (u32, u32)), DocumentError> {
         let map: Map = decode(path, tmj)?;
         if map.orientation != "orthogonal"
             || map.infinite
@@ -304,13 +329,7 @@ impl TiledMap {
         let tileset = atlas.frames(&tsj_path, (map.tilewidth, map.tileheight))?;
         let image_path = tsj_path.with_file_name(&atlas.image);
         let map_properties = properties(path, "$", map.properties)?;
-        let world_point = |x: f64, y: f64| {
-            let scale = f64::from(options.pixels_per_unit);
-            Vec2::new(
-                ((x - f64::from(options.origin_px.x)) / scale) as f32,
-                ((f64::from(options.origin_px.y) - y) / scale) as f32,
-            )
-        };
+        let world_point = |x, y| options.point(x, y);
         let origin = world_point(0.0, 0.0);
         let tile_size =
             Vec2::new(map.tilewidth as f32, map.tileheight as f32) / options.pixels_per_unit;
@@ -328,11 +347,8 @@ impl TiledMap {
         let mut shadow_occluders = Vec::new();
         let mut layer_ids = HashSet::new();
         let mut object_ids = HashSet::new();
-        for (index, raw) in map.layers.into_iter().enumerate() {
+        for (index, layer) in map.layers.into_iter().enumerate() {
             let field = format!("layers[{index}]");
-            let layer: Layer = serde_path_to_error::deserialize(raw).map_err(|error| {
-                diagnostic(path, format!("{field}.{}", error.path()), error.inner())
-            })?;
             if layer.id == 0 || !layer_ids.insert(layer.id) {
                 return Err(diagnostic(path, &field, "zero or duplicate layer ID"));
             }
@@ -472,17 +488,20 @@ impl TiledMap {
                 "map bounds collapse at this world scale",
             ));
         }
-        Ok(Self {
-            tilemap,
-            tileset,
-            image_path,
-            image_size: (atlas.imagewidth, atlas.imageheight),
-            properties: map_properties,
-            layers,
-            colliders,
-            slopes,
-            shadow_occluders,
-        })
+        Ok((
+            Self {
+                tilemap,
+                tileset,
+                image_path,
+                image_size: (atlas.imagewidth, atlas.imageheight),
+                properties: map_properties,
+                layers,
+                colliders,
+                slopes,
+                shadow_occluders,
+            },
+            (map.tilewidth, map.tileheight),
+        ))
     }
 }
 

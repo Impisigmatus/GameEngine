@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	version      = 5
+	version      = 6
 	maxMessage   = 64 * 1024
 	tickInterval = time.Second / wallTicksPerSecond
 	inputTimeout = 250 * time.Millisecond
@@ -30,6 +30,7 @@ const (
 )
 
 type actor struct {
+	order             moveOrder
 	id                uint64
 	p                 vec
 	x, y              int32
@@ -44,20 +45,21 @@ type actor struct {
 }
 
 type simulation struct {
-	mu                 sync.Mutex
-	level              level
-	nextID             uint64
-	tick               uint64
-	actors             map[uint64]*actor
-	active             map[chunkCoord]*mapChunk
-	opened             map[string]bool
-	profiles           map[string]inventory
-	saves              *worldSaves
-	npcs               []npc
-	navCursor, navWork int
-	clock              worldClock
-	rates              worldRates
-	night              bool
+	mu                     sync.Mutex
+	level                  level
+	nextID                 uint64
+	tick                   uint64
+	actors                 map[uint64]*actor
+	active                 map[chunkCoord]*mapChunk
+	opened                 map[string]bool
+	profiles               map[string]inventory
+	saves                  *worldSaves
+	npcs                   []npc
+	navCursor, navWork     int
+	orderCursor, orderWork int
+	clock                  worldClock
+	rates                  worldRates
+	night                  bool
 }
 
 func (s *simulation) join() *actor {
@@ -117,14 +119,22 @@ func (s *simulation) step(now time.Time) {
 	players := s.orderedActors()
 	s.clock.advance(s.rates.clock)
 	night := s.clock.night()
+	for _, player := range players {
+		if now.Sub(player.lastInput) >= inputTimeout {
+			player.x, player.y = 0, 0
+		}
+	}
+	s.acceptOrders(players)
+	s.planOrders(players)
 	s.refreshChunks(players)
 	s.planNPCs(night)
 	for step := 0; step < max(1, s.rates.simulation); step++ {
 		for _, player := range players {
-			if now.Sub(player.lastInput) >= inputTimeout {
-				player.x, player.y = 0, 0
+			if player.x != 0 || player.y != 0 {
+				s.movePlayer(player)
+			} else {
+				s.moveOrdered(player)
 			}
-			s.movePlayer(player)
 			if player.pressed {
 				player.pressed = false
 				if now.Sub(player.lastInput) < inputTimeout {
@@ -233,6 +243,7 @@ func (s *simulation) handle(ctx context.Context, conn net.Conn) {
 			}
 			s.mu.Lock()
 			p.x, p.y, p.lastInput = input.X, input.Y, time.Now()
+			p.order.queue(input.MoveOrder)
 			if input.Interact > p.interact {
 				p.interact, p.pressed = input.Interact, true
 			}

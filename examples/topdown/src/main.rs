@@ -6,6 +6,7 @@ mod level;
 mod minimap;
 mod network;
 mod npc;
+mod orders;
 mod tls;
 
 use std::{
@@ -15,19 +16,23 @@ use std::{
 };
 
 use game_engine::{
-    AmbientLight2d, AssetId, AssetStore, Camera2d, Context, Engine, Entity, Game, InputButton,
-    Inventory, InventoryCommand, KeyCode, Lighting2d, ParticleSystem2d, Renderer, Sprite,
-    SpriteFrame, TextRun, TileSet, TilemapDraw, Transform, UiFrame, UiItem, UiResponse, Vec2,
-    World, logical_viewport, move_top_down,
+    AmbientLight2d, AssetId, AssetStore, Camera2d, Context, DebugLine2d, Engine, Entity, Game,
+    InputButton, Inventory, InventoryCommand, KeyCode, Lighting2d, MouseButton, ParticleSystem2d,
+    Renderer, Sprite, SpriteFrame, TextRun, TileSet, TilemapDraw, Transform, UiFrame, UiItem,
+    UiResponse, Vec2, World, logical_viewport, move_top_down,
 };
 
 use chunks::{ChunkCoord, ChunkView, INTERACTION_RADIUS, MapLayout};
 use level::{HALF_SIZE, LOCAL_MAP, Level, SPEED};
 use network::{
     Network, TICK,
-    protocol::{Input, Npc, WorldClock},
+    protocol::{Input, MoveResult, MoveTarget, Npc, WorldClock},
 };
 use npc::Patrols;
+
+const MAX_ORDER_HUD_ROWS: usize = 4;
+const HUD_POSITION: f32 = 18.0;
+const HUD_SCALE: f32 = 2.0;
 
 struct Avatar {
     entity: Entity,
@@ -99,7 +104,9 @@ struct TopDown {
     sim_rate: u32,
     remote_clock: Option<WorldClock>,
     resting_npcs: usize,
-    local_center: Option<ChunkCoord>,
+    local_center: Option<(ChunkCoord, Option<ChunkCoord>)>,
+    orders: orders::Orders,
+    peer_orders: BTreeMap<u64, MoveResult>,
     chunks: ChunkView,
     minimap: minimap::Minimap,
     opened: BTreeSet<String>,
@@ -234,11 +241,21 @@ impl TopDown {
 
     fn update_local_chunks(&mut self, position: Vec2) {
         let center = self.chunks.layout.chunk_at(position);
-        if let Some(level) = &self.local
-            && self.local_center != Some(center)
-        {
-            self.local_center = Some(center);
-            self.chunks.request(level.area(center, &self.opened));
+        if let Some(level) = &self.local {
+            let next = self.orders.next_chunk(level);
+            if self.local_center != Some((center, next)) {
+                self.local_center = Some((center, next));
+                let mut area = level.area(center, &self.opened);
+                if let Some((column, row)) = next
+                    && !area
+                        .iter()
+                        .any(|chunk| chunk.column == column && chunk.row == row)
+                    && let Some(chunk) = level.chunk((column, row), &self.opened)
+                {
+                    area.push(chunk);
+                }
+                self.chunks.request(area);
+            }
         }
     }
 
@@ -403,6 +420,8 @@ impl TopDown {
                 );
                 eprintln!("{}", self.status);
                 self.network = None;
+                self.orders = orders::Orders::default();
+                self.peer_orders.clear();
                 self.minimap = minimap::Minimap::default();
                 self.pending_inventory = None;
                 self.inventory_ui.status = "DISCONNECTED";
@@ -411,6 +430,8 @@ impl TopDown {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 self.status = "DISCONNECTED".into();
                 self.network = None;
+                self.orders = orders::Orders::default();
+                self.peer_orders.clear();
                 self.minimap = minimap::Minimap::default();
                 self.pending_inventory = None;
                 self.inventory_ui.status = "DISCONNECTED";
@@ -462,10 +483,18 @@ impl TopDown {
             self.chunks.request(snapshot.chunks);
             self.show_npcs(snapshot.npcs, true);
             let mut present = BTreeSet::new();
+            self.peer_orders.clear();
             for state in snapshot.players {
                 let target = Vec2::new(state.x, state.y);
                 if state.id == 0 || !target.is_finite() || !present.insert(state.id) {
                     continue;
+                }
+                if let Some(result) = state.move_result {
+                    if self.own == Some(state.id) {
+                        self.orders.acknowledge(result);
+                    } else {
+                        self.peer_orders.insert(state.id, result);
+                    }
                 }
                 let previous = self.position(state.id).unwrap_or(target);
                 if self.own == Some(state.id)
@@ -519,6 +548,38 @@ impl Game for TopDown {
             (axis("right", "left"), axis("up", "down"))
         };
         let interact = !inventory_open && ctx.input().action("interact").pressed;
+        let input = ctx.input();
+        let online = self.network.is_some();
+        if (x != 0 || y != 0 || input.button(InputButton::Key(KeyCode::Escape)).pressed)
+            && self.orders.active()
+        {
+            self.orders.issue(None, online);
+        } else if x == 0
+            && y == 0
+            && !inventory_open
+            && self.own.is_some()
+            && (online || self.local.is_some())
+            && let Some(cursor) = input.mouse_press_position_physical(MouseButton::Right)
+        {
+            let viewport = logical_viewport(input.window_size(), input.scale_factor());
+            let logical = Vec2::new(cursor.x as f32, cursor.y as f32) / input.scale_factor() as f32;
+            let orders = (usize::from(self.orders.result.is_some()) + self.peer_orders.len())
+                .min(MAX_ORDER_HUD_ROWS);
+            let hud_bottom = HUD_POSITION + (2 + orders) as f32 * 8.0 * HUD_SCALE;
+            if logical.y >= hud_bottom
+                && !self
+                    .minimap
+                    .rect(viewport)
+                    .is_some_and(|rect| rect.contains(logical))
+                && let Some(world) = self
+                    .camera
+                    .projection()
+                    .screen_to_world(cursor, input.window_size())
+                && let Some((column, row)) = self.chunks.layout.cell_at(world)
+            {
+                self.orders.issue(Some(MoveTarget { column, row }), online);
+            }
+        }
         if let Some(network) = &self.network {
             if interact {
                 self.interact = self.interact.saturating_add(1);
@@ -528,6 +589,7 @@ impl Game for TopDown {
                     x,
                     y,
                     interact: self.interact,
+                    move_order: self.orders.pending,
                 },
                 Instant::now(),
             )));
@@ -539,9 +601,16 @@ impl Game for TopDown {
             self.patrols
                 .plan(level, &self.chunks, clock::night(&self.clock.reading()));
             let mut next = avatar.target;
+            self.orders.plan(level, next);
             let mut interaction_position = None;
             for substep in 0..self.sim_rate {
-                if let Some(walls) = self.chunks.collision(next) {
+                if self.orders.active() {
+                    if !inventory_open {
+                        next = self
+                            .orders
+                            .step(level, &self.chunks, next, ctx.delta_time());
+                    }
+                } else if let Some(walls) = self.chunks.collision(next) {
                     next = move_top_down(
                         next,
                         Vec2::splat(HALF_SIZE),
@@ -620,17 +689,49 @@ impl Game for TopDown {
                 )
             },
         );
-        let caption = format!(
-            "{}  /  FPS: {:.0}\nE OPEN CHEST  /  I INVENTORY  /  {time}",
+        let mut caption = format!(
+            "{}  /  FPS: {:.0}\nRMB MOVE  /  E OPEN CHEST  /  I INVENTORY  /  {time}",
             self.status,
             ctx.fps()
         );
+        let mut lines = Vec::new();
+        for (index, (id, result)) in self
+            .orders
+            .result
+            .iter()
+            .map(|r| (self.own.unwrap_or_default(), r))
+            .chain(self.peer_orders.iter().map(|(&id, result)| (id, result)))
+            .enumerate()
+        {
+            if index < MAX_ORDER_HUD_ROWS {
+                caption.push_str(&format!(
+                    "\nPLAYER {id}  #{}  {}",
+                    result.sequence,
+                    orders::label(result)
+                ));
+            }
+            if let Some(marker) = result.target {
+                let target = self.chunks.layout.cell_center(marker.column, marker.row);
+                let color = if Some(id) == self.own {
+                    [0.30, 0.95, 1.0]
+                } else {
+                    [1.0, 0.55, 0.27]
+                };
+                for axis in [Vec2::X, Vec2::Y] {
+                    lines.push(DebugLine2d {
+                        start: target - axis * 0.055,
+                        end: target + axis * 0.055,
+                        color,
+                    });
+                }
+            }
+        }
         let ambient = reading.map_or([1.0; 3], clock::ambient);
         let mut ui = UiFrame {
             items: vec![UiItem::Text(TextRun {
                 text: &caption,
-                position: Vec2::splat(18.0),
-                scale: 2.0,
+                position: Vec2::splat(HUD_POSITION),
+                scale: HUD_SCALE,
                 color: [1.0; 4],
             })],
         };
@@ -695,7 +796,7 @@ impl Game for TopDown {
             ],
             (&self.world, Some(map)),
             self.camera.projection(),
-            &[],
+            &lines,
             (&ui, inventory_response),
             (
                 &ParticleSystem2d::new(0, 1),
@@ -812,6 +913,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         remote_clock: None,
         resting_npcs: 0,
         local_center: None,
+        orders: orders::Orders::default(),
+        peer_orders: BTreeMap::new(),
         chunks,
         minimap: minimap::Minimap::default(),
         opened,

@@ -10,6 +10,7 @@ pub struct SpriteFrame {
 }
 
 impl SpriteFrame {
+    #[cfg(feature = "desktop")]
     pub(crate) fn normalized_bounds(self, width: u32, height: u32) -> Option<[[f32; 2]; 2]> {
         let right = self.x.checked_add(self.width)?;
         let bottom = self.y.checked_add(self.height)?;

@@ -57,6 +57,19 @@ impl MapLayout {
         self.top_left(column, row) + Vec2::new(TILE / 2.0, -TILE / 2.0)
     }
 
+    pub(crate) fn cell_at(self, p: Vec2) -> Option<(u32, u32)> {
+        let local = (p - self.origin()) * Vec2::new(1.0, -1.0) / TILE;
+        if local.cmpge(Vec2::ZERO).all()
+            && local
+                .cmplt(Vec2::new(self.width as f32, self.height as f32))
+                .all()
+        {
+            Some((local.x as u32, local.y as u32))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn chunk_at(self, p: Vec2) -> ChunkCoord {
         let local = (p - self.origin()) * Vec2::new(1.0, -1.0);
         (

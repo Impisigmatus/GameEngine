@@ -26,6 +26,11 @@ impl TileSet {
         Ok(Self(frames))
     }
 
+    pub(crate) fn frames(&self) -> &[SpriteFrame] {
+        &self.0
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn frame(&self, cell: u8) -> Option<SpriteFrame> {
         self.0.get(usize::from(cell.checked_sub(1)?)).copied()
     }
@@ -90,6 +95,7 @@ impl Tilemap {
         })
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn matches(&self, tileset: &TileSet) -> bool {
         usize::from(self.tile_count) <= tileset.0.len()
     }
@@ -102,6 +108,10 @@ impl Tilemap {
             Vec2::new(self.origin.x, end.y),
             Vec2::new(end.x, self.origin.y),
         )
+    }
+
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.columns, self.rows)
     }
 
     pub fn tile_size(&self) -> Vec2 {

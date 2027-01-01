@@ -21,7 +21,7 @@ pub(crate) mod protocol {
 
 use protocol::{Hello, Input, InventoryCommand, Packet, Snapshot, Welcome, packet::Body};
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -136,7 +136,7 @@ async fn session(
         ),
     )
     .await??;
-    let layout = match time::timeout(TIMEOUT, receive(&mut connection)).await?? {
+    let (layout, own) = match time::timeout(TIMEOUT, receive(&mut connection)).await?? {
         Body::Welcome(message) if message.version == VERSION && message.player_id != 0 => {
             let layout = MapLayout::from_welcome(&message)?;
             if let Some(path) = &profile {
@@ -149,8 +149,9 @@ async fn session(
                     inventory::write_profile(path, &message.resume_token)?;
                 }
             }
+            let own = message.player_id;
             let _ = welcome.send(message);
-            layout
+            (layout, own)
         }
         _ => {
             return Err(io::Error::new(
@@ -162,11 +163,17 @@ async fn session(
     let mut interval = time::interval(TICK);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut deadline = time::Instant::now() + TIMEOUT;
+    let mut acknowledged_move = 0;
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let command = input.borrow().filter(|(_, observed)| observed.elapsed() < 3 * TICK)
-                    .map_or_else(Input::default, |(command, _)| command);
+                let command = match *input.borrow() {
+                    Some((command, observed)) => Input {
+                        move_order: command.move_order.filter(|order| order.sequence > acknowledged_move),
+                        ..if observed.elapsed() < 3 * TICK { command } else { Input::default() }
+                    },
+                    None => Input::default(),
+                };
                 time::timeout(TIMEOUT, send(&mut connection, Body::Input(command))).await??;
             }
             Some(command) = inventory_commands.recv() => {
@@ -175,6 +182,16 @@ async fn session(
             packet = receive(&mut connection) => match packet? {
                 Body::Snapshot(snapshot) if snapshot.players.len() <= 32 => {
                     layout.validate_chunks(&snapshot.chunks)?;
+                    for player in &snapshot.players {
+                        if let Some(result) = &player.move_result {
+                            if !crate::orders::valid(result, layout) {
+                                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid top-down move result"));
+                            }
+                            if player.id == own {
+                                acknowledged_move = acknowledged_move.max(result.sequence);
+                            }
+                        }
+                    }
                     inventory::decode(snapshot.inventory.as_ref().ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "missing top-down inventory")
                     })?)?;
@@ -285,6 +302,101 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a Go server binary at TOPDOWN_SERVER_BIN"]
+    async fn two_clients_observe_authoritative_move_orders() {
+        use protocol::{MoveOrder, MoveStatus, MoveTarget};
+
+        let binary = std::env::var_os("TOPDOWN_SERVER_BIN").expect("test server binary");
+        let saves = SaveDir::new();
+        let (_server, address) = launch(&binary, &saves.0).await;
+        let (mut owner, owner_worker) = Network::start(address).unwrap();
+        let id = time::timeout(TIMEOUT, &mut owner.welcome)
+            .await
+            .unwrap()
+            .unwrap()
+            .player_id;
+        let (mut observer, observer_worker) = Network::start(address).unwrap();
+        time::timeout(TIMEOUT, &mut observer.welcome)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_snapshot(&mut observer, |snapshot| {
+            snapshot.players.iter().any(|p| p.id == id)
+        })
+        .await;
+
+        let issue = |network: &Network, sequence, target| {
+            network.input.send_replace(Some((
+                Input {
+                    move_order: Some(MoveOrder { sequence, target }),
+                    ..Default::default()
+                },
+                Instant::now(),
+            )));
+        };
+        let matches = |snapshot: &Snapshot, sequence, status: MoveStatus| {
+            snapshot.players.iter().any(|p| {
+                p.id == id
+                    && p.move_result
+                        .is_some_and(|r| r.sequence == sequence && r.status == status as i32)
+            })
+        };
+        let goal = MoveTarget { column: 6, row: 6 };
+        issue(&owner, 1, Some(MoveTarget { column: 9, row: 6 }));
+        wait_for_snapshot(&mut observer, |snapshot| {
+            matches(snapshot, 1, MoveStatus::Moving)
+        })
+        .await;
+        issue(&owner, 2, Some(goal));
+        let reached = |snapshot: &Snapshot| matches(snapshot, 2, MoveStatus::Arrived);
+        let (first, second) = tokio::join!(
+            wait_for_snapshot(&mut owner, reached),
+            wait_for_snapshot(&mut observer, reached),
+        );
+        let player =
+            |snapshot: Snapshot| snapshot.players.into_iter().find(|p| p.id == id).unwrap();
+        let (first, second) = (player(first), player(second));
+        assert_eq!(first, second);
+        assert_eq!(first.move_result.unwrap().target, Some(goal));
+        let map = crate::level::Level::parse(crate::level::LOCAL_MAP).unwrap();
+        let expected = map.layout.cell_center(goal.column, goal.row);
+        assert!(game_engine::Vec2::new(first.x, first.y).abs_diff_eq(expected, 1e-5));
+
+        issue(&owner, 3, Some(MoveTarget { column: 2, row: 6 }));
+        wait_for_snapshot(&mut observer, |snapshot| {
+            matches(snapshot, 3, MoveStatus::Moving)
+        })
+        .await;
+        issue(&owner, 4, None);
+        let cancelled = |snapshot: &Snapshot| matches(snapshot, 4, MoveStatus::Cancelled);
+        let (first, second) = tokio::join!(
+            wait_for_snapshot(&mut owner, cancelled),
+            wait_for_snapshot(&mut observer, cancelled),
+        );
+        let later_tick = first.tick.max(second.tick) + 4;
+        let parked = player(first);
+        assert_eq!(parked, player(second));
+        let still_parked = |snapshot: &Snapshot| snapshot.tick >= later_tick && cancelled(snapshot);
+        let (first, second) = tokio::join!(
+            wait_for_snapshot(&mut owner, still_parked),
+            wait_for_snapshot(&mut observer, still_parked),
+        );
+        assert_eq!(parked, player(first));
+        assert_eq!(parked, player(second));
+
+        issue(&owner, 5, Some(MoveTarget { column: 0, row: 0 }));
+        wait_for_snapshot(&mut observer, |snapshot| {
+            matches(snapshot, 5, MoveStatus::Rejected)
+        })
+        .await;
+
+        drop(owner);
+        drop(observer);
+        owner_worker.join().unwrap();
+        observer_worker.join().unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires TOPDOWN_SERVER_BIN and localhost sockets"]
     async fn server_clock_and_npc_schedule_are_shared_with_a_late_join() {
         const RATE: u32 = 14_400;
@@ -373,6 +485,7 @@ mod tests {
                 x: 1,
                 y: 0,
                 interact: 0,
+                move_order: None,
             },
             |snapshot| {
                 snapshot
@@ -398,6 +511,7 @@ mod tests {
                 x: -1,
                 y: 0,
                 interact: 0,
+                move_order: None,
             },
             |snapshot| {
                 snapshot
@@ -413,6 +527,7 @@ mod tests {
                 x: 0,
                 y: 1,
                 interact: 0,
+                move_order: None,
             },
             |snapshot| {
                 snapshot
@@ -476,6 +591,7 @@ mod tests {
                 x: 0,
                 y: 1,
                 interact: 0,
+                move_order: None,
             },
             |snapshot| {
                 snapshot
@@ -490,6 +606,7 @@ mod tests {
             x: 0,
             y: 0,
             interact: 1,
+            move_order: None,
         };
         first.input.send_replace(Some((pick_up, Instant::now())));
         second.input.send_replace(Some((pick_up, Instant::now())));
@@ -590,6 +707,7 @@ mod tests {
                         x: 1,
                         y: 0,
                         interact: 0,
+                        move_order: None,
                     },
                     Instant::now(),
                 )));
@@ -664,6 +782,7 @@ mod tests {
                 x: 0,
                 y: 0,
                 interact: 1,
+                move_order: None,
             },
             |snapshot| chest_open(snapshot) == Some(true),
         )
@@ -675,6 +794,7 @@ mod tests {
                 x: 1,
                 y: 0,
                 interact: 1,
+                move_order: None,
             },
             |snapshot| {
                 snapshot
@@ -690,6 +810,7 @@ mod tests {
                 x: 0,
                 y: -1,
                 interact: 1,
+                move_order: None,
             },
             |snapshot| {
                 chest_open(snapshot).is_none()
@@ -710,6 +831,7 @@ mod tests {
                 x: 0,
                 y: 1,
                 interact: 1,
+                move_order: None,
             },
             |snapshot| chest_open(snapshot) == Some(true),
         )
@@ -778,6 +900,7 @@ mod tests {
                 x: 0,
                 y: 0,
                 interact: 1,
+                move_order: None,
             },
             |snapshot| opened(snapshot) == Some(true),
         )
@@ -794,6 +917,7 @@ mod tests {
                 x: 0,
                 y: -1,
                 interact: 1,
+                move_order: None,
             },
             |snapshot| opened(snapshot).is_none() && snapshot.players.len() == 1,
         )
@@ -804,6 +928,7 @@ mod tests {
                 x: 0,
                 y: 1,
                 interact: 1,
+                move_order: None,
             },
             |snapshot| opened(snapshot) == Some(true),
         )

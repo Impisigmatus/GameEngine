@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::Vec2;
+use crate::{LogicalPosition, PhysicalPosition, PhysicalSize, Vec2};
 use winit::event::MouseScrollDelta;
 
 #[cfg(any(feature = "gamepad", test))]
@@ -10,7 +10,6 @@ use super::gamepad::{
 };
 
 pub use winit::{
-    dpi::{LogicalPosition, PhysicalPosition, PhysicalSize},
     event::MouseButton,
     keyboard::{KeyCode, ModifiersState},
 };
@@ -37,6 +36,7 @@ pub struct ButtonState {
 struct Transitions {
     frame: (bool, bool),
     fixed: (bool, bool),
+    press_position: Option<PhysicalPosition<f64>>,
 }
 
 impl Transitions {
@@ -425,6 +425,20 @@ impl InputState {
         self.cursor
     }
 
+    /// Physical cursor position when this mouse button was last pressed in the
+    /// active callback interval. Frame and fixed edges are independent.
+    pub fn mouse_press_position_physical(
+        &self,
+        button: MouseButton,
+    ) -> Option<PhysicalPosition<f64>> {
+        let edges = self.buttons.get(&InputButton::Mouse(button))?;
+        if edges.state(false, self.fixed).pressed {
+            edges.press_position
+        } else {
+            None
+        }
+    }
+
     /// Position relative to the window in logical pixels at the current scale.
     pub fn cursor_position_logical(&self) -> Option<LogicalPosition<f64>> {
         self.cursor.map(|p| p.to_logical(self.scale_factor))
@@ -498,7 +512,11 @@ impl InputState {
                 self.left_release = position;
             }
         }
-        self.buttons.entry(button).or_default().record(down);
+        let edges = self.buttons.entry(button).or_default();
+        edges.record(down);
+        if down && matches!(button, InputButton::Mouse(_)) {
+            edges.press_position = self.cursor;
+        }
         for action in self
             .actions
             .values_mut()
@@ -779,6 +797,42 @@ mod tests {
         input.finish_fixed();
         input.set_fixed(false);
         assert!(input.button(KEY).released);
+    }
+
+    #[test]
+    fn mouse_press_coordinates_survive_cursor_motion_and_frame_consumption() {
+        let mut input = InputState::new(vec![]);
+        let button = InputButton::Mouse(MouseButton::Right);
+        let point = PhysicalPosition::new(13.0, 29.0);
+        input.set_cursor(Some(point));
+        input.set_button(button, true);
+        input.set_button(button, false);
+        input.set_cursor(Some(PhysicalPosition::new(42.0, 51.0)));
+        assert_eq!(
+            input.mouse_press_position_physical(MouseButton::Right),
+            Some(point)
+        );
+        input.finish_frame();
+        assert_eq!(
+            input.mouse_press_position_physical(MouseButton::Right),
+            None
+        );
+        input.set_fixed(true);
+        assert_eq!(
+            input.mouse_press_position_physical(MouseButton::Right),
+            Some(point)
+        );
+        input.finish_fixed();
+        assert_eq!(
+            input.mouse_press_position_physical(MouseButton::Right),
+            None
+        );
+        input.set_button(button, true);
+        input.set_focus(false);
+        assert_eq!(
+            input.mouse_press_position_physical(MouseButton::Right),
+            None
+        );
     }
 
     #[test]

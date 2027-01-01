@@ -122,6 +122,11 @@ func (s *simulation) refreshChunks(players []*actor) {
 			add(c)
 		}
 	}
+	for _, player := range players {
+		if len(player.order.path) > 0 {
+			add(s.level.chunkAt(s.level.navCenter(player.order.path[0])))
+		}
+	}
 	for c := range s.active {
 		if !wanted[c] {
 			delete(s.active, c)
@@ -217,7 +222,7 @@ func (s *simulation) snapshotFor(player *actor, players []*actor) *protocol.Snap
 	}
 	for _, peer := range players {
 		if peer == player || visible[s.level.chunkAt(peer.p)] {
-			snapshot.Players = append(snapshot.Players, &protocol.Player{Id: peer.id, X: peer.p.x, Y: peer.p.y})
+			snapshot.Players = append(snapshot.Players, &protocol.Player{Id: peer.id, X: peer.p.x, Y: peer.p.y, MoveResult: peer.order.result()})
 		}
 	}
 	snapshot.Npcs = s.visibleNPCs(visible)

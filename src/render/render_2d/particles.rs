@@ -122,6 +122,7 @@ impl ParticleSystem2d {
         self.particles.clear();
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn quads(&self) -> impl Iterator<Item = (Vec2, f32, [f32; 4])> + '_ {
         self.particles.iter().map(|particle| {
             let blend = particle.age.as_secs_f32() / particle.burst.lifetime.as_secs_f32();

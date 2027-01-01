@@ -28,6 +28,20 @@ impl Minimap {
         }
     }
 
+    pub(crate) fn rect(&self, viewport: Vec2) -> Option<UiRect> {
+        if self.areas.is_empty() || viewport.x < 320.0 || viewport.y < 240.0 {
+            return None;
+        }
+        let size = Vec2::new(
+            (viewport.x * 0.24).clamp(100.0, 212.0),
+            (viewport.y * 0.26).clamp(75.0, 154.0),
+        );
+        Some(UiRect {
+            position: Vec2::new(viewport.x - size.x - 18.0, 46.0),
+            size,
+        })
+    }
+
     pub(crate) fn draw(
         &self,
         frame: &mut UiFrame<'_>,
@@ -35,16 +49,8 @@ impl Minimap {
         viewport: Vec2,
         markers: impl Iterator<Item = MinimapMarker>,
     ) {
-        if self.areas.is_empty() || viewport.x < 320.0 || viewport.y < 240.0 {
+        let Some(rect) = self.rect(viewport) else {
             return;
-        }
-        let size = Vec2::new(
-            (viewport.x * 0.24).clamp(100.0, 212.0),
-            (viewport.y * 0.26).clamp(75.0, 154.0),
-        );
-        let rect = UiRect {
-            position: Vec2::new(viewport.x - size.x - 18.0, 46.0),
-            size,
         };
         let bounds = chunks.layout.bounds();
         let center = (bounds.min() + bounds.max()) * 0.5;

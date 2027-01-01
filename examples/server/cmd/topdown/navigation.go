@@ -64,6 +64,7 @@ type navSearch struct {
 	origin, goal, blocked int
 	open                  navHeap
 	costs, previous       []int
+	trace                 []int
 }
 
 func newNavSearch(g navGrid, origin, goal, blocked int) *navSearch {
@@ -78,6 +79,13 @@ func newNavSearch(g navGrid, origin, goal, blocked int) *navSearch {
 // Each heap pop consumes one unit, including stale entries. A nil path with
 // done=true denotes an unreachable goal.
 func (s *navSearch) advance(g navGrid, budget *int) (path []int, done bool) {
+	return s.advanceInner(g, budget, false)
+}
+
+func (s *navSearch) advanceInner(g navGrid, budget *int, bounded bool) (path []int, done bool) {
+	if s.trace != nil {
+		return s.tracePath(budget, bounded)
+	}
 	for *budget > 0 && len(s.open) > 0 {
 		entry := heap.Pop(&s.open).(navEntry)
 		*budget--
@@ -85,14 +93,8 @@ func (s *navSearch) advance(g navGrid, budget *int) (path []int, done bool) {
 			continue
 		}
 		if entry.cell == s.goal {
-			path = []int{entry.cell}
-			for path[len(path)-1] != s.origin {
-				path = append(path, s.previous[path[len(path)-1]])
-			}
-			for a, b := 0, len(path)-1; a < b; a, b = a+1, b-1 {
-				path[a], path[b] = path[b], path[a]
-			}
-			return path, true
+			s.trace = []int{entry.cell}
+			return s.tracePath(budget, bounded)
 		}
 		c := g.point(entry.cell)
 		walkable := func(dx, dy int) int {
@@ -112,13 +114,18 @@ func (s *navSearch) advance(g navGrid, budget *int) (path []int, done bool) {
 					continue
 				}
 				weight := 10
+				terrain := g.costs[next]
 				if dx != 0 && dy != 0 {
-					if walkable(dx, 0) < 0 || walkable(0, dy) < 0 {
+					sideX, sideY := walkable(dx, 0), walkable(0, dy)
+					if sideX < 0 || sideY < 0 {
 						continue
+					}
+					if bounded {
+						terrain = max(terrain, g.costs[sideX], g.costs[sideY])
 					}
 					weight = 14
 				}
-				cost := entry.cost + weight*int(g.costs[next])
+				cost := entry.cost + weight*int(terrain)
 				if s.costs[next] == 0 || cost < s.costs[next] {
 					s.costs[next], s.previous[next] = cost, entry.cell
 					heap.Push(&s.open, navEntry{cost + g.distance(next, s.goal), next, cost})
@@ -127,6 +134,23 @@ func (s *navSearch) advance(g navGrid, budget *int) (path []int, done bool) {
 		}
 	}
 	return nil, len(s.open) == 0
+}
+
+func (s *navSearch) tracePath(budget *int, bounded bool) ([]int, bool) {
+	for s.trace[len(s.trace)-1] != s.origin {
+		if bounded {
+			if *budget == 0 {
+				return nil, false
+			}
+			*budget--
+		}
+		s.trace = append(s.trace, s.previous[s.trace[len(s.trace)-1]])
+	}
+	path := s.trace
+	for a, b := 0, len(path)-1; a < b; a, b = a+1, b-1 {
+		path[a], path[b] = path[b], path[a]
+	}
+	return path, true
 }
 
 type npc struct {
