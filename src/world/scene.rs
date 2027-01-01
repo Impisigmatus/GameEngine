@@ -11,8 +11,12 @@ use crate::{Entity, Mat4, Transform, World};
 
 mod json;
 mod nested;
+mod reload;
 pub use json::{DocumentError, PrefabFile, SceneFile};
 pub use nested::{ResolvedScene, SceneSource};
+pub use reload::{
+    SceneReload, SceneReloadError, SceneReloadEvent, SceneReloadFile, SceneReloadTiming,
+};
 
 /// Composed transform of a scene entity, including its ancestors.
 #[derive(Clone, Copy, Debug, PartialEq)]

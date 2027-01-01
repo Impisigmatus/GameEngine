@@ -1,0 +1,6 @@
+{
+  "version": 3,
+  "key": "reload/scene",
+  "nodes": [],
+  "instances": [{"id": "lamp", "prefab": "reload/lamp"}]
+}

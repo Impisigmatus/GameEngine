@@ -1,0 +1,5 @@
+{
+  "version": 3,
+  "key": "reload/lamp",
+  "nodes": [{"id": "bulb", "data": {"color": "amber"}}]
+}

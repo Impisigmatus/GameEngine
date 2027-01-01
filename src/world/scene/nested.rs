@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Write as _,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -86,7 +86,7 @@ type Fields = Vec<(String, Box<[u8]>)>;
 
 /// A scene or prefab source in the game's catalog. Parsing does not instantiate it.
 pub struct SceneSource {
-    source: PathBuf,
+    source: Arc<Path>,
     key: String,
     nodes: Vec<SceneNode<IgnoredAny>>,
     data: Vec<Box<[u8]>>,
@@ -252,7 +252,7 @@ impl SceneSource {
             addresses.push((flat.path, flat.id));
             origins.push((flat.source, flat.index, flat.local_sources));
         }
-        validate_indexed(1, &nodes).map_err(|(index, error)| {
+        let order = validate_indexed(1, &nodes).map_err(|(index, error)| {
             if let Some(index) = index {
                 let (source, original, overrides) = &origins[index];
                 let local = nodes[index].local;
@@ -277,14 +277,21 @@ impl SceneSource {
         Ok(ResolvedScene {
             document: SceneDocument { version: 1, nodes },
             addresses,
+            order,
+            sources: origins
+                .into_iter()
+                .map(|(source, _, _)| source.clone())
+                .collect(),
         })
     }
 }
 
 /// A validated hierarchy ready to instantiate.
 pub struct ResolvedScene<T> {
-    document: SceneDocument<T>,
-    addresses: Vec<(Arc<[String]>, String)>,
+    pub(super) document: SceneDocument<T>,
+    pub(super) order: Vec<usize>,
+    pub(super) sources: Vec<Arc<Path>>,
+    pub(super) addresses: Vec<(Arc<[String]>, String)>,
 }
 
 impl<T> ResolvedScene<T> {
@@ -470,7 +477,7 @@ impl<'a> Data<'a> {
 }
 
 struct Flat<'a> {
-    source: &'a Path,
+    source: &'a Arc<Path>,
     index: usize,
     path: Arc<[String]>,
     id: String,

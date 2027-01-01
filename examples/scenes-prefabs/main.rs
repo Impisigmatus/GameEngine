@@ -1,5 +1,6 @@
 mod benchmark;
 mod nested;
+mod reload;
 
 use std::path::Path;
 
@@ -16,6 +17,12 @@ const PREFAB: &[u8] = br#"{
 }"#;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--bench-reload") {
+        return reload::benchmark();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--reload") {
+        return reload::run();
+    }
     if std::env::args().nth(1).as_deref() == Some("--bench") {
         return benchmark::run();
     }

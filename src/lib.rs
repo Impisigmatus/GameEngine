@@ -87,7 +87,8 @@ pub use render::renderer::{
 };
 pub use world::scene::{
     DocumentError, PrefabDocument, PrefabFile, ResolvedScene, SceneDocument, SceneError, SceneFile,
-    SceneInstance, SceneNode, SceneNodeComponents, SceneSlot, SceneSource, WorldTransform,
+    SceneInstance, SceneNode, SceneNodeComponents, SceneReload, SceneReloadError, SceneReloadEvent,
+    SceneReloadFile, SceneReloadTiming, SceneSlot, SceneSource, WorldTransform,
 };
 
 pub use network::session::{Reconnect, SessionWorker};
