@@ -634,13 +634,43 @@ impl App {
 
 impl Game for App {
     fn start(&mut self, ctx: &mut Context) {
+        let benchmark_window = self
+            .benchmark
+            .as_ref()
+            .map_or(benchmark::WindowMode::Standard, |bench| bench.window_mode);
+        if benchmark_window != benchmark::WindowMode::Standard {
+            let window = ctx.window();
+            let Some(monitor) = window.current_monitor() else {
+                self.fatal
+                    .replace(Some("benchmark requires a current monitor".into()));
+                ctx.request_exit();
+                return;
+            };
+            let size = monitor.size();
+            self.benchmark
+                .as_mut()
+                .expect("benchmark window")
+                .expected_size = size;
+            if benchmark_window == benchmark::WindowMode::Borderless {
+                ctx.set_fullscreen(true);
+            } else {
+                let _ = window.request_inner_size(size);
+            }
+        }
         match Graphics::new(ctx, &self.mission, self.resources.clone()) {
             Ok(mut graphics) => {
                 if let Some(mode) = self.benchmark_present_mode() {
-                    let _ = ctx
-                        .window()
-                        .request_inner_size(game_engine::PhysicalSize::new(1920, 1080));
+                    if benchmark_window == benchmark::WindowMode::Standard {
+                        let _ = ctx
+                            .window()
+                            .request_inner_size(game_engine::PhysicalSize::new(1920, 1080));
+                    }
                     graphics.renderer.set_present_mode(mode);
+                    graphics.renderer.set_maximum_frame_latency(
+                        self.benchmark
+                            .as_ref()
+                            .and_then(|bench| bench.requested_frame_latency),
+                    );
                     let adapter = graphics.renderer.adapter_info();
                     eprintln!(
                         "Night Shift renderer: {:?}, {}, {} {}",
@@ -797,12 +827,19 @@ impl Game for App {
             return;
         };
         if let Some(benchmark) = &mut self.benchmark {
-            let size = ctx.window().inner_size();
-            if (size.width, size.height) != (1920, 1080) {
+            let window = ctx.window();
+            let size = window.inner_size();
+            let expected = benchmark.expected_size;
+            let borderless = benchmark.window_mode == benchmark::WindowMode::Borderless;
+            if size != expected || window.fullscreen().is_some() != borderless {
                 self.fatal.replace(Some(
                     format!(
-                        "benchmark requires 1920x1080, got {}x{}",
-                        size.width, size.height
+                        "benchmark requires {} at {}x{}, got {}x{}",
+                        benchmark.window_mode.label(),
+                        expected.width,
+                        expected.height,
+                        size.width,
+                        size.height
                     )
                     .into(),
                 ));
@@ -839,9 +876,13 @@ impl Game for App {
                 let simulation_time = self.benchmark_simulation.take().unwrap_or_default();
                 if let Some(benchmark) = &mut self.benchmark
                     && benchmark.presented(work.map(|time| time + simulation_time), || {
-                        ctx.window()
-                            .current_monitor()
-                            .and_then(|monitor| monitor.refresh_rate_millihertz())
+                        let window = ctx.window();
+                        (
+                            window
+                                .current_monitor()
+                                .and_then(|monitor| monitor.refresh_rate_millihertz()),
+                            window.inner_size(),
+                        )
                     })
                 {
                     ctx.request_exit();
@@ -894,7 +935,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Profile::default()
     });
     let mut quality = None;
-    let mut benchmark = None;
+    let mut benchmark_mode = None;
+    let mut frame_latency = None;
+    let mut benchmark_window = None;
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("--resources") => resources = args.next().ok_or("missing resources path")?.into(),
@@ -912,15 +955,59 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             Some("--minimum") => quality = Some(Quality::Minimum),
             Some("--maximum") => quality = Some(Quality::Maximum),
-            Some("--benchmark-work") => benchmark = Some(benchmark::Benchmark::new(Mode::Work)),
-            Some("--benchmark-display") => {
-                benchmark = Some(benchmark::Benchmark::new(Mode::Throughput))
+            Some(flag @ ("--benchmark-work" | "--benchmark-display" | "--benchmark-present")) => {
+                let mode = match flag {
+                    "--benchmark-work" => Mode::Work,
+                    "--benchmark-display" => Mode::Throughput,
+                    _ => Mode::Present,
+                };
+                if benchmark_mode.replace(mode).is_some() {
+                    return Err("select only one benchmark mode".into());
+                }
             }
-            Some("--benchmark-present") => {
-                benchmark = Some(benchmark::Benchmark::new(Mode::Present))
+            Some("--benchmark-frame-latency") => {
+                let value = args.next().ok_or("missing benchmark frame latency")?;
+                let value = value.to_str().ok_or("invalid benchmark frame latency")?;
+                frame_latency = Some(
+                    value
+                        .parse::<NonZeroU32>()
+                        .ok()
+                        .filter(|value| value.get() <= 3)
+                        .ok_or("benchmark frame latency must be 1, 2 or 3")?,
+                );
+            }
+            Some("--benchmark-window") => {
+                let value = args.next().ok_or("missing benchmark window mode")?;
+                benchmark_window = Some(match value.to_str() {
+                    Some("desktop-size") => benchmark::WindowMode::DesktopSize,
+                    Some("borderless") => benchmark::WindowMode::Borderless,
+                    _ => {
+                        return Err(
+                            "benchmark window mode must be desktop-size or borderless".into()
+                        );
+                    }
+                });
             }
             _ => return Err(format!("unknown argument: {}", argument.to_string_lossy()).into()),
         }
+    }
+    if smoke_frames.is_some() && benchmark_mode.is_some() {
+        return Err("--smoke runs independently of benchmarks".into());
+    }
+    let mut benchmark = benchmark_mode.map(benchmark::Benchmark::new);
+    if let Some(latency) = frame_latency {
+        let bench = benchmark
+            .as_mut()
+            .filter(|bench| bench.mode == Mode::Present)
+            .ok_or("--benchmark-frame-latency requires --benchmark-present")?;
+        bench.requested_frame_latency = Some(latency);
+    }
+    if let Some(window_mode) = benchmark_window {
+        let bench = benchmark
+            .as_mut()
+            .filter(|bench| bench.mode == Mode::Present)
+            .ok_or("--benchmark-window requires --benchmark-present")?;
+        bench.window_mode = window_mode;
     }
     if circle_gait.is_some() && circle_direction.is_none() {
         return Err("--circle-gait requires --walk-circle or --walk-circle-reverse".into());

@@ -1,5 +1,6 @@
 use super::gpu_timer::{GpuFrameProfile, GpuTimer};
 use std::{
+    num::NonZeroU32,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -267,6 +268,7 @@ pub struct Renderer {
     pipeline_layout: wgpu::PipelineLayout,
     configuration: Option<wgpu::SurfaceConfiguration>,
     requested_present_mode: PresentMode,
+    requested_frame_latency: Option<NonZeroU32>,
     pending_recovery: Option<SurfaceRecovery>,
     #[cfg(test)]
     simulate_surface_loss: bool,
@@ -382,6 +384,7 @@ impl Renderer {
             pipeline_layout,
             configuration: None,
             requested_present_mode: PresentMode::default(),
+            requested_frame_latency: None,
             pending_recovery: None,
             #[cfg(test)]
             simulate_surface_loss: false,
@@ -399,6 +402,15 @@ impl Renderer {
     pub fn set_present_mode(&mut self, mode: PresentMode) {
         if self.requested_present_mode != mode {
             self.requested_present_mode = mode;
+            self.configuration = None;
+        }
+    }
+
+    /// Override the surface's desired maximum frame latency on the next frame.
+    /// The backend may adjust the request. Pass `None` to restore its default.
+    pub fn set_maximum_frame_latency(&mut self, latency: Option<NonZeroU32>) {
+        if self.requested_frame_latency != latency {
+            self.requested_frame_latency = latency;
             self.configuration = None;
         }
     }
@@ -1326,6 +1338,9 @@ impl Renderer {
             .ok_or(RenderError::IncompatibleSurface)?;
         config.format = format;
         config.present_mode = self.requested_present_mode.select(&caps.present_modes);
+        if let Some(latency) = self.requested_frame_latency {
+            config.desired_maximum_frame_latency = latency.get();
+        }
         self.surface.configure(&self.device, &config);
         if self
             .pipeline

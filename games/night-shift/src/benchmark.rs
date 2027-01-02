@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    num::NonZeroU32,
+    time::{Duration, Instant},
+};
 
 use game_engine::Vec2;
 
@@ -14,11 +17,32 @@ pub enum Mode {
     Present,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum WindowMode {
+    #[default]
+    Standard,
+    DesktopSize,
+    Borderless,
+}
+
+impl WindowMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::DesktopSize => "desktop-size",
+            Self::Borderless => "borderless",
+        }
+    }
+}
+
 pub struct Benchmark {
     frames: u32,
     started: Option<Instant>,
     work: Vec<Duration>,
     pub mode: Mode,
+    pub requested_frame_latency: Option<NonZeroU32>,
+    pub window_mode: WindowMode,
+    pub expected_size: game_engine::PhysicalSize<u32>,
     fps: f64,
     route: std::collections::VecDeque<Vec2>,
 }
@@ -33,6 +57,9 @@ impl Benchmark {
             started: None,
             work: Vec::with_capacity(Self::SAMPLES as usize),
             mode,
+            requested_frame_latency: None,
+            window_mode: WindowMode::default(),
+            expected_size: game_engine::PhysicalSize::new(1920, 1080),
             fps: 0.0,
             route: Default::default(),
         }
@@ -69,7 +96,7 @@ impl Benchmark {
     pub fn presented(
         &mut self,
         work: Option<Duration>,
-        refresh: impl FnOnce() -> Option<u32>,
+        output: impl FnOnce() -> (Option<u32>, game_engine::PhysicalSize<u32>),
     ) -> bool {
         self.frames += 1;
         if self.frames == Self::WARMUP {
@@ -101,12 +128,19 @@ impl Benchmark {
             Mode::Throughput => "throughput",
             Mode::Present => "present",
         };
-        let refresh = refresh().map_or_else(|| "null".to_owned(), |value| value.to_string());
+        let (refresh, size) = output();
+        let refresh = refresh.map_or_else(|| "null".to_owned(), |value| value.to_string());
+        let frame_latency = self
+            .requested_frame_latency
+            .map_or_else(|| "null".to_owned(), |value| value.to_string());
         println!(
-            "{{\"mode\":\"{mode}\",\"pid\":{},\"warmup\":{},\"frames\":{},\"tail\":{tail},\"refresh_millihertz\":{refresh},\"fps\":{fps:.3},\"p95_ms\":{},\"p99_ms\":{}}}",
+            "{{\"mode\":\"{mode}\",\"pid\":{},\"warmup\":{},\"frames\":{},\"tail\":{tail},\"refresh_millihertz\":{refresh},\"requested_frame_latency\":{frame_latency},\"window_mode\":\"{}\",\"client_width\":{},\"client_height\":{},\"fps\":{fps:.3},\"p95_ms\":{},\"p99_ms\":{}}}",
             std::process::id(),
             Self::WARMUP,
             Self::SAMPLES,
+            self.window_mode.label(),
+            size.width,
+            size.height,
             percentile(95),
             percentile(99),
         );
