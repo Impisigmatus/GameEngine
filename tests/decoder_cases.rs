@@ -1,4 +1,4 @@
-#[path = "../examples/support/decoder_cases.rs"]
+#[path = "../integration/support/decoder_cases.rs"]
 mod support;
 
 use game_engine::{SceneError, SceneSource, TiledImportOptions, TiledMap};
@@ -7,7 +7,7 @@ use std::path::Path;
 #[test]
 fn decoder_scene_cases() {
     let path = Path::new("level.json");
-    let v1 = include_bytes!("../examples/game/resources/scenes/level-one.json");
+    let v1 = include_bytes!("../integration/game/resources/scenes/level-one.json");
     let v2 = br#"{"version":2,"key":"scene","nodes":[{"id":"root","data":null}]}"#;
     let v3 = br#"{"version":3,"key":"scene","nodes":[{"id":"root","data":null}],"instances":[{"id":"storage","prefab":"prefab"}]}"#;
     let invalid =
@@ -31,8 +31,8 @@ fn decoder_scene_cases() {
 #[test]
 fn decoder_tiled_cases() {
     let path = Path::new("level.tmj");
-    let tmj = include_bytes!("../examples/game/resources/maps/level-one.tmj");
-    let tsj = include_bytes!("../examples/game/resources/maps/terrain.tsj");
+    let tmj = include_bytes!("../integration/game/resources/maps/level-one.tmj");
+    let tsj = include_bytes!("../integration/game/resources/maps/terrain.tsj");
     let invalid = br#"{"orientation":"orthogonal","infinite":true}"#;
     let decode =
         |tmj: &[u8], tsj: &[u8]| TiledMap::from_json(path, tmj, tsj, TiledImportOptions::default());

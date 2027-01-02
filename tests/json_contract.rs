@@ -6,8 +6,8 @@ use serde_json::Value;
 
 #[test]
 fn old_fixtures_migrate_without_changing_the_runtime_contract() {
-    let source = Path::new("examples/game/resources/scenes/level-one.json");
-    let bytes = include_bytes!("../examples/game/resources/scenes/level-one.json");
+    let source = Path::new("integration/game/resources/scenes/level-one.json");
+    let bytes = include_bytes!("../integration/game/resources/scenes/level-one.json");
     let scene = SceneFile::<Value>::from_json(source, bytes, "platformer/level-one").unwrap();
     assert_eq!(scene.document().version, 1);
     assert_eq!(
@@ -25,7 +25,7 @@ fn old_fixtures_migrate_without_changing_the_runtime_contract() {
     assert_eq!(saved, moved.to_json().unwrap());
 
     let source = Path::new("beacon.json");
-    let bytes = include_bytes!("../examples/game/resources/prefabs/beacon.json");
+    let bytes = include_bytes!("../integration/game/resources/prefabs/beacon.json");
     assert!(PrefabDocument::<Value>::from_json(bytes).is_ok());
     let prefab = PrefabFile::<Value>::from_json(source, bytes, "platformer/beacon").unwrap();
     let saved = prefab.to_json().unwrap();

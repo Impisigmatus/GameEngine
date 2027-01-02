@@ -77,7 +77,7 @@ go run . -replay /tmp/gameengine-network-timing/baseline-20-1/trace.ndjson
 ```
 
 Тесты в Rust и Go отдельно прогоняют общий набор
-`examples/proto/prediction-long.tsv`. Восемь сценариев включают 24 000
+`integration/proto/prediction-long.tsv`. Восемь сценариев включают 24 000
 тиков при 20 и 60 Гц, с фиксированным начальным числом xorshift32.
 На контрольных тиках координаты и скорости сравниваются с абсолютным
 допуском 0.000001, флаги движения и эпоха респавна сравниваются точно.

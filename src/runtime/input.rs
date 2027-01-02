@@ -37,6 +37,7 @@ struct Transitions {
     frame: (bool, bool),
     fixed: (bool, bool),
     press_position: Option<PhysicalPosition<f64>>,
+    press_modifiers: Option<ModifiersState>,
 }
 
 impl Transitions {
@@ -439,6 +440,16 @@ impl InputState {
         }
     }
 
+    /// Modifier snapshot taken when the button was pressed in this interval.
+    pub fn mouse_press_modifiers(&self, button: MouseButton) -> Option<ModifiersState> {
+        let edges = self.buttons.get(&InputButton::Mouse(button))?;
+        edges
+            .state(false, self.fixed)
+            .pressed
+            .then_some(edges.press_modifiers)
+            .flatten()
+    }
+
     /// Position relative to the window in logical pixels at the current scale.
     pub fn cursor_position_logical(&self) -> Option<LogicalPosition<f64>> {
         self.cursor.map(|p| p.to_logical(self.scale_factor))
@@ -516,6 +527,7 @@ impl InputState {
         edges.record(down);
         if down && matches!(button, InputButton::Mouse(_)) {
             edges.press_position = self.cursor;
+            edges.press_modifiers = Some(self.modifiers);
         }
         for action in self
             .actions
@@ -833,6 +845,23 @@ mod tests {
             input.mouse_press_position_physical(MouseButton::Right),
             None
         );
+    }
+
+    #[test]
+    fn mouse_press_keeps_modifiers_after_they_are_released() {
+        let mut input = InputState::new(vec![]);
+        let button = MouseButton::Right;
+        input.set_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
+        input.set_button(InputButton::Mouse(button), true);
+        input.set_modifiers(ModifiersState::empty());
+        assert_eq!(
+            input.mouse_press_modifiers(button),
+            Some(ModifiersState::CONTROL | ModifiersState::SHIFT)
+        );
+        input.finish_frame();
+        assert_eq!(input.mouse_press_modifiers(button), None);
+        input.set_fixed(true);
+        assert!(input.mouse_press_modifiers(button).unwrap().control_key());
     }
 
     #[test]

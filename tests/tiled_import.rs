@@ -4,7 +4,7 @@ use game_engine::{Aabb2, TiledImportOptions, TiledMap, TiledProperty, TiledShape
 use serde::Deserialize;
 use serde_json::json;
 
-const ATLAS: &[u8] = include_bytes!("../examples/game/resources/maps/terrain.tsj");
+const ATLAS: &[u8] = include_bytes!("../integration/game/resources/maps/terrain.tsj");
 
 #[derive(Deserialize)]
 struct Export {
@@ -37,8 +37,8 @@ fn platformer_maps_match_the_network_export_and_tile_collision_coverage() {
     ))
     .unwrap();
     let maps = [
-        include_bytes!("../examples/game/resources/maps/level-one.tmj").as_slice(),
-        include_bytes!("../examples/game/resources/maps/level-two.tmj").as_slice(),
+        include_bytes!("../integration/game/resources/maps/level-one.tmj").as_slice(),
+        include_bytes!("../integration/game/resources/maps/level-two.tmj").as_slice(),
     ];
     assert_eq!(exported.levels.len(), maps.len());
     for (tmj, expected) in maps.into_iter().zip(exported.levels) {

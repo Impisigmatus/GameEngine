@@ -719,7 +719,8 @@ mod tests {
 
     fn stream_fixture() -> AudioStream {
         AudioStream::from_ogg_file(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/audio-2/scene-a.ogg"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/audio-2/scene-a.ogg"),
         )
         .unwrap()
     }
@@ -745,14 +746,15 @@ mod tests {
         assert_eq!(repeating[..finite.len()], finite);
         assert_eq!(repeating[finite.len()..], finite);
 
-        let ogg = include_bytes!("../examples/audio-2/scene-a.ogg");
+        let ogg = include_bytes!("../tests/fixtures/audio-2/scene-a.ogg");
         assert!(matches!(
             AudioClip::decode_wav(Arc::from(&ogg[..])),
             Err(AudioError::Decode(DecoderError::UnrecognizedFormat))
         ));
         assert!(matches!(
             AudioStream::from_ogg_file(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/audio/tone.wav"),
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/audio/tone.wav"),
             ),
             Err(AudioPlaybackError::InvalidVorbisStream)
         ));

@@ -10,7 +10,7 @@ import (
 
 func testWorld(t *testing.T) *world {
 	t.Helper()
-	data, err := os.ReadFile("../../../materials/resources/catalog.json")
+	data, err := os.ReadFile("../../../../integration/materials/resources/catalog.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestSleepMatchesAwakeAndCrossesBoundaries(t *testing.T) {
 
 func TestSharedMaterialsReplay(t *testing.T) {
 	w := testWorld(t)
-	data, err := os.ReadFile("../../../proto/materials-replay.json")
+	data, err := os.ReadFile("../../../../integration/proto/materials-replay.json")
 	if err != nil {
 		t.Fatal(err)
 	}

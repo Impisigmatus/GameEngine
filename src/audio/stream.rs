@@ -23,7 +23,7 @@ impl AudioStream {
 
     #[cfg(test)]
     pub(super) fn missing_fixture() -> Self {
-        Self(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/audio-2/missing.ogg"))
+        Self(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio-2/missing.ogg"))
     }
 
     pub(super) fn source(

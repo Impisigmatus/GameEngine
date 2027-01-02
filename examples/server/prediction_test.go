@@ -9,7 +9,7 @@ import (
 )
 
 func TestPredictionPhysicsCases(t *testing.T) {
-	data, err := os.ReadFile("../proto/prediction-cases.txt")
+	data, err := os.ReadFile("../../integration/proto/prediction-cases.txt")
 	if err != nil {
 		t.Fatal(err)
 	}

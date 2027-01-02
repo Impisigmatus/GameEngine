@@ -35,7 +35,7 @@ RUST = {
         ],
     ),
     "rust-save": (
-        "game-engine", ["--example", "save-restore"],
+        "game-engine", ["--test", "save-restore"],
         [("save-restore", "decoder_progress_cases")],
     ),
 }

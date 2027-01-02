@@ -15,5 +15,5 @@
 сцену при переходе. После смены сцены заново найди её сущности вместо
 использования сохранённых идентификаторов старой сцены.
 
-[Минимальный ECS](../../examples/ecs/README.md) ·
-[Сцены и префабы](../../examples/scenes-prefabs/README.md)
+[Минимальный ECS](../../integration/checks/ecs/README.md) ·
+[Сцены и префабы](../../integration/checks/scenes-prefabs/README.md)

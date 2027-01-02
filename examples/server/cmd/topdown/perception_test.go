@@ -13,7 +13,7 @@ import (
 
 func readPerceptionFixture(t *testing.T, name string, result any) {
 	t.Helper()
-	data, err := os.ReadFile("../../../proto/" + name + ".json")
+	data, err := os.ReadFile("../../../../integration/proto/" + name + ".json")
 	if err != nil {
 		t.Fatal(err)
 	}

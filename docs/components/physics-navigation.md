@@ -15,9 +15,9 @@
 частоты пересчёта. Распределяй поиск через `PathSearch`, когда
 много запросов выполняется за один тик.
 
-[Платформенная физика](../../examples/platform-physics/README.md) ·
-[Движение сверху](../../examples/topdown-movement/README.md) ·
-[Навигация](../../examples/navigation/README.md)
+[Платформенная физика](../../integration/checks/platform-physics/README.md) ·
+[Движение сверху](../../integration/checks/topdown-movement/README.md) ·
+[Навигация](../../integration/checks/navigation/README.md)
 
 ## Приказы движения в 2D с видом сверху
 
@@ -41,8 +41,8 @@
 `Unreachable` — об отсутствии пути. Сетка `TiledWindow` охватывает
 активное окно. После его сдвига индексы прежней области недействительны.
 
-[Пример topdown](../../examples/topdown/README.md) ·
-[Пример чанков](../../examples/chunks/README.md)
+[Пример topdown](../../integration/topdown/README.md) ·
+[Пример чанков](../../integration/checks/chunks/README.md)
 
 Для маршрутов между окнами нужно спроектировать граф проходов на границах
 чанков, загрузку промежуточных областей и обновление связей при правках.

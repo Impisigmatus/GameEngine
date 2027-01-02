@@ -1,0 +1,15 @@
+[package]
+name = "night-shift"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+game-engine = { path = "../.." }
+pollster = "0.4"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

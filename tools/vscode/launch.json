@@ -2,6 +2,211 @@
     "version": "0.2.0",
     "configurations": [
         {
+            "name": "Ночная смена",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "preLaunchTask": "Build Night Shift",
+            "cwd": "${workspaceFolder}/games/night-shift",
+            "program": "${workspaceFolder}/target/debug/night-shift",
+            "args": [
+                "--resources",
+                "${workspaceFolder}/games/night-shift/resources"
+            ],
+            "windows": {
+                "program": "${workspaceFolder}/target/debug/night-shift.exe"
+            },
+            "linux": {
+                "program": "/bin/bash",
+                "args": [
+                    "${workspaceFolder}/games/night-shift/run-linux.sh",
+                    "${workspaceFolder}/target/debug/night-shift",
+                    "--resources",
+                    "${workspaceFolder}/games/night-shift/resources"
+                ],
+                "preRunCommands": [
+                    "settings set target.process.stop-on-exec false",
+                    "process handle -p true -s false -n false SIGCHLD"
+                ]
+            }
+        },
+        {
+            "name": "Example: First window",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cwd": "${workspaceFolder}",
+            "program": "${workspaceFolder}/target/debug/examples/first-window",
+            "args": [],
+            "windows": {
+                "program": "${workspaceFolder}/target/debug/examples/first-window.exe"
+            },
+            "linux": {
+                "program": "/bin/bash",
+                "args": [
+                    "${workspaceFolder}/tools/vscode/run-example.sh",
+                    "${workspaceFolder}/target/debug/examples/first-window"
+                ],
+                "preRunCommands": [
+                    "settings set target.process.stop-on-exec false",
+                    "process handle -p true -s false -n false SIGCHLD"
+                ]
+            },
+            "preLaunchTask": "Build example: first-window"
+        },
+        {
+            "name": "Example: Moving sprite",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cwd": "${workspaceFolder}",
+            "program": "${workspaceFolder}/target/debug/examples/moving-sprite",
+            "args": [],
+            "windows": {
+                "program": "${workspaceFolder}/target/debug/examples/moving-sprite.exe"
+            },
+            "linux": {
+                "program": "/bin/bash",
+                "args": [
+                    "${workspaceFolder}/tools/vscode/run-example.sh",
+                    "${workspaceFolder}/target/debug/examples/moving-sprite"
+                ],
+                "preRunCommands": [
+                    "settings set target.process.stop-on-exec false",
+                    "process handle -p true -s false -n false SIGCHLD"
+                ]
+            },
+            "preLaunchTask": "Build example: moving-sprite"
+        },
+        {
+            "name": "Example: Tile collision",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cwd": "${workspaceFolder}",
+            "program": "${workspaceFolder}/target/debug/examples/tile-collision",
+            "args": [],
+            "windows": {
+                "program": "${workspaceFolder}/target/debug/examples/tile-collision.exe"
+            },
+            "linux": {
+                "program": "/bin/bash",
+                "args": [
+                    "${workspaceFolder}/tools/vscode/run-example.sh",
+                    "${workspaceFolder}/target/debug/examples/tile-collision"
+                ],
+                "preRunCommands": [
+                    "settings set target.process.stop-on-exec false",
+                    "process handle -p true -s false -n false SIGCHLD"
+                ]
+            },
+            "preLaunchTask": "Build example: tile-collision"
+        },
+        {
+            "name": "Example: Settings menu",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cwd": "${workspaceFolder}",
+            "program": "${workspaceFolder}/target/debug/examples/settings-menu",
+            "args": [],
+            "windows": {
+                "program": "${workspaceFolder}/target/debug/examples/settings-menu.exe"
+            },
+            "linux": {
+                "program": "/bin/bash",
+                "args": [
+                    "${workspaceFolder}/tools/vscode/run-example.sh",
+                    "${workspaceFolder}/target/debug/examples/settings-menu"
+                ],
+                "preRunCommands": [
+                    "settings set target.process.stop-on-exec false",
+                    "process handle -p true -s false -n false SIGCHLD"
+                ]
+            },
+            "preLaunchTask": "Build example: settings-menu"
+        },
+        {
+            "name": "Example: Two-player room",
+            "type": "go",
+            "request": "launch",
+            "mode": "debug",
+            "preLaunchTask": "Build example: two-player-room",
+            "program": "${workspaceFolder}/examples/server",
+            "cwd": "${workspaceFolder}/examples/server",
+            "args": [
+                "-listen",
+                "127.0.0.1:7777",
+                "-save-dir",
+                "${workspaceFolder}/build/two-player-room"
+            ],
+            "outputMode": "remote",
+            "console": "internalConsole",
+            "serverReadyAction": {
+                "pattern": "Listening on 127\\.0\\.0\\.1:7777\\b",
+                "action": "startDebugging",
+                "name": "Example room clients"
+            }
+        },
+        {
+            "name": "Example room host",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cwd": "${workspaceFolder}",
+            "program": "${workspaceFolder}/target/debug/examples/two-player-room",
+            "args": [
+                "host"
+            ],
+            "windows": {
+                "program": "${workspaceFolder}/target/debug/examples/two-player-room.exe"
+            },
+            "linux": {
+                "program": "/bin/bash",
+                "args": [
+                    "${workspaceFolder}/tools/vscode/run-example.sh",
+                    "${workspaceFolder}/target/debug/examples/two-player-room",
+                    "host"
+                ],
+                "preRunCommands": [
+                    "settings set target.process.stop-on-exec false",
+                    "process handle -p true -s false -n false SIGCHLD"
+                ]
+            },
+            "presentation": {
+                "hidden": true
+            }
+        },
+        {
+            "name": "Example room guest",
+            "type": "lldb",
+            "request": "launch",
+            "terminal": "console",
+            "cwd": "${workspaceFolder}",
+            "program": "${workspaceFolder}/target/debug/examples/two-player-room",
+            "args": [
+                "join"
+            ],
+            "windows": {
+                "program": "${workspaceFolder}/target/debug/examples/two-player-room.exe"
+            },
+            "linux": {
+                "program": "/bin/bash",
+                "args": [
+                    "${workspaceFolder}/tools/vscode/run-example.sh",
+                    "${workspaceFolder}/target/debug/examples/two-player-room",
+                    "join"
+                ],
+                "preRunCommands": [
+                    "settings set target.process.stop-on-exec false",
+                    "process handle -p true -s false -n false SIGCHLD"
+                ]
+            },
+            "presentation": {
+                "hidden": true
+            }
+        },
+        {
             "name": "Multiplayer: Server + 2 Clients",
             "preLaunchTask": "Build network platformer",
             "type": "go",
@@ -63,7 +268,7 @@
                     "game"
                 ]
             },
-            "cwd": "${workspaceFolder}/examples/game",
+            "cwd": "${workspaceFolder}/integration/game",
             "presentation": {
                 "order": 1
             }
@@ -73,7 +278,7 @@
             "type": "lldb",
             "request": "launch",
             "terminal": "console",
-            "cwd": "${workspaceFolder}/examples/game",
+            "cwd": "${workspaceFolder}/integration/game",
             "args": [
                 "--server",
                 "127.0.0.1:7777",
@@ -108,7 +313,7 @@
             "type": "lldb",
             "request": "launch",
             "terminal": "console",
-            "cwd": "${workspaceFolder}/examples/game",
+            "cwd": "${workspaceFolder}/integration/game",
             "args": [
                 "--server",
                 "127.0.0.1:7777",
@@ -128,7 +333,7 @@
             "type": "lldb",
             "request": "launch",
             "terminal": "console",
-            "cwd": "${workspaceFolder}/examples/game",
+            "cwd": "${workspaceFolder}/integration/game",
             "args": [
                 "--server",
                 "127.0.0.1:7777",
@@ -159,7 +364,7 @@
                     "topdown"
                 ]
             },
-            "cwd": "${workspaceFolder}/examples/topdown",
+            "cwd": "${workspaceFolder}/integration/topdown",
             "args": [
                 "--save",
                 "${workspaceFolder}/.vscode/topdown-profiles/courtyard-local.json"
@@ -173,7 +378,7 @@
             "type": "lldb",
             "request": "launch",
             "terminal": "console",
-            "cwd": "${workspaceFolder}/examples/topdown",
+            "cwd": "${workspaceFolder}/integration/topdown",
             "args": [
                 "--server",
                 "127.0.0.1:7778",
@@ -195,7 +400,7 @@
             "type": "lldb",
             "request": "launch",
             "terminal": "console",
-            "cwd": "${workspaceFolder}/examples/topdown",
+            "cwd": "${workspaceFolder}/integration/topdown",
             "args": [
                 "--server",
                 "127.0.0.1:7778",
@@ -217,7 +422,7 @@
             "type": "lldb",
             "request": "launch",
             "terminal": "console",
-            "cwd": "${workspaceFolder}/examples/topdown",
+            "cwd": "${workspaceFolder}/integration/topdown",
             "args": [
                 "--server",
                 "127.0.0.1:7778",
@@ -239,7 +444,7 @@
             "type": "lldb",
             "request": "launch",
             "terminal": "console",
-            "cwd": "${workspaceFolder}/examples/topdown",
+            "cwd": "${workspaceFolder}/integration/topdown",
             "args": [
                 "--server",
                 "127.0.0.1:7778",
@@ -295,7 +500,7 @@
                     "topdown"
                 ]
             },
-            "cwd": "${workspaceFolder}/examples/topdown",
+            "cwd": "${workspaceFolder}/integration/topdown",
             "args": [
                 "--seed",
                 "42",
@@ -347,7 +552,7 @@
                     "topdown"
                 ]
             },
-            "cwd": "${workspaceFolder}/examples/topdown",
+            "cwd": "${workspaceFolder}/integration/topdown",
             "args": [
                 "--clock-rate",
                 "3600",
@@ -416,6 +621,17 @@
             "configurations": [
                 "Top-down Generated Player 1",
                 "Top-down Generated Player 2"
+            ],
+            "stopAll": true,
+            "presentation": {
+                "hidden": true
+            }
+        },
+        {
+            "name": "Example room clients",
+            "configurations": [
+                "Example room host",
+                "Example room guest"
             ],
             "stopAll": true,
             "presentation": {

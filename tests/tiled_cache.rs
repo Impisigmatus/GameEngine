@@ -8,7 +8,7 @@ use std::{
 use game_engine::{TiledCache, TiledCacheError, TiledDiff, TiledImportOptions, TiledWindow, Vec2};
 use serde_json::json;
 
-const ATLAS: &[u8] = include_bytes!("../examples/game/resources/maps/terrain.tsj");
+const ATLAS: &[u8] = include_bytes!("../integration/game/resources/maps/terrain.tsj");
 
 struct Scratch(PathBuf);
 

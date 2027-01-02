@@ -192,9 +192,13 @@ func decodeProgress(data []byte) (savedProgress, error) {
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return progress, errors.New("INVALID SAVE")
 	}
+	return progress, validateSavedProgress(progress)
+}
+
+func validateSavedProgress(progress savedProgress) error {
 	if progress.Version != saveVersion || progress.Level < 1 || progress.Level > len(levels) ||
 		progress.Checkpoint < 0 || progress.Checkpoint > 1 || !levels[progress.Level-1].valid() {
-		return progress, errors.New("INVALID OR UNSUPPORTED SAVE")
+		return errors.New("INVALID OR UNSUPPORTED SAVE")
 	}
-	return progress, nil
+	return nil
 }

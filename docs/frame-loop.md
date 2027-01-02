@@ -27,7 +27,7 @@
 
 `Context::fps` и `FrameProfile::interval` измеряют интервалы кадров
 приложения. Частоту фактического показа измеряй отдельно.
-[Пример с интерполяцией](../examples/fixed-step/README.md)
+[Измерение интерполяции](frame-benchmark.md)
 
 ## Ввод и диагностика
 
@@ -40,5 +40,5 @@
 
 Медленный кадр может включать несколько шагов симуляции. Измеряй
 фазы с помощью `FrameProfile`, а время GPU учитывай отдельно.
-Проверь также [пример ввода](../examples/input-window/README.md)
-и [пример профилирования](../examples/profiling/README.md).
+Проверь также [пример ввода](../examples/moving-sprite/README.md)
+и [пример профилирования](../tools/diagnostics/README.md).

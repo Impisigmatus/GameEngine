@@ -6,23 +6,24 @@ import sys
 
 PROFILES = {
     "materials": (
-        ("examples/materials/src/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
+        ("integration/materials/src/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
         ("examples/server/cmd/materials/main.go", r"^const version = ([0-9_]+)$"),
     ),
     "platformer": (
-        ("examples/game/src/multiplayer/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
+        ("integration/game/src/multiplayer/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
+        ("examples/two-player-room/main.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
         ("examples/server/server.go", r"^\s*protocolVersion[ \t]+=[ \t]+([0-9_]+)$"),
     ),
     "topdown": (
-        ("examples/topdown/src/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
+        ("integration/topdown/src/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
         ("examples/server/cmd/topdown/main.go", r"^\s*version[ \t]+=[ \t]+([0-9_]+)$"),
     ),
     "external-2d": (
-        ("examples/external-2d/src/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
-        ("examples/external-2d/server.py", r"^VERSION = ([0-9_]+)$"),
+        ("templates/external-2d/src/network.rs", r"^const VERSION: u32 = ([0-9_]+);$"),
+        ("templates/external-2d/server.py", r"^VERSION = ([0-9_]+)$"),
     ),
     "platformer-timing-60hz": (
-        ("examples/game/src/multiplayer/network_scenario.rs",
+        ("integration/game/src/multiplayer/network_scenario.rs",
          r"^[ \t]*let protocol_version = if hz == 20 \{ VERSION \} else \{ ([0-9_]+) \};$"),
         ("examples/server/server.go", r"^[ \t]*version = ([0-9_]+)$"),
     ),
@@ -59,14 +60,12 @@ def documented_versions(path):
 
 def check(root):
     versions = documented_versions(root / "docs/network-contract.md")
-    for profile, (client, server) in PROFILES.items():
+    for profile, peers in PROFILES.items():
         documented = versions[profile]
-        client_version = version(root, *client)
-        server_version = version(root, *server)
-        if not documented == client_version == server_version:
-            raise ValueError(
-                f"{profile}: documentation={documented}, client={client_version}, server={server_version}"
-            )
+        for path, pattern in peers:
+            actual = version(root, path, pattern)
+            if actual != documented:
+                raise ValueError(f"{profile}: documentation={documented}, {path}={actual}")
         print(f"{profile}: {documented}")
 
 

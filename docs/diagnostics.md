@@ -2,7 +2,7 @@
 
 Фича Cargo `diagnostics` включает управление локальной симуляцией,
 консоль команд, инспектор и запись локальных отчётов о Rust panic.
-[Минимальный пример](../examples/diagnostics/README.md) показывает
+[Минимальный пример](../tools/diagnostics/README.md) показывает
 их вместе. Приложение само выбирает способ показа консоли и владеет
 инспектируемым миром.
 
@@ -36,8 +36,8 @@
 ## Логи и отчёты
 
 Подключи подписчик `tracing` на стороне приложения. В платформере это
-делает [точка входа](../examples/game/src/main.rs). Для времени фаз
-используй `Context::frame_profile` и [пример профилирования](../examples/profiling/README.md).
+делает [точка входа](../integration/game/src/main.rs). Для времени фаз
+используй `Context::frame_profile` и [пример профилирования](../tools/diagnostics/README.md).
 
 Приложение выбирает каталог и устанавливает panic hook, который вызывает
 `write_panic_report`. Функция пишет новый локальный JSON с версией движка,
@@ -55,7 +55,7 @@
 кадра в замер не входят.
 
 ```bash
-cargo run --release --locked --features diagnostics --example diagnostics -- --measure
+cargo run --release --locked -p diagnostics -- --measure
 ```
 
 На WSL с AMD Ryzen 7 5800X медиана трёх release-прогонов составила

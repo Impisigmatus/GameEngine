@@ -392,9 +392,9 @@ fn validate_tileset(path: &Path) -> Result<(), ImportError> {
 }
 
 fn main() -> Result<(), ImportError> {
-    let game = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/game");
-    let mut maps = game.join("resources/maps");
-    let mut output = game.join("../server/levels/platformer.v1.json");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut maps = root.join("integration/game/resources/maps");
+    let mut output = root.join("examples/server/levels/platformer.v1.json");
     let mut check = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -473,7 +473,8 @@ mod tests {
 
     #[test]
     fn both_maps_match_the_export_loaded_by_go() {
-        let maps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/game/resources/maps");
+        let maps =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integration/game/resources/maps");
         let actual = export_levels(&MAP_NAMES.map(|name| maps.join(name))).unwrap();
         assert_eq!(actual, GOLDEN);
     }

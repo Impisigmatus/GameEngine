@@ -147,7 +147,7 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "../examples/support/decoder_cases.rs"]
+#[path = "../integration/support/decoder_cases.rs"]
 mod decoder_cases;
 
 #[cfg(test)]

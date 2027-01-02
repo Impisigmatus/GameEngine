@@ -2,6 +2,27 @@
     "version": "2.0.0",
     "tasks": [
         {
+            "label": "Build Night Shift",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "build",
+                "--jobs",
+                "1",
+                "--locked",
+                "--manifest-path",
+                "games/night-shift/Cargo.toml",
+                "--target-dir",
+                "target"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ]
+        },
+        {
             "label": "Import platformer levels",
             "type": "process",
             "command": "cargo",
@@ -61,6 +82,113 @@
                 "topdown",
                 "--target-dir",
                 "target"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ]
+        },
+        {
+            "label": "Build example: first-window",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "build",
+                "--jobs",
+                "1",
+                "--locked",
+                "--target-dir",
+                "target",
+                "--example",
+                "first-window"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ]
+        },
+        {
+            "label": "Build example: moving-sprite",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "build",
+                "--jobs",
+                "1",
+                "--locked",
+                "--target-dir",
+                "target",
+                "--example",
+                "moving-sprite"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ]
+        },
+        {
+            "label": "Build example: tile-collision",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "build",
+                "--jobs",
+                "1",
+                "--locked",
+                "--target-dir",
+                "target",
+                "--example",
+                "tile-collision"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ]
+        },
+        {
+            "label": "Build example: settings-menu",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "build",
+                "--jobs",
+                "1",
+                "--locked",
+                "--target-dir",
+                "target",
+                "--example",
+                "settings-menu"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$rustc"
+            ]
+        },
+        {
+            "label": "Build example: two-player-room",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "build",
+                "--jobs",
+                "1",
+                "--locked",
+                "--target-dir",
+                "target",
+                "-p",
+                "two-player-room",
+                "--example",
+                "two-player-room"
             ],
             "options": {
                 "cwd": "${workspaceFolder}"

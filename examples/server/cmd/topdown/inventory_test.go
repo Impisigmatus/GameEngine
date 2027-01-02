@@ -13,7 +13,7 @@ import (
 )
 
 func TestInventorySharedCases(t *testing.T) {
-	data, err := os.ReadFile("../../../proto/inventory-cases.json")
+	data, err := os.ReadFile("../../../../integration/proto/inventory-cases.json")
 	if err != nil {
 		t.Fatal(err)
 	}

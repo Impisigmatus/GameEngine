@@ -13,6 +13,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "-room-worker" {
+		if err := serveRoomWorker(os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	address := flag.String("listen", "127.0.0.1:7777", "listen address")
 	transport := flag.String("transport", "tcp", "tcp or experimental quic (build tag quic)")
 	certificate := flag.String("tls-cert", "", "TLS certificate chain in PEM format")
@@ -21,6 +27,7 @@ func main() {
 	hz := flag.Uint64("simulation-hz", 20, "simulation frequency (60 is an experimental client profile)")
 	tracePath := flag.String("trace", "", "record simulation checkpoints to a new NDJSON file")
 	replayPath := flag.String("replay", "", "reproduce a recorded simulation trace and exit")
+	clusterWorkers := flag.Int("cluster-workers", 0, "local room worker count (0, 1 or 2)")
 	flag.Parse()
 	if *replayPath != "" {
 		input, err := os.Open(*replayPath)
@@ -71,7 +78,20 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Printf("Listening on %s\n", listener.Addr())
-	err = serveTimed(ctx, listener, saves, *hz, trace)
+	var cluster *roomCluster
+	if *clusterWorkers != 0 {
+		if *transport != "tcp" || trace != nil {
+			log.Fatal("room workers require TCP and do not support trace recording")
+		}
+		cluster, err = startRoomCluster(*saveDir, *clusterWorkers)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	err = serveConfigured(ctx, listener, saves, *hz, trace, cluster)
+	if cluster != nil {
+		cluster.close()
+	}
 	saves.close()
 	if trace != nil {
 		traceErr := trace.write(output)

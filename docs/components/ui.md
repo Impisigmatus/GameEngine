@@ -14,6 +14,5 @@
 Число элементов, глифов и маркеров влияет на объём компоновки и
 отрисовки. Для больших списков передавай видимую часть.
 
-[Виджеты и локализация](../../examples/ui-localization/README.md) ·
-[Инвентарь](../../examples/inventory/README.md) ·
-[Миникарта](../../examples/minimap/README.md)
+[Меню с фокусом и сохранением](../../examples/settings-menu/README.md) ·
+[Проверка инвентаря](../../integration/checks/inventory/README.md)

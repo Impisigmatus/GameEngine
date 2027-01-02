@@ -14,5 +14,5 @@
 текстуру. Измеряй эффекты отдельно, а режим показа и лимит кадров
 выбирай по [руководству кадрового цикла](../frame-loop.md).
 
-[Спрайты и атлас](../../examples/sprites-atlas/README.md) ·
-[Тайлмап](../../examples/tilemap/README.md) · [Свет](../../examples/lighting/README.md)
+[Управляемый спрайт](../../examples/moving-sprite/README.md) ·
+[Тайловая стена](../../examples/tile-collision/README.md)

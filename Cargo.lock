@@ -471,6 +471,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
+name = "diagnostics"
+version = "0.1.0"
+dependencies = [
+ "game-engine",
+ "tokio",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -646,6 +654,17 @@ name = "foreign-types-shared"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
+
+[[package]]
+name = "frame-benchmark"
+version = "0.1.0"
+dependencies = [
+ "game-engine",
+ "serde",
+ "serde_json",
+ "tokio",
+ "winit",
+]
 
 [[package]]
 name = "futures-core"
@@ -889,6 +908,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash 0.2.0",
+]
+
+[[package]]
+name = "headless-simulation"
+version = "0.1.0"
+dependencies = [
+ "game-engine",
 ]
 
 [[package]]
@@ -1185,6 +1211,19 @@ dependencies = [
  "prost-build",
  "protoc-bin-vendored",
  "tokio",
+]
+
+[[package]]
+name = "materials-benchmark"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "crc32fast",
+ "game-engine",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wgpu",
 ]
 
 [[package]]
@@ -2823,6 +2862,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiled-preview"
+version = "0.1.0"
+dependencies = [
+ "game-engine",
+ "image",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "tiny-skia"
 version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3009,6 +3059,17 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
+name = "two-player-room"
+version = "0.1.0"
+dependencies = [
+ "game-engine",
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
+ "tokio",
+]
 
 [[package]]
 name = "unicode-ident"

@@ -21,12 +21,12 @@ jobs:
           CARGO_BUILD_JOBS: "1"
       - name: Check frame benchmark without a GPU
         run: |
-          cargo +stable test --locked --example frame-benchmark
-          cargo +stable run --locked --example frame-benchmark -- --headless > "$RUNNER_TEMP/frame-benchmark.json"
+          cargo +stable test --locked -p frame-benchmark
+          cargo +stable run --locked -p frame-benchmark -- --headless > "$RUNNER_TEMP/frame-benchmark.json"
           python3 tools/frame-benchmark/report.py summarize "$RUNNER_TEMP/frame-benchmark.json"
           python3 tools/frame-benchmark/test_report.py
       - name: Check materials prototype
-        run: cargo +stable test --locked --example materials-benchmark
+        run: cargo +stable test --locked -p materials-benchmark
       - name: Check experimental QUIC snapshot recovery
         run: |
           cargo +stable test -p game --features quinn --locked datagrams_recover
@@ -51,7 +51,7 @@ jobs:
         run: |
           cargo +stable clippy -j 1 -p game-engine --features diagnostics --all-targets --locked -- -D warnings
           cargo +stable test -j 1 -p game-engine --features diagnostics --lib --locked
-          cargo +stable build -j 1 --example diagnostics --features diagnostics --locked
+          cargo +stable build -j 1 -p diagnostics --locked
       - name: Check optional gamepad support
         run: |
           cargo +stable clippy -j 1 -p game --features gamepad --all-targets --locked -- -D warnings
@@ -64,8 +64,8 @@ jobs:
         run: |
           sudo apt-get install -y protobuf-compiler
           python3 -m venv "$RUNNER_TEMP/external-2d-python"
-          "$RUNNER_TEMP/external-2d-python/bin/pip" install -r examples/external-2d/requirements.txt
-          "$RUNNER_TEMP/external-2d-python/bin/python" examples/external-2d/check-peer.py
+          "$RUNNER_TEMP/external-2d-python/bin/pip" install -r templates/external-2d/requirements.txt
+          "$RUNNER_TEMP/external-2d-python/bin/python" templates/external-2d/check-peer.py
 
   headless:
     runs-on: ubuntu-latest
@@ -80,8 +80,8 @@ jobs:
           fi
       - run: cargo +stable clippy -p game-engine --locked --no-default-features --all-targets -- -D warnings
       - run: cargo +stable test -p game-engine --locked --no-default-features
-      - run: cargo +stable run -p game-engine --locked --no-default-features --example headless
-      - run: cargo +stable test --locked --no-default-features --example materials-benchmark
+      - run: cargo +stable run -p headless-simulation --locked
+      - run: cargo +stable test --locked --no-default-features -p materials-benchmark
 
   windows:
     runs-on: windows-latest
@@ -91,7 +91,7 @@ jobs:
       - run: cargo +stable build --workspace --all-targets --locked
       - run: cargo +stable build -j 1 --locked -p game --features gamepad
       - name: Check standalone 2D project in both configurations
-        run: python examples/external-2d/check-peer.py --build-only
+        run: python templates/external-2d/check-peer.py --build-only
         env:
           RUSTUP_TOOLCHAIN: stable
       - name: Run headless examples

@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn matches_shared_controller_cases() {
-        for line in include_str!("../../examples/proto/character-controller.tsv").lines() {
+        for line in include_str!("../../integration/proto/character-controller.tsv").lines() {
             if line.starts_with('#') {
                 continue;
             }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"sort"
@@ -12,7 +13,6 @@ import (
 
 const (
 	maxRooms        = 16
-	maxSessions     = maxRooms * maxPlayers
 	resumeWindow    = 30 * time.Second
 	resumeTokenSize = 32
 )
@@ -26,15 +26,43 @@ type lobby struct {
 	reservations map[[resumeTokenSize]byte]reservation
 	saves        *saveStore
 	restoring    map[string]bool
+	cluster      *roomCluster
+	retired      []catalogRoom
+	cleanup      []workerCleanup
+	stopping     bool
+	serveContext context.Context
 }
 
 type room struct {
-	id       uint64
-	members  []*lobbyClient // Join order determines the host.
-	world    *world
-	reserved int
-	saveCode string
-	progress savedProgress
+	id              uint64
+	members         []*lobbyClient // Join order determines the host.
+	world           *world
+	remote          *remoteRoom
+	placement       catalogRoom
+	recovering      bool
+	retireWhenEmpty bool
+	reserved        int
+	joining         int
+	saveCode        string
+	progress        savedProgress
+}
+
+type roomSimulation interface {
+	joinPlayer(uint64, uint32) (uint64, <-chan *protocol.Packet, uint64)
+	restorePlayer(uint64, player, uint64) (uint64, <-chan *protocol.Packet, uint64)
+	detachPlayer(uint64) (player, uint64, bool)
+	leave(uint64)
+	input(uint64, *protocol.InputCommand, time.Time) bool
+}
+
+func (r *room) simulation() roomSimulation {
+	if r.remote != nil {
+		return r.remote
+	}
+	if r.world != nil {
+		return r.world
+	}
+	return nil
 }
 
 type reservation struct {
@@ -42,6 +70,7 @@ type reservation struct {
 	player     player
 	transition uint64
 	until      time.Time
+	pending    bool
 }
 
 type lobbyClient struct {
@@ -85,12 +114,34 @@ func (l *lobby) connectWithResume(token []byte, secure bool, now time.Time) (*lo
 		}
 		key := [resumeTokenSize]byte(token)
 		saved, available := l.reservations[key]
-		if !available || !now.Before(saved.until) {
+		if !available || saved.pending || !now.Before(saved.until) {
 			return nil, errors.New("reconnect reservation unavailable")
 		}
 		previous := saved.client
 		destination := previous.room
-		id, snapshots, sequence := destination.world.restorePlayer(previous.id, saved.player, saved.transition)
+		simulation := destination.simulation()
+		if simulation == nil || destination.recovering {
+			return nil, errors.New("room recovery pending; retry reconnect")
+		}
+		if destination.remote != nil {
+			saved.pending = true
+			l.reservations[key] = saved
+			l.mu.Unlock()
+		}
+		id, snapshots, sequence := simulation.restorePlayer(previous.id, saved.player, saved.transition)
+		if saved.pending {
+			l.mu.Lock()
+			if _, exists := l.reservations[key]; !exists {
+				l.scheduleLeave(simulation.(*remoteRoom), id)
+				return nil, errors.New("reconnect reservation unavailable")
+			}
+			saved.pending = false
+			l.reservations[key] = saved
+			if destination.recovering || destination.simulation() != simulation {
+				l.scheduleLeave(simulation.(*remoteRoom), id)
+				return nil, errors.New("room recovery pending; retry reconnect")
+			}
+		}
 		if id == 0 {
 			return nil, errors.New("no safe spawn available; retry reconnect")
 		}
@@ -105,7 +156,7 @@ func (l *lobby) connectWithResume(token []byte, secure bool, now time.Time) (*lo
 		return client, nil
 	}
 
-	if len(l.sessions)+len(l.reservations) >= maxSessions {
+	if len(l.sessions)+len(l.reservations) >= l.roomLimit()*maxPlayers {
 		return nil, errors.New("server is full")
 	}
 	if secure {
@@ -136,12 +187,17 @@ func (l *lobby) closeClient(client *lobbyClient, allowResume bool, now time.Time
 		return
 	}
 	room := client.room
-	if allowResume && client.resumeToken != nil && room.world != nil {
-		saved, transition, ok := room.world.detachPlayer(client.id)
+	if allowResume && client.resumeToken != nil && room.remote != nil {
+		l.reserveRemotePlayer(client, room, now)
+		return
+	}
+	if allowResume && client.resumeToken != nil && room.simulation() != nil {
+		saved, transition, ok := room.simulation().detachPlayer(client.id)
 		if ok {
+			saved.character = client.character
 			room.reserved++
 			l.removeMember(room, client)
-			l.reservations[*client.resumeToken] = reservation{client, saved, transition, now.Add(resumeWindow)}
+			l.reservations[*client.resumeToken] = reservation{client: client, player: saved, transition: transition, until: now.Add(resumeWindow)}
 			l.publishAll()
 			return
 		}
@@ -151,6 +207,9 @@ func (l *lobby) closeClient(client *lobbyClient, allowResume bool, now time.Time
 }
 
 func (l *lobby) tick(now time.Time) {
+	if l.cluster != nil {
+		l.tickCluster(20)
+	}
 	l.tickTimed(now, 20, nil)
 }
 
@@ -159,10 +218,13 @@ func (l *lobby) tickTimed(now time.Time, hz uint64, trace *traceWriter) {
 	defer l.mu.Unlock()
 	changed := false
 	for token, saved := range l.reservations {
-		if !now.Before(saved.until) {
+		if !saved.pending && !now.Before(saved.until) {
 			delete(l.reservations, token)
 			room := saved.client.room
 			room.reserved--
+			if room.remote != nil {
+				l.scheduleLeave(room.remote, saved.client.id)
+			}
 			l.removeEmpty(room)
 			changed = true
 		}
@@ -189,21 +251,29 @@ func (l *lobby) command(client *lobbyClient, membership uint64, command *protoco
 	if membership != client.membership {
 		return nil
 	}
+	if client.room != nil && client.room.recovering && command.GetAction() != protocol.LobbyCommand_LEAVE {
+		return errors.New("ROOM UPDATE IN PROGRESS; TRY AGAIN")
+	}
 	switch command.GetAction() {
 	case protocol.LobbyCommand_CREATE:
-		if client.room != nil || len(l.rooms) >= maxRooms {
+		if client.room != nil || len(l.rooms) >= l.roomLimit() {
 			return errors.New("LEAVE YOUR ROOM FIRST OR TRY AGAIN WHEN A SLOT IS FREE")
 		}
-		l.nextRoom++
-		destination := &room{id: l.nextRoom}
-		l.rooms[destination.id] = destination
+		destination, err := l.allocateRoom(client, membership)
+		if err != nil {
+			return err
+		}
 		l.join(client, destination)
 	case protocol.LobbyCommand_JOIN:
 		destination := l.rooms[command.GetRoomId()]
-		if client.room != nil || destination == nil || len(destination.members)+destination.reserved >= maxPlayers {
+		if client.room != nil || destination == nil || destination.recovering || len(destination.members)+destination.reserved+destination.joining >= maxPlayers {
 			return errors.New("ROOM UNAVAILABLE")
 		}
-		if destination.world != nil {
+		if destination.remote != nil {
+			if err := l.joinRemote(client, destination, membership); err != nil {
+				return err
+			}
+		} else if destination.world != nil {
 			id, snapshots, sequence := destination.world.joinPlayer(client.id, client.character)
 			if id == 0 {
 				return errors.New("NO FREE SPAWN TRY AGAIN")
@@ -217,7 +287,7 @@ func (l *lobby) command(client *lobbyClient, membership uint64, command *protoco
 		}
 		l.leave(client)
 	case protocol.LobbyCommand_SELECT:
-		if client.room != nil && client.room.world != nil {
+		if client.room != nil && client.room.simulation() != nil {
 			return errors.New("ROOM IS ALREADY PLAYING")
 		}
 		if command.GetCharacter() > 1 {
@@ -229,7 +299,7 @@ func (l *lobby) command(client *lobbyClient, membership uint64, command *protoco
 		}
 	case protocol.LobbyCommand_READY, protocol.LobbyCommand_START:
 		room := client.room
-		if room == nil || room.world != nil {
+		if room == nil || room.recovering || room.simulation() != nil {
 			return errors.New("ROOM IS NOT WAITING")
 		}
 		switch command.GetAction() {
@@ -243,6 +313,12 @@ func (l *lobby) command(client *lobbyClient, membership uint64, command *protoco
 				if !member.ready {
 					return errors.New("WAITING FOR ALL PLAYERS TO BE READY")
 				}
+			}
+			if l.cluster != nil {
+				if err := l.startClusterRoom(room); err != nil {
+					return err
+				}
+				break
 			}
 			simulation := &world{players: make(map[uint64]*player)}
 			if room.progress.Level != 0 {
@@ -279,11 +355,17 @@ func (l *lobby) command(client *lobbyClient, membership uint64, command *protoco
 
 func (l *lobby) acceptInput(client *lobbyClient, membership uint64, command *protocol.InputCommand) bool {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if membership != client.membership || client.room == nil || client.room.world == nil {
+	if membership != client.membership || client.room == nil || client.room.simulation() == nil {
+		l.mu.Unlock()
 		return true
 	}
-	return client.room.world.input(client.id, command, time.Now())
+	simulation := client.room.simulation()
+	if client.room.remote != nil {
+		l.mu.Unlock()
+		return simulation.input(client.id, command, time.Now())
+	}
+	defer l.mu.Unlock()
+	return simulation.input(client.id, command, time.Now())
 }
 
 func (l *lobby) join(client *lobbyClient, room *room) {
@@ -295,7 +377,9 @@ func (l *lobby) join(client *lobbyClient, room *room) {
 
 func (l *lobby) leave(client *lobbyClient) {
 	room := client.room
-	if room.world != nil {
+	if room.remote != nil {
+		l.scheduleLeave(room.remote, client.id)
+	} else if room.world != nil {
 		room.world.leave(client.id)
 	}
 	l.removeMember(room, client)
@@ -316,8 +400,20 @@ func (l *lobby) removeMember(room *room, client *lobbyClient) {
 }
 
 func (l *lobby) removeEmpty(room *room) {
-	if len(room.members)+room.reserved == 0 {
+	if len(room.members)+room.reserved+room.joining == 0 {
+		if room.recovering {
+			room.retireWhenEmpty = true
+			return
+		}
 		delete(l.rooms, room.id)
+		if l.cluster != nil {
+			if room.remote != nil {
+				l.cleanup = append(l.cleanup, workerCleanup{room: room.remote})
+			}
+			if !l.stopping && (l.serveContext == nil || l.serveContext.Err() == nil) {
+				l.retired = append(l.retired, room.placement)
+			}
+		}
 	}
 }
 
@@ -325,7 +421,7 @@ func (l *lobby) directory() []*protocol.RoomInfo {
 	rooms := make([]*protocol.RoomInfo, 0, len(l.rooms))
 	for _, room := range l.rooms {
 		rooms = append(rooms, &protocol.RoomInfo{
-			Id: room.id, PlayerCount: uint32(len(room.members) + room.reserved), Playing: room.world != nil,
+			Id: room.id, PlayerCount: uint32(len(room.members) + room.reserved), Playing: room.simulation() != nil,
 		})
 	}
 	sort.Slice(rooms, func(i, j int) bool { return rooms[i].Id < rooms[j].Id })
@@ -342,7 +438,7 @@ func (l *lobby) publishAll() {
 func (l *lobby) publish(client *lobbyClient, directory []*protocol.RoomInfo) {
 	state := &protocol.LobbyState{Rooms: directory, Character: client.character}
 	if room := client.room; room != nil {
-		state.RoomId, state.HostId, state.Playing = room.id, room.members[0].id, room.world != nil
+		state.RoomId, state.HostId, state.Playing = room.id, room.members[0].id, room.simulation() != nil
 		if room.members[0] == client && client.resumeToken != nil {
 			state.SaveCode = room.saveCode
 		}
@@ -389,7 +485,7 @@ func (l *lobby) restoreRoom(client *lobbyClient, membership uint64, code string)
 		l.mu.Unlock()
 		return errors.New("RESTORE REQUIRES TLS OR LOCAL CONNECTION AND SAVES ENABLED")
 	}
-	if client.room != nil || len(l.rooms) >= maxRooms || l.restoring[code] {
+	if client.room != nil || len(l.rooms) >= l.roomLimit() || l.restoring[code] {
 		l.mu.Unlock()
 		return errors.New("LEAVE YOUR ROOM FIRST OR TRY AGAIN WHEN A SLOT IS FREE")
 	}
@@ -406,19 +502,21 @@ func (l *lobby) restoreRoom(client *lobbyClient, membership uint64, code string)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.restoring, code)
+	defer delete(l.restoring, code)
 	if err != nil {
 		return err
 	}
 	if membership != client.membership || l.sessions[client.id] != client {
 		return nil
 	}
-	if client.room != nil || len(l.rooms) >= maxRooms {
+	if client.room != nil || len(l.rooms) >= l.roomLimit() {
 		return errors.New("LEAVE YOUR ROOM FIRST OR TRY AGAIN WHEN A SLOT IS FREE")
 	}
-	l.nextRoom++
-	destination := &room{id: l.nextRoom, saveCode: code, progress: progress}
-	l.rooms[destination.id] = destination
+	destination, err := l.allocateRoom(client, membership)
+	if err != nil {
+		return err
+	}
+	destination.saveCode, destination.progress = code, progress
 	l.join(client, destination)
 	l.publishAll()
 	return nil

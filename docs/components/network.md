@@ -13,7 +13,7 @@
 а объём снимков влияет на трафик и время декодирования. При потере
 пакетов задержка TCP может отражаться и на следующих сообщениях.
 
-[Подключение](../../examples/connect/README.md) ·
-[Снимки](../../examples/snapshots/README.md) ·
-[Внешний клиент](../../examples/external-2d/README.md) ·
+[Подключение](../../integration/checks/connect/README.md) ·
+[Снимки](../../integration/checks/snapshots/README.md) ·
+[Внешний клиент](../../templates/external-2d/README.md) ·
 [Сетевой контракт](../network-contract.md)

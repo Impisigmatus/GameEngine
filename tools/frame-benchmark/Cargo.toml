@@ -1,0 +1,16 @@
+[package]
+name = "frame-benchmark"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+game-engine = { path = "../.." }
+winit = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+
+[[bin]]
+name = "frame-benchmark"
+path = "main.rs"

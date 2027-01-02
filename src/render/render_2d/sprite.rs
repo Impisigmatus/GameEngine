@@ -666,7 +666,10 @@ impl SpriteRenderer {
                     let matrix = world
                         .get::<crate::WorldTransform>(entity)
                         .map_or_else(|| transform.matrix(), |world| world.0);
-                    let frame = world.get::<Animator>(entity).map(Animator::frame);
+                    let frame = world
+                        .get::<Animator>(entity)
+                        .map(Animator::frame)
+                        .or_else(|| world.get::<crate::SpriteFrame>(entity).copied());
                     (
                         sprite.layer,
                         sprite.texture,
@@ -1186,7 +1189,7 @@ mod tests {
 
     const PNG: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/examples/game/resources/textures/diamond.png"
+        "/integration/game/resources/textures/diamond.png"
     ));
 
     #[test]
@@ -1230,7 +1233,7 @@ mod tests {
     #[test]
     fn sprites_sort_by_layer_then_entity_and_require_transform() {
         let mut assets = AssetStore::new(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/game/resources"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("integration/game/resources"),
         );
         let texture = assets.load("textures/diamond.png").unwrap();
         let mut world = World::new();

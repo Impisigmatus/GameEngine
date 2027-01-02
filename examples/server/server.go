@@ -29,11 +29,25 @@ func serve(ctx context.Context, listener net.Listener, saves *saveStore) error {
 }
 
 func serveTimed(ctx context.Context, listener net.Listener, saves *saveStore, hz uint64, trace *traceWriter) error {
+	return serveConfigured(ctx, listener, saves, hz, trace, nil)
+}
+
+func serveConfigured(ctx context.Context, listener net.Listener, saves *saveStore, hz uint64, trace *traceWriter, cluster *roomCluster) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stopListener := context.AfterFunc(ctx, func() { listener.Close() })
 	var clients sync.WaitGroup
 	lobby := newLobby()
 	lobby.saves = saves
+	lobby.cluster = cluster
+	lobby.serveContext = ctx
+	if cluster != nil {
+		for _, record := range cluster.catalog.records() {
+			lobby.rooms[record.ID] = &room{id: record.ID, placement: record, progress: record.Checkpoint.Progress}
+		}
+		for _, node := range cluster.workers() {
+			clients.Go(func() { lobby.runWorkerTicks(ctx, node, hz) })
+		}
+	}
 	clients.Go(func() {
 		ticker := time.NewTicker(time.Second / time.Duration(hz))
 		defer ticker.Stop()
@@ -44,6 +58,10 @@ func serveTimed(ctx context.Context, listener net.Listener, saves *saveStore, hz
 			case <-ticker.C:
 				now := time.Now()
 				lobby.tickTimed(now, hz, trace)
+				if cluster != nil {
+					lobby.retryRoomRetirement()
+					lobby.restoreFailedWorkers()
+				}
 				if trace != nil {
 					trace.tick(now, time.Since(now))
 				}
@@ -51,6 +69,9 @@ func serveTimed(ctx context.Context, listener net.Listener, saves *saveStore, hz
 		}
 	})
 	defer func() {
+		lobby.mu.Lock()
+		lobby.stopping = true
+		lobby.mu.Unlock()
 		cancel()
 		stopListener()
 		listener.Close()

@@ -114,7 +114,12 @@ def main():
         ROOT / "README.md",
         ROADMAP,
         *sorted((ROOT / "docs").rglob("*.md")),
-        *sorted((ROOT / "examples").rglob("README.md")),
+        *sorted(
+            path
+            for directory in ("examples", "integration", "templates", "tools")
+            for path in (ROOT / directory).rglob("README.md")
+            if "target" not in path.relative_to(ROOT).parts
+        ),
     ]
     check_links(paths)
     if not args.links_only:

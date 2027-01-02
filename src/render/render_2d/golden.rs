@@ -1,4 +1,4 @@
-#[path = "../../../examples/support/embedded_assets.rs"]
+#[path = "../../../integration/support/embedded_assets.rs"]
 mod embedded_assets;
 
 use std::{path::Path, sync::mpsc, time::Duration};
@@ -325,23 +325,23 @@ async fn gpu_sprite_and_effects_goldens() {
     let directory = embedded_assets::EmbeddedAssets::new(&[
         (
             "white.png",
-            include_bytes!("../../../examples/parallax-effects/assets/white.png"),
+            include_bytes!("../../../tests/fixtures/parallax-effects/assets/white.png"),
         ),
         (
             "sky.png",
-            include_bytes!("../../../examples/parallax-effects/assets/sky.png"),
+            include_bytes!("../../../tests/fixtures/parallax-effects/assets/sky.png"),
         ),
         (
             "normal.png",
-            include_bytes!("../../../examples/parallax-effects/assets/normal.png"),
+            include_bytes!("../../../tests/fixtures/parallax-effects/assets/normal.png"),
         ),
         (
             "refraction.wgsl",
-            include_bytes!("../../../examples/parallax-effects/refraction.wgsl"),
+            include_bytes!("../../../tests/fixtures/parallax-effects/refraction.wgsl"),
         ),
         (
             "snow.wgsl",
-            include_bytes!("../../../examples/parallax-effects/snow.wgsl"),
+            include_bytes!("../../../tests/fixtures/parallax-effects/snow.wgsl"),
         ),
     ])
     .unwrap();

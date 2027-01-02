@@ -9,7 +9,7 @@ import (
 )
 
 func TestCharacterControllerSharedCases(t *testing.T) {
-	fixture, err := os.ReadFile("../proto/character-controller.tsv")
+	fixture, err := os.ReadFile("../../integration/proto/character-controller.tsv")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -321,7 +321,7 @@ mod tests {
         MaterialGrid::new(
             MaterialCatalog::from_json(
                 Path::new("catalog.json"),
-                include_bytes!("../../examples/materials/resources/catalog.json"),
+                include_bytes!("../../integration/materials/resources/catalog.json"),
             )
             .unwrap(),
             19,
@@ -336,9 +336,10 @@ mod tests {
             edits: Vec<(u64, usize, usize, u8)>,
             checks: Vec<(u64, u32)>,
         }
-        let replay: Replay =
-            serde_json::from_slice(include_bytes!("../../examples/proto/materials-replay.json"))
-                .unwrap();
+        let replay: Replay = serde_json::from_slice(include_bytes!(
+            "../../integration/proto/materials-replay.json"
+        ))
+        .unwrap();
         let mut world = grid();
         world.seed = replay.seed;
         for (tick, hash) in replay.checks {

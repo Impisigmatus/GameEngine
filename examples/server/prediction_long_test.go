@@ -65,7 +65,7 @@ func parityFlags(p player) int {
 }
 
 func TestLongPredictionParity(t *testing.T) {
-	file, err := os.ReadFile("../proto/prediction-long.tsv")
+	file, err := os.ReadFile("../../integration/proto/prediction-long.tsv")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,6 @@
 # Измерение кадра и интервалов показа
 
-Эталонные сцены запускаются через [frame-benchmark](../examples/frame-benchmark/README.md).
+Эталонные сцены запускаются через [frame-benchmark](../tools/frame-benchmark/README.md).
 Записывай модель GPU, драйвер, backend, ОС, разрешение, режим показа
 и частоту монитора. Для эталона используй нативную release-сборку с
 физическим GPU и физическим размером клиентской области 1920×1080.
@@ -137,7 +137,7 @@ Windows, NVIDIA GeForce RTX 3080, Vulkan, драйвер 621.24, клиентс�
 Поэтому в отчёте `mixed-effects` 10 003 спрайта.
 
 ```bash
-cargo run --release --example frame-benchmark -- mixed-effects work 240 1201 1920 1080 0
+cargo run --release -p frame-benchmark -- mixed-effects work 240 1201 1920 1080 0
 ```
 
 Подготовка состояния учитывается в `scene_cpu_ns`. Внеэкранные проходы

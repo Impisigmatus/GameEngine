@@ -314,7 +314,7 @@ func run(ctx context.Context, listener net.Listener, w *world, observe func(tick
 
 func main() {
 	address := flag.String("addr", "127.0.0.1:7781", "listen address")
-	catalogPath := flag.String("catalog", "../materials/resources/catalog.json", "material catalog")
+	catalogPath := flag.String("catalog", "../../integration/materials/resources/catalog.json", "material catalog")
 	save := flag.String("save", "", "optional checkpoint file")
 	cycle := flag.Int("cycle-chunk", -1, "save, unload and reload one chunk before serving")
 	flag.Parse()

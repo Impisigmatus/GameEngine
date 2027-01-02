@@ -250,9 +250,10 @@ mod tests {
             budget: usize,
             result: String,
         }
-        let cases: Vec<Case> =
-            serde_json::from_slice(include_bytes!("../../examples/proto/perception-rays.json"))
-                .unwrap();
+        let cases: Vec<Case> = serde_json::from_slice(include_bytes!(
+            "../../integration/proto/perception-rays.json"
+        ))
+        .unwrap();
         for case in cases {
             let result = grid_sight_2d(case.start.into(), case.end.into(), case.budget, |x, y| {
                 case.walls.contains(&[x, y])
@@ -273,9 +274,10 @@ mod tests {
             target: [f32; 2],
             visible: bool,
         }
-        let cases: Vec<Case> =
-            serde_json::from_slice(include_bytes!("../../examples/proto/perception-cones.json"))
-                .unwrap();
+        let cases: Vec<Case> = serde_json::from_slice(include_bytes!(
+            "../../integration/proto/perception-cones.json"
+        ))
+        .unwrap();
         let cone = VisionCone2d::new(1.5, 2.0 * std::f32::consts::FRAC_PI_3).unwrap();
         for case in cases {
             assert_eq!(
@@ -315,7 +317,7 @@ mod tests {
             known: Option<[f32; 2]>,
         }
         let samples: Vec<Sample> = serde_json::from_slice(include_bytes!(
-            "../../examples/proto/perception-memory.json"
+            "../../integration/proto/perception-memory.json"
         ))
         .unwrap();
         let thresholds = PerceptionThresholds {

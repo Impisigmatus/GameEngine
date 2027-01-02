@@ -88,9 +88,9 @@ pub use physics::contacts::{PhysicsState2d, TriggerEvent2d};
 pub use physics::controller::{
     CharacterController2d, CharacterInput2d, CharacterState2d, CharacterTerrain2d,
 };
+pub use physics::ground_movement::{approach_ground_speed, move_top_down};
 pub use physics::physics_2d::{Aabb2, Collider2d, Physics2d, RayHit2d, RigidBody2d};
 pub use physics::shapes::{CollisionFilter2d, Sensor2d, Shape2d, ShapeCastHit2d, ShapeCollider2d};
-pub use physics::top_down::move_top_down;
 #[cfg(feature = "desktop")]
 pub use render::gpu_timer::GpuFrameProfile;
 #[cfg(feature = "desktop")]

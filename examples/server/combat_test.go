@@ -11,7 +11,7 @@ import (
 )
 
 func TestPracticeTargetMatchesRustCheckpoints(t *testing.T) {
-	data, err := os.ReadFile("../proto/combat-cases.tsv")
+	data, err := os.ReadFile("../../integration/proto/combat-cases.tsv")
 	if err != nil {
 		t.Fatal(err)
 	}

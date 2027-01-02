@@ -68,7 +68,7 @@ mod tests {
     fn failed_binding_keeps_the_active_scene_and_parent_transform() {
         let mut store = AssetStore::new(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         let texture = store
-            .load("examples/game/resources/textures/diamond.png")
+            .load("integration/game/resources/textures/diamond.png")
             .unwrap();
         let sprite = SpriteNode2d {
             texture,

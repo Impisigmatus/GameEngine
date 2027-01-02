@@ -2,12 +2,18 @@
 name = "game-engine"
 version = "1.7.0"
 edition = "2024"
+autoexamples = false
 description = "A desktop 2D game engine with ECS, rendering, audio, and networking"
 repository = "https://github.com/Impisigmatus/GameEngine"
 readme = "README.md"
 
 [workspace]
-members = ["examples/game", "examples/topdown", "examples/materials", "tools/import-platformer"]
+members = [
+    "integration/game", "integration/topdown", "integration/materials",
+    "tools/import-platformer", "tools/frame-benchmark", "tools/materials-benchmark",
+    "tools/diagnostics", "tools/headless-simulation", "tools/tiled-preview",
+    "examples/two-player-room",
+]
 resolver = "3"
 
 [features]
@@ -45,111 +51,94 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 
-[[example]]
-name = "diagnostics"
-path = "examples/diagnostics/main.rs"
-required-features = ["diagnostics"]
+[[test]]
+name = "timeline"
+path = "integration/checks/timeline/main.rs"
+
+[[test]]
+name = "transforms"
+path = "integration/checks/transforms/main.rs"
+
+[[test]]
+name = "ecs"
+path = "integration/checks/ecs/main.rs"
+
+[[test]]
+name = "assets"
+path = "integration/checks/assets/main.rs"
+
+[[test]]
+name = "scenes-prefabs"
+path = "integration/checks/scenes-prefabs/main.rs"
+
+[[test]]
+name = "camera"
+path = "integration/checks/camera/main.rs"
+
+[[test]]
+name = "platform-physics"
+path = "integration/checks/platform-physics/main.rs"
+
+[[test]]
+name = "platform-controller"
+path = "integration/checks/platform-controller/main.rs"
+
+[[test]]
+name = "topdown-movement"
+path = "integration/checks/topdown-movement/main.rs"
+
+[[test]]
+name = "chunks"
+path = "integration/checks/chunks/main.rs"
+
+[[test]]
+name = "navigation"
+path = "integration/checks/navigation/main.rs"
+
+[[test]]
+name = "inventory"
+path = "integration/checks/inventory/main.rs"
+
+[[test]]
+name = "connect"
+path = "integration/checks/connect/main.rs"
+
+[[test]]
+name = "snapshots"
+path = "integration/checks/snapshots/main.rs"
+
+[[test]]
+name = "lobby"
+path = "integration/checks/lobby/main.rs"
+
+[[test]]
+name = "reconnect"
+path = "integration/checks/reconnect/main.rs"
+
+[[test]]
+name = "save-restore"
+path = "integration/checks/save-restore/main.rs"
 
 [[example]]
-name = "audio"
-path = "examples/audio/main.rs"
+name = "first-window"
+path = "examples/first-window/main.rs"
 required-features = ["desktop"]
 
 [[example]]
-name = "audio-2"
-path = "examples/audio-2/main.rs"
+name = "moving-sprite"
+path = "examples/moving-sprite/main.rs"
 required-features = ["desktop"]
 
 [[example]]
-name = "combat-2d"
-path = "examples/combat-2d/main.rs"
+name = "tile-collision"
+path = "examples/tile-collision/main.rs"
 required-features = ["desktop"]
 
 [[example]]
-name = "fixed-step"
-path = "examples/fixed-step/main.rs"
+name = "settings-menu"
+path = "examples/settings-menu/main.rs"
 required-features = ["desktop"]
 
-[[example]]
-name = "frame-benchmark"
-path = "examples/frame-benchmark/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "game-feel"
-path = "examples/game-feel/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "input-window"
-path = "examples/input-window/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "lighting"
-path = "examples/lighting/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "materials-post"
-path = "examples/materials-post/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "minimap"
-path = "examples/minimap/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "particles"
-path = "examples/particles/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "physics-shapes"
-path = "examples/physics-shapes/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "profiling"
-path = "examples/profiling/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "sprites-atlas"
-path = "examples/sprites-atlas/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "tiled-import"
-path = "examples/tiled-import/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "tilemap"
-path = "examples/tilemap/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "ui"
-path = "examples/ui/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "ui-localization"
-path = "examples/ui-localization/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "animation"
-path = "examples/animation/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "parallax-effects"
-path = "examples/parallax-effects/main.rs"
-required-features = ["desktop"]
-
-[[example]]
-name = "materials-benchmark"
-path = "examples/materials-benchmark/main.rs"
+[[test]]
+name = "game-feel-settings"
+path = "tests/game_feel_settings.rs"
